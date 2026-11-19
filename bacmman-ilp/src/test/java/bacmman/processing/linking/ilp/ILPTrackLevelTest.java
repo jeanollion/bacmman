@@ -1,19 +1,34 @@
 package bacmman.processing.linking.ilp;
 
 import bacmman.plugins.Linker;
+import bacmman.plugins.plugins.linkers.ILPLinker;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.linking.TrackLengthDistribution;
 import bacmman.processing.linking.ilp.ILPLinkerTest.Pt;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import java.util.*;
 import java.util.stream.Collectors;
 
-import static bacmman.processing.linking.ilp.ILPLinkerTest.link;
 import static bacmman.processing.linking.ilp.ILPLinkerTest.problem;
 import static org.junit.Assert.*;
 
+@RunWith(Parameterized.class)
 public class ILPTrackLevelTest {
+    @Parameterized.Parameters(name = "{0}")
+    public static Collection<Object[]> methods() {
+        return Arrays.asList(new Object[]{ILPLinker.METHOD.COMPACT}, new Object[]{ILPLinker.METHOD.COLUMN_GENERATION});
+    }
+    final ILPLinker.METHOD method;
+    public ILPTrackLevelTest(ILPLinker.METHOD method) {
+        this.method = method;
+    }
+    Linker.LinkingResult<Pt> run(LinkingProblem<Pt> p, ILPCosts costs) {
+        return new ILPLinker(costs).setMethod(method).link(p);
+    }
+
     /** straight track at x, frames [from, to] */
     static List<Pt> track(double x, int from, int to, double quality) {
         List<Pt> res = new ArrayList<>();
@@ -35,11 +50,11 @@ public class ILPTrackLevelTest {
     @Test
     public void softLengthSplitsLongTrack() {
         List<Pt> t = track(0, 0, 39, 1); // starts and ends at borders: only the too-long part of the cost applies
-        Linker.LinkingResult<Pt> noCost = link(problem(t, 1, 0), new ILPCosts());
+        Linker.LinkingResult<Pt> noCost = run(problem(t, 1, 0), new ILPCosts());
         assertEquals(0, countBreaks(noCost, t));
         ILPCosts costs = new ILPCosts();
         costs.trackLength = TrackLengthDistribution.gaussian(20, 3, 60);
-        Linker.LinkingResult<Pt> res = link(problem(t, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(t, 1, 0), costs);
         assertEquals(1, countBreaks(res, t));
         assertNull(res.graph.getPrevious(t.get(20))); // two tracks of 20 frames
     }
@@ -51,18 +66,18 @@ public class ILPTrackLevelTest {
         all.addAll(borders(0, 59));
         ILPCosts costs = new ILPCosts();
         costs.minTrackLength = 15;
-        Linker.LinkingResult<Pt> res = link(problem(all, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(all, 1, 0), costs);
         for (Pt p : t) assertFalse(res.isSelected(p)); // cannot reach the minimal length: discarded
         // same track at the start border: kept
         List<Pt> tb = track(0, 0, 9, 1);
         List<Pt> allB = new ArrayList<>(tb);
         allB.addAll(borders(0, 59));
-        Linker.LinkingResult<Pt> resB = link(problem(allB, 1, 0), costs);
+        Linker.LinkingResult<Pt> resB = run(problem(allB, 1, 0), costs);
         for (Pt p : tb) assertTrue(resB.isSelected(p));
         assertEquals(0, countBreaks(resB, tb));
         // without object selection, hard rules are not applied
         costs.selectObjects = false;
-        Linker.LinkingResult<Pt> noSel = link(problem(all, 1, 0), costs);
+        Linker.LinkingResult<Pt> noSel = run(problem(all, 1, 0), costs);
         for (Pt p : t) assertTrue(noSel.isSelected(p));
     }
 
@@ -71,7 +86,7 @@ public class ILPTrackLevelTest {
         List<Pt> t = track(0, 0, 29, 1);
         ILPCosts costs = new ILPCosts();
         costs.maxTrackLength = 20;
-        Linker.LinkingResult<Pt> res = link(problem(t, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(t, 1, 0), costs);
         assertEquals(1, countBreaks(res, t));
         for (Pt p : t) assertTrue(res.isSelected(p));
     }
@@ -84,7 +99,7 @@ public class ILPTrackLevelTest {
         all.addAll(borders(0, 59));
         ILPCosts costs = new ILPCosts();
         costs.trackLength = TrackLengthDistribution.gaussian(20, 3, 60);
-        Linker.LinkingResult<Pt> res = link(problem(all, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(all, 1, 0), costs);
         assertEquals(0, countBreaks(res, t));
         for (Pt p : t) assertTrue(res.isSelected(p));
         assertEquals(0, ILPSolverTestUtils.cost(costs, 20, false), 1e-9);
@@ -101,10 +116,10 @@ public class ILPTrackLevelTest {
         List<Pt> all = new ArrayList<>(lq);
         all.addAll(mixed);
         ILPCosts costs = new ILPCosts();
-        Linker.LinkingResult<Pt> noRule = link(problem(all, 1, 0), costs);
+        Linker.LinkingResult<Pt> noRule = run(problem(all, 1, 0), costs);
         for (Pt p : lq) assertTrue(noRule.isSelected(p));
         costs.minHighQualityObjects = 1;
-        Linker.LinkingResult<Pt> res = link(problem(all, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(all, 1, 0), costs);
         for (Pt p : lq) assertFalse(res.isSelected(p));
         for (Pt p : mixed) assertTrue(res.isSelected(p));
         assertEquals(0, countBreaks(res, mixed));
@@ -115,10 +130,10 @@ public class ILPTrackLevelTest {
         List<Pt> t = Arrays.asList(new Pt(0, 0, 2), new Pt(1, 0, 0.2), new Pt(2, 0, 0.2));
         ILPCosts costs = new ILPCosts();
         costs.qualityWeight = 0.1; // low-quality objects are still rewarded
-        Linker.LinkingResult<Pt> noRule = link(problem(t, 1, 0), costs);
+        Linker.LinkingResult<Pt> noRule = run(problem(t, 1, 0), costs);
         assertEquals(3, t.stream().filter(noRule::isSelected).count());
         costs.minMeanQuality = 1;
-        Linker.LinkingResult<Pt> res = link(problem(t, 1, 0), costs);
+        Linker.LinkingResult<Pt> res = run(problem(t, 1, 0), costs);
         List<Pt> kept = t.stream().filter(res::isSelected).collect(Collectors.toList());
         // each kept track must have a mean quality ≥ 1: the high-quality object with one low-quality object at most
         assertTrue(res.isSelected(t.get(0)));
@@ -133,9 +148,9 @@ public class ILPTrackLevelTest {
         List<Pt> all = new ArrayList<>(Collections.singletonList(lq));
         all.addAll(track(0, 2, 4, 1));
         ILPCosts costs = new ILPCosts();
-        assertEquals(lq, link(problem(all, 1, 1), costs).graph.getPrevious(all.get(1)));
+        assertEquals(lq, run(problem(all, 1, 1), costs).graph.getPrevious(all.get(1)));
         costs.forbidLowQualityGapExtremities = true;
-        assertNull(link(problem(all, 1, 1), costs).graph.getPrevious(all.get(1)));
+        assertNull(run(problem(all, 1, 1), costs).graph.getPrevious(all.get(1)));
     }
 
     @Test
@@ -149,7 +164,7 @@ public class ILPTrackLevelTest {
         costs.maxTrackLength = 10;
         costs.splitCost = 0.1;
         LinkingProblem<Pt> p = problem(all, 1, 0).setSplitAndMerge(true, false);
-        Linker.LinkingResult<Pt> res = link(p, costs);
+        Linker.LinkingResult<Pt> res = run(p, costs);
         assertEquals(2, res.graph.getAllNexts(all.get(9)).size());
         assertEquals(0, countBreaks(res, d1));
         assertEquals(0, countBreaks(res, d2));

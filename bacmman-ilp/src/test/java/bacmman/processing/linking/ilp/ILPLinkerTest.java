@@ -9,12 +9,27 @@ import bacmman.processing.linking.EventProbabilityProvider;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.matching.GraphObjectMapper;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import java.util.*;
 
 import static org.junit.Assert.*;
 
+@RunWith(Parameterized.class)
 public class ILPLinkerTest {
+    @Parameterized.Parameters(name = "{0}")
+    public static Collection<Object[]> methods() {
+        return Arrays.asList(new Object[]{ILPLinker.METHOD.COMPACT}, new Object[]{ILPLinker.METHOD.COLUMN_GENERATION});
+    }
+    final ILPLinker.METHOD method;
+    public ILPLinkerTest(ILPLinker.METHOD method) {
+        this.method = method;
+    }
+    Linker.LinkingResult<Pt> run(LinkingProblem<Pt> p, ILPCosts costs) {
+        return new ILPLinker(costs).setMethod(method).link(p);
+    }
+
     /** point on a line, with a quality */
     static class Pt implements GraphObject<Pt> {
         final int frame;
@@ -39,9 +54,6 @@ public class ILPLinkerTest {
                 .setQuality(p -> p.quality, Double.NEGATIVE_INFINITY, 1);
     }
 
-    static Linker.LinkingResult<Pt> link(LinkingProblem<Pt> p, ILPCosts costs) {
-        return new ILPLinker(costs).link(p);
-    }
 
     @Test
     public void twoParallelTracks() {
@@ -50,7 +62,7 @@ public class ILPLinkerTest {
             pts.add(new Pt(f, f * 0.5));
             pts.add(new Pt(f, 10 + f * 0.5));
         }
-        Linker.LinkingResult<Pt> res = link(problem(pts, 2, 0), new ILPCosts());
+        Linker.LinkingResult<Pt> res = run(problem(pts, 2, 0), new ILPCosts());
         assertEquals(8, res.graph.edgeCount());
         for (Pt p : pts) {
             assertTrue(res.isSelected(p));
@@ -64,8 +76,8 @@ public class ILPLinkerTest {
     @Test
     public void gapClosing() {
         List<Pt> pts = Arrays.asList(new Pt(0, 0), new Pt(1, 0.2), new Pt(3, 0.4), new Pt(4, 0.5));
-        assertEquals(2, link(problem(pts, 1, 0), new ILPCosts()).graph.edgeCount());
-        Linker.LinkingResult<Pt> gap = link(problem(pts, 1, 1), new ILPCosts());
+        assertEquals(2, run(problem(pts, 1, 0), new ILPCosts()).graph.edgeCount());
+        Linker.LinkingResult<Pt> gap = run(problem(pts, 1, 1), new ILPCosts());
         assertEquals(3, gap.graph.edgeCount());
         assertEquals(pts.get(1), gap.graph.getPrevious(pts.get(2)));
     }
@@ -79,14 +91,14 @@ public class ILPLinkerTest {
         Pt isolated = new Pt(2, 50, 0.5);
         Pt isolatedHQ = new Pt(2, 100, 1);
         List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0), new Pt(1, 0), bridge, new Pt(3, 0), new Pt(4, 0), isolated, isolatedHQ));
-        Linker.LinkingResult<Pt> res = link(problem(pts, 1, 0), new ILPCosts());
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 0), new ILPCosts());
         assertTrue(res.isSelected(bridge));
         assertFalse(res.isSelected(isolated));
         assertTrue(res.isSelected(isolatedHQ));
         assertEquals(4, res.graph.edgeCount());
         ILPCosts noSel = new ILPCosts();
         noSel.selectObjects = false;
-        assertTrue(link(problem(pts, 1, 0), noSel).isSelected(isolated));
+        assertTrue(run(problem(pts, 1, 0), noSel).isSelected(isolated));
     }
 
     /**
@@ -96,7 +108,7 @@ public class ILPLinkerTest {
     public void falsePositiveOnTrack() {
         Pt fp = new Pt(2, 0.9, 0.2);
         List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0), new Pt(1, 0), new Pt(2, 0), new Pt(3, 0), fp));
-        Linker.LinkingResult<Pt> res = link(problem(pts, 1, 1), new ILPCosts());
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 1), new ILPCosts());
         assertFalse(res.isSelected(fp));
         assertEquals(3, res.graph.edgeCount());
     }
@@ -107,12 +119,12 @@ public class ILPLinkerTest {
         List<Pt> pts = Arrays.asList(mother, d1, d2, new Pt(2, -0.3), new Pt(2, 0.3));
         ILPCosts costs = new ILPCosts();
         costs.splitCost = 0.1;
-        Linker.LinkingResult<Pt> noSplit = link(problem(pts, 1, 0), costs);
+        Linker.LinkingResult<Pt> noSplit = run(problem(pts, 1, 0), costs);
         assertEquals(1, noSplit.graph.getAllNexts(mother).size());
-        Linker.LinkingResult<Pt> withSplit = link(problem(pts, 1, 0).setSplitAndMerge(true, false), costs);
+        Linker.LinkingResult<Pt> withSplit = run(problem(pts, 1, 0).setSplitAndMerge(true, false), costs);
         assertEquals(2, withSplit.graph.getAllNexts(mother).size());
         costs.splitCost = 5; // too expensive
-        Linker.LinkingResult<Pt> expensive = link(problem(pts, 1, 0).setSplitAndMerge(true, false), costs);
+        Linker.LinkingResult<Pt> expensive = run(problem(pts, 1, 0).setSplitAndMerge(true, false), costs);
         assertEquals(1, expensive.graph.getAllNexts(mother).size());
     }
 
@@ -124,12 +136,12 @@ public class ILPLinkerTest {
         costs.splitCost = 0;
         costs.maxChildren = 3;
         costs.extraChildCost = 0;
-        assertEquals(3, link(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
+        assertEquals(3, run(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
         costs.extraChildCost = 5;
-        assertEquals(2, link(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
+        assertEquals(2, run(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
         costs.maxChildren = 2;
         costs.extraChildCost = 0;
-        assertEquals(2, link(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
+        assertEquals(2, run(problem(pts, 1, 0).setSplitAndMerge(true, false), costs).graph.getAllNexts(mother).size());
     }
 
     /**
@@ -147,7 +159,7 @@ public class ILPLinkerTest {
             }
             @Override public int maxFrameDiff() {return 1;}
         };
-        Linker.LinkingResult<Pt> res = link(problem(pts, 1, 0).setEventProbabilities(prov), new ILPCosts());
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 0).setEventProbabilities(prov), new ILPCosts());
         assertEquals(source, res.graph.getPrevious(b));
         assertNull(res.graph.getPrevious(a));
     }
@@ -156,9 +168,9 @@ public class ILPLinkerTest {
     public void pinnedLink() {
         Pt s = new Pt(0, 0), close = new Pt(1, 0.1), far = new Pt(1, 0.9);
         List<Pt> pts = Arrays.asList(s, close, far);
-        assertEquals(s, link(problem(pts, 1, 0), new ILPCosts()).graph.getPrevious(close));
+        assertEquals(s, run(problem(pts, 1, 0), new ILPCosts()).graph.getPrevious(close));
         LinkingProblem<Pt> p = problem(pts, 1, 0).addPinnedLink(s, far);
-        Linker.LinkingResult<Pt> res = link(p, new ILPCosts());
+        Linker.LinkingResult<Pt> res = run(p, new ILPCosts());
         assertEquals(s, res.graph.getPrevious(far));
         assertNull(res.graph.getPrevious(close));
     }
@@ -170,7 +182,7 @@ public class ILPLinkerTest {
     public void manyComponentsInParallel() {
         List<Pt> pts = new ArrayList<>();
         for (int track = 0; track < 50; ++track) for (int f = 0; f < 10; ++f) pts.add(new Pt(f, track * 10 + f * 0.1));
-        ILPLinker linker = new ILPLinker(new ILPCosts());
+        ILPLinker linker = new ILPLinker(new ILPCosts()).setMethod(method);
         linker.setMultiThread(true);
         Linker.LinkingResult<Pt> res = linker.link(problem(pts, 1, 1));
         assertEquals(50 * 9, res.graph.edgeCount());

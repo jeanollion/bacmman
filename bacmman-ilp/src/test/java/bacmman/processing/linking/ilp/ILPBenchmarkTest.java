@@ -34,10 +34,11 @@ public class ILPBenchmarkTest {
                 long t0 = System.currentTimeMillis();
                 bacmman.processing.linking.LinkingProblem<Pt> p = problem(pts, 1, 1);
                 bacmman.processing.linking.CandidateGraph<Pt> g = new bacmman.processing.linking.CandidateGraph<>(p, false);
-                ILPSolver<Pt> solver = new ILPSolver<>(g, costs).setNumThreads(threads).setVerbose(Boolean.getBoolean("ilp.verbose")).setTimeLimit(Double.parseDouble(System.getProperty("ilp.timelimit", "0")));
+                AbstractLinkingSolver<Pt> solver = ("cg".equals(System.getProperty("ilp.method")) ? new ColumnGenerationSolver<Pt>(g, costs).setSmoothing(Double.parseDouble(System.getProperty("ilp.smoothing", "0.5"))) : new ILPSolver<Pt>(g, costs));
+                solver.setNumThreads(threads).setVerbose(Boolean.getBoolean("ilp.verbose")).setTimeLimit(Double.parseDouble(System.getProperty("ilp.timelimit", "0")));
                 solver.solve();
                 long t1 = System.currentTimeMillis();
-                System.out.println(String.format("BENCH tracks=%d length=%d objects=%d links=%d threads=%d time=%dms objective=%.3f", nTracks, length, pts.size(), g.edges.size(), threads, t1 - t0, solver.getObjective()));
+                System.out.println(String.format("BENCH tracks=%d length=%d objects=%d links=%d threads=%d method=%s time=%dms objective=%.3f", nTracks, length, pts.size(), g.edges.size(), threads, solver.getClass().getSimpleName(), t1 - t0, solver.getObjective()));
             }
         }
     }
