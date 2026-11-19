@@ -1,0 +1,214 @@
+package bacmman.processing.linking;
+
+import bacmman.data_structure.GraphObject;
+import bacmman.data_structure.Region;
+import bacmman.processing.matching.GraphObjectMapper;
+import bacmman.processing.matching.trackmate.Spot;
+import bacmman.utils.UnaryPair;
+
+import java.util.*;
+import java.util.function.ToDoubleBiFunction;
+import java.util.function.ToDoubleFunction;
+import java.util.stream.Collectors;
+
+/**
+ * Description of a linking problem, independent of the solver (see {@link bacmman.plugins.Linker}).
+ * <ul>
+ *     <li>objects, registered with their region in a {@link GraphObjectMapper} so that the result can be written with {@link bacmman.processing.matching.ObjectGraph#setTrackLinks}</li>
+ *     <li>a custom square distance between two objects (as {@link Spot#squareDistanceTo}), +∞ if they cannot be linked. It may include a gap penalty</li>
+ *     <li>structural options: maximal distances, maximal gap, splits and merges (only between successive frames)</li>
+ *     <li>optional: object quality, link-event probabilities, temporal borders, pinned links</li>
+ * </ul>
+ * @param <S> graph object type
+ */
+public class LinkingProblem<S extends GraphObject<S>> {
+    final GraphObjectMapper<S> mapper;
+    final ToDoubleBiFunction<S, S> squareDistance;
+    double maxDistance = Double.POSITIVE_INFINITY;
+    double maxDistanceGap = Double.NaN;
+    int maxGap = 0;
+    boolean allowSplit = false, allowMerge = false;
+    ToDoubleFunction<S> quality;
+    double minQuality = Double.NEGATIVE_INFINITY;
+    double qualityThreshold = Double.NEGATIVE_INFINITY;
+    EventProbabilityProvider<S> eventProbabilities;
+    BorderInfo<S> borderInfo;
+    final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
+
+    /**
+     * @param mapper contains all objects of the problem with their regions
+     * @param squareDistance square distance between a source object (earlier frame) and a target object (later frame); +∞ if they cannot be linked. May include a gap penalty
+     */
+    public LinkingProblem(GraphObjectMapper<S> mapper, ToDoubleBiFunction<S, S> squareDistance) {
+        this.mapper = Objects.requireNonNull(mapper);
+        this.squareDistance = Objects.requireNonNull(squareDistance);
+    }
+
+    /**
+     * Problem whose distance is {@link Spot#squareDistanceTo}
+     */
+    public static <S extends Spot<S>> LinkingProblem<S> ofSpots(GraphObjectMapper<S> mapper) {
+        return new LinkingProblem<>(mapper, (s, t) -> s.squareDistanceTo(t));
+    }
+
+    // setters
+    /**
+     * @param maxDistance maximal distance between objects of successive frames
+     */
+    public LinkingProblem<S> setMaxDistance(double maxDistance) {
+        this.maxDistance = maxDistance;
+        return this;
+    }
+
+    /**
+     * @param maxGap maximal number of consecutive frames where an object can be missing (0 = links only between successive frames)
+     * @param maxDistanceGap maximal distance for links across gaps (including the gap penalty if the distance has one). NaN: same as {@link #getMaxDistance()}
+     */
+    public LinkingProblem<S> setGaps(int maxGap, double maxDistanceGap) {
+        if (maxGap < 0) throw new IllegalArgumentException("Max gap must be >= 0");
+        this.maxGap = maxGap;
+        this.maxDistanceGap = maxDistanceGap;
+        return this;
+    }
+
+    /**
+     * Splits and merges are only allowed between successive frames
+     */
+    public LinkingProblem<S> setSplitAndMerge(boolean allowSplit, boolean allowMerge) {
+        this.allowSplit = allowSplit;
+        this.allowMerge = allowMerge;
+        return this;
+    }
+
+    /**
+     * @param quality quality of each object (higher = more reliable)
+     * @param minQuality objects with lower quality are removed before linking
+     * @param qualityThreshold objects with quality at least equal to this value are high-quality objects (used by track-level rules)
+     */
+    public LinkingProblem<S> setQuality(ToDoubleFunction<S> quality, double minQuality, double qualityThreshold) {
+        this.quality = quality;
+        this.minQuality = minQuality;
+        this.qualityThreshold = qualityThreshold;
+        return this;
+    }
+
+    public LinkingProblem<S> setEventProbabilities(EventProbabilityProvider<S> eventProbabilities) {
+        this.eventProbabilities = eventProbabilities;
+        return this;
+    }
+
+    public LinkingProblem<S> setBorderInfo(BorderInfo<S> borderInfo) {
+        this.borderInfo = borderInfo;
+        return this;
+    }
+
+    /**
+     * Links that must be part of the solution (e.g. manually edited links)
+     */
+    public LinkingProblem<S> addPinnedLink(S source, S target) {
+        if (source.getFrame() > target.getFrame()) pinnedLinks.add(new UnaryPair<>(target, source));
+        else pinnedLinks.add(new UnaryPair<>(source, target));
+        return this;
+    }
+
+    // getters
+    public GraphObjectMapper<S> getMapper() {
+        return mapper;
+    }
+
+    /**
+     * @return objects of the problem whose quality is at least {@link #getMinQuality()}, by frame
+     */
+    public SortedMap<Integer, List<S>> getObjectsByFrame() {
+        return mapper.graphObjects().stream()
+                .filter(o -> quality == null || quality.applyAsDouble(o) >= minQuality)
+                .collect(Collectors.groupingBy(GraphObject::getFrame, TreeMap::new, Collectors.toList()));
+    }
+
+    /**
+     * @return square distance between {@param source} and {@param target}, whatever their frame order. +∞ if they cannot be linked
+     */
+    public double squareDistance(S source, S target) {
+        if (source.getFrame() > target.getFrame()) return squareDistance(target, source);
+        double d2 = squareDistance.applyAsDouble(source, target);
+        return Double.isNaN(d2) ? Double.POSITIVE_INFINITY : d2;
+    }
+
+    /**
+     * @return square distance if the two objects can be linked according to the maximal distances and the maximal gap, +∞ otherwise
+     */
+    public double linkSquareDistance(S source, S target) {
+        if (source.getFrame() > target.getFrame()) return linkSquareDistance(target, source);
+        int frameDiff = target.getFrame() - source.getFrame();
+        if (frameDiff <= 0 || frameDiff > maxGap + 1) return Double.POSITIVE_INFINITY;
+        double d2 = squareDistance(source, target);
+        double maxD = frameDiff == 1 ? maxDistance : getMaxDistanceGap();
+        return d2 <= maxD * maxD ? d2 : Double.POSITIVE_INFINITY;
+    }
+
+    public double getMaxDistance() {
+        return maxDistance;
+    }
+
+    public double getMaxDistanceGap() {
+        return Double.isNaN(maxDistanceGap) ? maxDistance : maxDistanceGap;
+    }
+
+    public int getMaxGap() {
+        return maxGap;
+    }
+
+    public boolean allowSplit() {
+        return allowSplit;
+    }
+
+    public boolean allowMerge() {
+        return allowMerge;
+    }
+
+    public boolean hasQuality() {
+        return quality != null;
+    }
+
+    public double getQuality(S object) {
+        return quality == null ? Double.NaN : quality.applyAsDouble(object);
+    }
+
+    public double getMinQuality() {
+        return minQuality;
+    }
+
+    public double getQualityThreshold() {
+        return qualityThreshold;
+    }
+
+    public boolean isHighQuality(S object) {
+        return quality == null || quality.applyAsDouble(object) >= qualityThreshold;
+    }
+
+    /**
+     * @return provider of link-event probabilities, or null if the problem has none: in that case solvers add no term depending on them
+     */
+    public EventProbabilityProvider<S> getEventProbabilities() {
+        return eventProbabilities;
+    }
+
+    /**
+     * @return temporal borders. Default: first and last frames of the problem
+     */
+    public BorderInfo<S> getBorderInfo() {
+        if (borderInfo == null) {
+            IntSummaryStatistics frames = mapper.graphObjects().stream().mapToInt(GraphObject::getFrame).summaryStatistics();
+            borderInfo = BorderInfo.frameRange(frames.getMin(), frames.getMax());
+        }
+        return borderInfo;
+    }
+
+    public Set<UnaryPair<S>> getPinnedLinks() {
+        return Collections.unmodifiableSet(pinnedLinks);
+    }
+
+    public Region getRegion(S object) {
+        return mapper.getRegion(object);
+    }
+}
