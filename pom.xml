@@ -38,6 +38,7 @@
         <module>bacmman-ctb</module>
         <module>bacmman-docker</module>
         <module>bacmman-distnet2d</module>
+        <module>bacmman-ilp</module>
         <module>bacmman-objectbox</module>
         <module>bacmman-test</module>
         <module>bacmman-mapdb</module>
