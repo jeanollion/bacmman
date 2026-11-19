@@ -1,0 +1,128 @@
+# ILP Linker — design
+
+Status: design agreed, implementation not started. Branch: `dev-ILPLinker` (from `dev`).
+The former `dev-ILPTracking` branch is abandoned (its model is infeasible: see "Lessons from dev-ILPTracking").
+
+## Goals
+
+- Link the whole graph of segmented objects at once (global optimisation), instead of frame-to-frame then segments (LAP).
+- Extensible constraints and costs.
+- Track length: soft cost (target distribution) and hard min/max.
+- Permissive (sensitive) segmentation + selection by the tracker using object quality, so that specificity is recovered by tracking.
+- Same usage as `LAPLinker` in `NestedSpotTracker` (custom distance), and usable from `DiSTNet2D` (with its link-multiplicity probabilities and split/merge post-processing).
+- Parameters tunable by hand (user-friendly units) and learnable / estimable from curated data, through an interface reusable by other plugins (LAP tracker, `SpotSegmenter`, …).
+- Scale target: ~5M objects over 1000 frames (dense 2D), several hours acceptable.
+
+## Reference: motile (Malin-Mayor, Lambert et al.)
+
+Candidate graph (nodes = detections, edges = candidate links, any frame gap); binary selection variables for nodes and edges;
+derived event indicators (appear, disappear, split, merge, continuation, split/merge edge, split/merge pairs) coupled by tight linear constraints (no big-M);
+linear costs `weight × feature + constant` per variable class; constraints `MaxParents`, `MaxChildren`, `ExclusiveNodes`, `Pin`, expressions;
+solved with SCIP or Gurobi (Gurobi ≈ 20× faster on 25k nodes / 253k edges); weights learnable (SSVM, SVM, MLP, grid search: similar results).
+Not in motile: track length, track-level rules, block-wise solving (future work).
+
+## Architecture
+
+- **`bacmman-core`** (no new dependency)
+  - `Linker` plugin interface: add objects, solve, write links into an `ObjectGraph<S>` (so `setTrackLinks` works as after `LAPLinker`).
+  - `TrackingProblem<S extends GraphObject<S>>`: objects, cost function `(S, S, gap) → cost or +∞` (as `squareDistanceTo` today), candidate link generation, node quality, optional providers (see below), enabled constraints.
+  - `LAPLinkerPlugin`: wrapper around the existing `LAPLinker` (ignores what it cannot do).
+  - `ObjectGraphComparison` engine (see "Comparing object graphs").
+  - Parameter estimation / learning interfaces (see "Parameter learning").
+- **New module `bacmman-ilp`** (depends on `ortools-java`): `ILPLinker` (CP-SAT backend; MPSolver/Gurobi backend possible later).
+- Trackers choose the solver with a `PluginParameter<Linker>`; no compile-time dependency on `bacmman-ilp`.
+
+## Model
+
+Data-structure limits (bacmman): split and merge only between successive frames; no many-to-many links; gaps only on continuation links.
+A track = one track head: no split or merge inside, gaps allowed.
+
+Variables (motile formulation): `x_v`, `x_e`; continuation `c_e = x_e ∧ ¬split(src) ∧ ¬merge(tgt)`;
+track start at v = `x_v − Σ_in c_e`; track end at v = `x_v − Σ_out c_e`; split / merge indicators; optional per-pair split/merge indicators.
+
+Costs (each = learnable weight × feature):
+- link cost from the cost function (+ per-gap penalty);
+- quality: hard minimum (objects removed before solving) + soft node cost;
+- track start / end / split / merge costs; optional extra cost per child beyond 2 (cells);
+- **optional** event probabilities: only when the problem has a provider (e.g. DiSTNet2D link multiplicity: none / one at gap g / several, backward and forward). Cost `−w·log p` on the matching indicator (none backward = start, several backward = merge, one at gap g = Σ continuation edges of gap g). Without a provider these terms do not exist.
+
+### Track length
+
+- Age `a_v` (frames since track start, gaps included): `a_v = 0` at a track start; continuation `u→v` ⇒ `a_v = a_u + gap` (conditional constraint, no big-M); hard max = upper bound of `a_v`; hard min: track end at v ⇒ `a_v ≥ Lmin − 1`.
+- Soft cost paid at each track end: `cost(L) = −log p(L) + log p(mode)` (≥ 0, 0 at the most likely length). A 40-frame track pays cost(40); two 20-frame tracks pay 0 + 0 + cut cost.
+- **Border tracks** (asymmetric): border defined relative to a border-reference parent object class (parameter; default parent / segmentation parent): an object is a start border if that parent has no previous object, an end border if it has no next object. Start-border tracks: no too-short penalty, no hard min; same for end-border tracks; too-long penalty and hard max always apply.
+
+### Track-level quality rules
+
+Propagated per-object state along continuation links: "has seen a high-quality object" flag (required at track end), or counter ("at least N"); running quality sum (minimum mean quality); "low-quality track start followed by a gap" forbidden (and symmetric at the end).
+
+### Pinning (option)
+
+When re-tracking a partly curated parent track, links marked `EDITED_LINK_PREV` / `EDITED_LINK_NEXT` are fixed.
+
+### Segmentation alternatives (generated on demand)
+
+Replaces DiSTNet2D `SOLVE_SPLIT_MERGE` and `SOLVE_SUCCESSIVE_DIVISIONS` (`mergeContact` stays post-processing).
+
+1. Solve with the base segmentation; merges/splits allowed with costs.
+2. For each merge/split in the solution (or above a cost threshold), ask the segmenter's `HypothesisGenerator`: `split(object) → parts`, `merge(objects) → region or null`; each alternative comes **with a cost given by the segmenter** (e.g. EDM interface value, merge criterion), with its own learnable weight.
+3. Add alternatives to the graph with conflict constraints (overlapping objects cannot both be selected); their candidate links come from the same cost function (DiSTNet2D: displacement and link probabilities averaged over the new region from the per-pixel predictions).
+4. Re-solve the window with the previous solution as hint; repeat until no new alternative (max iterations).
+5. Create only the selected new objects (`SegmentedObjectFactory`); alternatives are `Region`s inside the graph until then.
+
+Later: generate alternatives upfront (e.g. merges rejected by a small margin by region merging).
+
+## Scaling
+
+1. Connected components (exact).
+2. Time windows (~3× expected track length) with overlap; previous decisions pinned; age and quality state carried over. Track still running at a window edge = border track.
+3. Spatial tiles with margins for dense 2D data, solved in alternating order with margins pinned, in parallel.
+DiSTNet2D predictions are kept disk-backed for the whole parent track during tracking (confirmed).
+
+## Comparing object graphs
+
+Built from `plugins/plugins/measurements/SegmentationAndTrackingMetrics` (not the legacy one): extract its matching graph and error counting into a core engine `ObjectGraphComparison`; the measurement becomes a thin wrapper; the learner's evaluators use the same engine.
+
+- Inputs: two sets of objects per frame, from any source (e.g. curated dataset vs `Optimization` run).
+- Matching (`ObjectMatcher`), distance type chosen: overlap (existing modes: absolute, proportion, both), border to border, centre to centre; one-to-one assignment for distance modes; **separate matching-distance parameter**, default estimated from the curated objects (e.g. median spot radius).
+- Errors: FP, FN, over-/under-segmentation (intra / inter), Jaccard; wrong / missing links excluding errors caused only by segmentation; link type (continuation vs division / merge); fully correct tracks; division tolerance ±k frames.
+- To add: links across gaps (today only t−1 → t), merge links, single weighted score (CTC weights: NS 5, FN 10, FP 1, delete edge 1, add edge 1.5, change edge type 1) and TRA = 1 − AOGM / AOGM₀.
+- Segmentation-only score when links are absent.
+- Errors written as measurements and exportable as Selections for review.
+
+## Parameter learning (generic)
+
+- `TunableParameter`: reference to a parameter in a configuration tree (`ParameterUtils.getPath`), range, scale (linear/log), type (number, integer, boolean, choice).
+- `EstimableParameter`: a parameter estimates its value from a reference object graph, using the method's own functions. From ground truth alone: max linking distance (high quantile × margin), gap penalty (distance vs gap), max gap, track-length distribution (Kaplan–Meier, border tracks censored), start/end/division costs (−log rates). With permissive candidates (unmatched = negatives): quality threshold, `SpotSegmenter` thresholds (ROC).
+- `Evaluator` plugins (tracking, segmentation) on a curated selection: `prepare` caches expensive work (images, predictions, candidate graph), `evaluate(configuration)` returns the comparison score.
+- `ParameterLearner` plugins: grid / random search, CMA-ES / Nelder–Mead (any method); for `LinearCostModel` methods (ILP): logistic regression, later structured SVM; distributions estimated from statistics or entered by hand.
+- Trials run as `Optimization` runs (separate folders: curated data never overwritten); best values written back into the normal parameters. Missing curated links in the candidate graph are reported.
+- Entry points: GUI (next to Optimization) and headless task.
+
+## Datasets and computing
+
+Computations run on `jollionA6` (ssh, 16 cores, 125 GB, A6000); code in `~/Dev`, data in `/storage/Images`.
+
+| Dataset | Object class | Scope |
+|---|---|---|
+| `Muse/SpotTrainingSet/long/fluo151127v1-22082017corr` | Spots | selection `curated_bacteria` |
+| `Muse/SpotTrainingSet/long/fluo160428` | Spots | selection `curated_bacteria` |
+| `Muse/SpotTrainingSet/short/63ME121R-221208` | Spots | whole dataset |
+| `Silberzan/CuratedNuclei2` | Nuclei | last 2 positions (`…cropx32y256f300`, `New-04_sub10_00`) |
+| big dense uncurated dataset (~5M objects) | — | to be provided |
+
+## Lessons from dev-ILPTracking
+
+- Link-category bounds written `Σ edges + y ≤ 1` instead of `Σ edges ≤ 1 + M(1−y)`: any category other than "none" is infeasible, then `source + sink ≤ 1` makes every object infeasible.
+- Length constraints missing the object frame in the constant term; too-long constraint reversed.
+- Start frame propagated along every selected edge: merges force equal start frames; daughters inherit the mother's start.
+- Many big-M constraints and one-hot variables per object; graph tied to DiSTNet2D outputs.
+
+## Order of work
+
+1. Interfaces in core, `LAPLinkerPlugin`, `ObjectGraphComparison` engine.
+2. `bacmman-ilp` with the CP-SAT core model (selection, continuation, split/merge, start/end, gaps, quality, optional probabilities).
+3. Track length and track-level rules; pinning.
+4. Components, windows, tiles; benchmark.
+5. Integration in `NestedSpotTracker` and `DiSTNet2D` (alternatives on demand).
+6. Parameter estimation and learning.
