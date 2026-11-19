@@ -32,6 +32,30 @@ public class ILPCosts {
     /** probabilities are clipped to this minimal value before taking the logarithm */
     public double minProbability = 1e-4;
 
+    // track length (length in frames, gaps included). A track has no split or merge inside: it starts at an object with no previous continuation link (track start, split daughter, merge) and ends at an object with no next continuation link
+    /** hard minimal track length (0 = none). Not applied to tracks that start at a start border or end at an end border */
+    public int minTrackLength = 0;
+    /** hard maximal track length (0 = none). Applied to all tracks */
+    public int maxTrackLength = 0;
+    /** expected track-length distribution (null = no soft cost) */
+    public bacmman.processing.linking.TrackLengthDistribution trackLength;
+    /** weight of the soft track-length cost */
+    public double trackLengthWeight = 1;
+    /** the soft track-length cost of a track is capped to this value */
+    public double maxTrackLengthCost = 10;
+
+    // track-level quality rules
+    /** minimal number of high-quality objects (quality ≥ threshold of the problem) per track (0 = no rule) */
+    public int minHighQualityObjects = 0;
+    /** minimal mean quality of the objects of a track (NaN = no rule) */
+    public double minMeanQuality = Double.NaN;
+    /** a track cannot start with a low-quality object followed by a gap, nor end with a gap followed by a low-quality object */
+    public boolean forbidLowQualityGapExtremities = false;
+
+    public boolean hasTrackLevelTerms() {
+        return minTrackLength > 1 || maxTrackLength > 0 || (trackLength != null && trackLengthWeight != 0) || minHighQualityObjects > 0 || !Double.isNaN(minMeanQuality) || forbidLowQualityGapExtremities;
+    }
+
     public ILPCosts duplicate() {
         ILPCosts c = new ILPCosts();
         c.distanceWeight = distanceWeight;
@@ -47,6 +71,14 @@ public class ILPCosts {
         c.qualityWeight = qualityWeight;
         c.probabilityWeight = probabilityWeight;
         c.minProbability = minProbability;
+        c.minTrackLength = minTrackLength;
+        c.maxTrackLength = maxTrackLength;
+        c.trackLength = trackLength;
+        c.trackLengthWeight = trackLengthWeight;
+        c.maxTrackLengthCost = maxTrackLengthCost;
+        c.minHighQualityObjects = minHighQualityObjects;
+        c.minMeanQuality = minMeanQuality;
+        c.forbidLowQualityGapExtremities = forbidLowQualityGapExtremities;
         return c;
     }
 }

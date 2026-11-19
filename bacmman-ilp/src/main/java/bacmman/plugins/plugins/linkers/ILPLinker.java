@@ -7,6 +7,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.MultiThreaded;
 import bacmman.processing.linking.CandidateGraph;
 import bacmman.processing.linking.LinkingProblem;
+import bacmman.processing.linking.TrackLengthDistribution;
 import bacmman.processing.linking.ilp.ILPCosts;
 import bacmman.processing.linking.ilp.ILPSolver;
 import bacmman.processing.matching.ObjectGraph;
@@ -36,7 +37,29 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
     BoundedNumberParameter qualityWeight = new BoundedNumberParameter("Quality Weight", 3, 1, 0, null).setHint("Additional reward per unit of quality above the quality threshold (penalty below the threshold)" + UNIT + " per unit of quality");
     ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, selectionReward, qualityWeight);
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
-    BoundedNumberParameter timeLimit = new BoundedNumberParameter("Time Limit", 1, 0, 0, null).setHint("Maximal solving time per connected group of objects, in seconds. 0: no limit. When reached, the best solution found so far is used");
+    // track length
+    static final String TRACK_DEF = "<br />A track is a sequence of linked objects without split or merge (gaps allowed); its length is counted in frames, gaps included. A track ends at a split or merge, and a new one starts after it";
+    BoundedNumberParameter minTrackLength = new BoundedNumberParameter("Min. Track Length", 0, 0, 0, null).setHint("Hard minimal track length (frames). 0: no limit.<br />Not applied to tracks that start at the first frame of the parent track, or end at its last frame (objects may exist before / after). Only applied if <em>Select Objects</em> is set" + TRACK_DEF);
+    BoundedNumberParameter maxTrackLength = new BoundedNumberParameter("Max. Track Length", 0, 0, 0, null).setHint("Hard maximal track length (frames). 0: no limit. Applied to all tracks" + TRACK_DEF);
+    public enum LENGTH_DISTRIBUTION {NONE, GAUSSIAN, LOG_NORMAL, GAMMA}
+    EnumChoiceParameter<LENGTH_DISTRIBUTION> lengthDistribution = new EnumChoiceParameter<>("Expected Track Length", LENGTH_DISTRIBUTION.values(), LENGTH_DISTRIBUTION.NONE).setHint("Soft cost on track lengths: a track of length L costs weight × (-log p(L) + log p(most likely length)), where p is the chosen distribution. For instance, with an expected length of 20 frames, a track of 40 frames is likely to be split in two.<br />Tracks that start at the first frame of the parent track, or end at its last frame, are only penalized for being too long<ul><li>GAUSSIAN: symmetric</li><li>LOG_NORMAL, GAMMA: right-skewed (long tracks are less penalized than short ones), e.g. cell-cycle durations</li></ul>" + TRACK_DEF);
+    BoundedNumberParameter lengthMean = new BoundedNumberParameter("Mean Length", 1, 20, 1, null).setHint("Mean track length (frames)");
+    BoundedNumberParameter lengthSD = new BoundedNumberParameter("Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation of the track length (frames)");
+    BoundedNumberParameter lengthWeight = new BoundedNumberParameter("Weight", 3, 1, 0, null).setHint("Weight of the track-length cost" + UNIT);
+    BoundedNumberParameter lengthMaxCost = new BoundedNumberParameter("Max. Cost", 3, 10, 0, null).setHint("The track-length cost of a track is capped to this value" + UNIT);
+    ConditionalParameter<LENGTH_DISTRIBUTION> lengthDistributionCond = new ConditionalParameter<>(lengthDistribution)
+            .setActionParameters(LENGTH_DISTRIBUTION.GAUSSIAN, lengthMean, lengthSD, lengthWeight, lengthMaxCost)
+            .setActionParameters(LENGTH_DISTRIBUTION.LOG_NORMAL, lengthMean, lengthSD, lengthWeight, lengthMaxCost)
+            .setActionParameters(LENGTH_DISTRIBUTION.GAMMA, lengthMean, lengthSD, lengthWeight, lengthMaxCost);
+    GroupParameter trackLengthParameters = new GroupParameter("Track Length", minTrackLength, maxTrackLength, lengthDistributionCond).setHint("Constraints and costs on the length of tracks" + TRACK_DEF);
+    // track quality rules
+    BoundedNumberParameter minHQObjects = new BoundedNumberParameter("Min. High-Quality Objects", 0, 0, 0, null).setHint("Each track must contain at least this number of high-quality objects (quality at least equal to the quality threshold of the tracker). 0: no rule. Only applied if <em>Select Objects</em> is set");
+    BooleanParameter useMinMeanQuality = new BooleanParameter("Min. Mean Quality", false).setHint("If set, the mean quality of the objects of each track must be at least the given value. Only applied if <em>Select Objects</em> is set");
+    BoundedNumberParameter minMeanQuality = new BoundedNumberParameter("Value", 3, 0, null, null);
+    ConditionalParameter<Boolean> minMeanQualityCond = new ConditionalParameter<>(useMinMeanQuality).setActionParameters(true, minMeanQuality);
+    BooleanParameter forbidLQGapExtremities = new BooleanParameter("No Low-Quality Extremity with Gap", false).setHint("If set, a track cannot start with a low-quality object followed by a gap, nor end with a gap followed by a low-quality object. Only applied if <em>Select Objects</em> is set");
+    GroupParameter trackQualityParameters = new GroupParameter("Track Quality Rules", minHQObjects, minMeanQualityCond, forbidLQGapExtremities).setHint("Rules on the quality of the objects of each track. Only used if the tracker provides object qualities" + TRACK_DEF);
+    BoundedNumberParameter timeLimit =new BoundedNumberParameter("Time Limit", 1, 0, 0, null).setHint("Maximal solving time per connected group of objects, in seconds. 0: no limit. When reached, the best solution found so far is used");
     BoundedNumberParameter relativeGap = new BoundedNumberParameter("Relative Gap", 5, 0, 0, 1).setHint("The solver stops when the cost of the best solution found is within this fraction of the optimal cost (e.g. 0.001). 0: optimal solution");
     GroupParameter solverParameters = new GroupParameter("Solver", timeLimit, relativeGap).setHint("Parameters of the integer programming solver (OR-Tools CP-SAT)");
     int numThreads = 1;
@@ -60,7 +83,40 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         selectionReward.setValue(c.selectionReward);
         qualityWeight.setValue(c.qualityWeight);
         probabilityWeight.setValue(c.probabilityWeight);
+        minTrackLength.setValue(c.minTrackLength);
+        maxTrackLength.setValue(c.maxTrackLength);
+        lengthWeight.setValue(c.trackLengthWeight);
+        lengthMaxCost.setValue(c.maxTrackLengthCost);
+        if (c.trackLength == null) lengthDistribution.setSelectedEnum(LENGTH_DISTRIBUTION.NONE);
+        minHQObjects.setValue(c.minHighQualityObjects);
+        useMinMeanQuality.setSelected(!Double.isNaN(c.minMeanQuality));
+        if (!Double.isNaN(c.minMeanQuality)) minMeanQuality.setValue(c.minMeanQuality);
+        forbidLQGapExtremities.setSelected(c.forbidLowQualityGapExtremities);
+        this.customTrackLength = c.trackLength;
         return this;
+    }
+
+    /**
+     * @param distribution distribution used instead of the parametric one (e.g. estimated from curated tracks); null to use the parametric one
+     */
+    public ILPLinker setTrackLengthDistribution(TrackLengthDistribution distribution) {
+        this.customTrackLength = distribution;
+        return this;
+    }
+
+    TrackLengthDistribution customTrackLength;
+
+    TrackLengthDistribution getTrackLengthDistribution() {
+        if (customTrackLength != null) return customTrackLength;
+        double mean = lengthMean.getDoubleValue(), sd = lengthSD.getDoubleValue();
+        int maxL = maxTrackLength.getIntValue() > 0 ? maxTrackLength.getIntValue() : (int) Math.ceil(mean + 10 * sd);
+        switch (lengthDistribution.getSelectedEnum()) {
+            case GAUSSIAN: return TrackLengthDistribution.gaussian(mean, sd, maxL);
+            case LOG_NORMAL: return TrackLengthDistribution.logNormal(mean, sd, maxL);
+            case GAMMA: return TrackLengthDistribution.gamma(mean, sd, maxL);
+            case NONE:
+            default: return null;
+        }
     }
 
     public ILPCosts getCosts() {
@@ -77,12 +133,20 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         c.selectionReward = selectionReward.getDoubleValue();
         c.qualityWeight = qualityWeight.getDoubleValue();
         c.probabilityWeight = probabilityWeight.getDoubleValue();
+        c.minTrackLength = minTrackLength.getIntValue();
+        c.maxTrackLength = maxTrackLength.getIntValue();
+        c.trackLength = getTrackLengthDistribution();
+        c.trackLengthWeight = lengthWeight.getDoubleValue();
+        c.maxTrackLengthCost = lengthMaxCost.getDoubleValue();
+        c.minHighQualityObjects = minHQObjects.getIntValue();
+        c.minMeanQuality = useMinMeanQuality.getSelected() ? minMeanQuality.getDoubleValue() : Double.NaN;
+        c.forbidLowQualityGapExtremities = forbidLQGapExtremities.getSelected();
         return c;
     }
 
     @Override
     public EnumSet<FEATURE> supportedFeatures() {
-        return EnumSet.of(FEATURE.GAPS, FEATURE.SPLIT_MERGE, FEATURE.OBJECT_SELECTION, FEATURE.EVENT_PROBABILITIES, FEATURE.PINNED_LINKS);
+        return EnumSet.of(FEATURE.GAPS, FEATURE.SPLIT_MERGE, FEATURE.OBJECT_SELECTION, FEATURE.TRACK_LENGTH, FEATURE.EVENT_PROBABILITIES, FEATURE.TRACK_QUALITY_RULES, FEATURE.PINNED_LINKS);
     }
 
     @Override
@@ -105,7 +169,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, solverParameters};
+        return new Parameter[]{distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, solverParameters};
     }
 
     @Override

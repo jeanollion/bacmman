@@ -111,6 +111,25 @@ Computations run on `jollionA6` (ssh, 16 cores, 125 GB, A6000); code in `~/Dev`,
 | `Silberzan/CuratedNuclei2` | Nuclei | last 2 positions (`…cropx32y256f300`, `New-04_sub10_00`) |
 | big dense uncurated dataset (~5M objects) | — | to be provided |
 
+## Benchmarks of the compact model (step 3, synthetic, jollionA6 CPU)
+
+Base model (selection, gaps, links, start/end; no track-level terms): 1,600 objects / 14,000 candidate links (10 close tracks × 160 frames) in 0.6 s, proven optimal.
+
+Track length with age states (`ILPSolver.addTrackLengthStates`), Gaussian expected length 20 ± 3:
+- one isolated track: LP bound exact at the root once the LP is complete from the start (`linearization_level 2`, `add_lp_constraints_lazily false`); 40 / 80 / 160 objects in 0.9 / 2.1 / 5.3 s, time spent in presolve and model loading.
+- 3 close tracks (links between tracks possible) × 40 frames = 120 objects: 55 s (1 worker), 70 s (8 workers) to prove optimality. A hard maximum alone: 18 s. With a 10 s limit (8 workers) solutions are far from optimal (3×40: −128 vs −141; 10×40: −116 vs ≈ −470); with 2 s, no solution.
+- Cause: when tracks can exchange links, the linear relaxation mixes "young" and "old" tracks fractionally, so the bound is weak and the search explodes. The previous formulation (integer age + element table) was worse (> 10 min for one track of 40 frames).
+
+Conclusion: the compact model is kept for problems without track-level terms (fast, exact) and for small unambiguous components. Track-level terms need a formulation where a track is a variable: see "Proposed: column generation".
+
+## Proposed: column generation for track-level terms
+
+A track (no split or merge inside, gaps allowed) becomes a column whose cost is computed exactly: links, object rewards, length cost (with border asymmetry), event probabilities of its continuation links. Hard rules (min/max length, high-quality count, mean quality, low-quality extremities with gap) are simply which tracks may be generated.
+- Master (per component / window): choose tracks (each object in at most one track) plus split/merge links between track ends and track starts, track start / end costs, split / merge costs.
+- Pricing: shortest path over (object, age[, rule state]) in the DAG of candidate continuation links with reduced costs, all starts at once: O(links × ages) per round.
+- Price-and-branch: solve the linear master with GLOP until no negative-reduced-cost track exists, then the integer master over the generated tracks with CP-SAT (warm-started with the compact base solution).
+- The linear relaxation of a track formulation cannot mix ages within a track, so it is much tighter than the age-state model.
+
 ## Lessons from dev-ILPTracking
 
 - Link-category bounds written `Σ edges + y ≤ 1` instead of `Σ edges ≤ 1 + M(1−y)`: any category other than "none" is infeasible, then `source + sink ≤ 1` makes every object infeasible.
