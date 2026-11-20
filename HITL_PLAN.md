@@ -6,7 +6,7 @@ Worktrees, all on branch `bacmman-hitl` / `hitl`, created from `dev`:
 - `~/Dev/dataset_iterator-hitl`
 - `~/Dev/training_scripts-hitl`
 
-Status: **design, nothing implemented yet**.
+Status: **implemented (phases 0-6)**, see *Implementation status* at the end.
 
 Example data:
 - Prediction dataset `/data/Images/LJP/Irshad/IT012P_Jean`: 7 single-frame 8-bit positions, ~948×870, one of 716×692; one class `Disk`, segmented with `ProbabilityMapSegmenter`.
@@ -229,3 +229,21 @@ Exchange in the working dir:
 - Class weights and `NonVoidIterator` recomputed on refresh; extreme imbalance at the start.
 - No validation set by default in HITL (optional hold-out later).
 - 8 workers + shared memory: restarting the enqueuer on each refresh must stay cheap. Otherwise, refresh less often or use fewer workers in HITL.
+
+---
+
+## Implementation status (rev. 3)
+
+Decisions from review: predictions use `ProbabilityMapSegmenter.manualSegment` with a margin (DiSTNet2D-like), and the engine is a `DockerEngine` in *human-in-the-loop* mode, set automatically on the foreground class manual segmenter when a session starts (no separate engine plugin). The example dataset is modified in place.
+
+| Phase | Where | What |
+|---|---|---|
+| 0 | dataset_iterator `hitl` | heterogeneous shapes with fixed-shape tiling (no warning, batch kept, per-shape groups), padding of small images, `MultiChannelIterator.refresh()`, NaN stride fix when image == tile |
+| 1 | bacmman | `RegionPopulation.drawInterfaceContours` (1 px, one side), `MultiClass` "Contours from instances", PixMClass "Automatic Contours" |
+| 2 | bacmman core | `SelectionTracker`: tracked selections (persisted flag), ADDED / READDED / REMOVED events, deleted objects removed (before relabel), index-path remapping in `SegmentedObject.relabelChildren` |
+| 3 | bacmman core / dl | `CropManager` (tile-relative), `HITLSession` (debounced sync, one .h5 per crop version, atomic manifest) |
+| 4 | dataset_iterator / training_scripts `hitl` | `dataset_iterator.hitl` (HITLDatasetIO, PredictionServer, HITLControl, callback); `training_pixmclass.py --hitl` |
+| 5 | bacmman dl / gui | `HumanInTheLoopTrainer` (PixMClass), `HITLParameters` section, `DockerEngine` HITL mode, training tab: right-click on *Start* → *Start Human-in-the-loop training*, *Stop* = graceful stop (weights saved) |
+| 6 | bacmman dl | `ProbabilityMapSegmenter`: *Manual Segmentation Margin* (0 = legacy whole-image prediction), `configure(...)` |
+
+Dev image: `training_scripts-hitl/dockerfiles/build_hitl_dev.sh [tf version]` builds `pixmclass:hitldev-<tf>` from the local hitl worktrees; select it as *Docker Image* in the training configuration.
