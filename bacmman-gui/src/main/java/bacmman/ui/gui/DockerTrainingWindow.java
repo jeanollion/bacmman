@@ -854,6 +854,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         hitlSession = session;
         GUI.getInstance().populateSelections(); // HITL selections may have been created
         session.setSelectionState(GUI.getInstance().getSelections());
+        GUI.getInstance().updateConfigurationTree(); // manual segmenter has been replaced
         GUI.getInstance().updateSelectionListUI();
         GUI.updateRoiDisplayForSelections();
         currentProgressBar = trainingProgressBar;
@@ -885,6 +886,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         Runnable restore = () -> {
             if (!GUI.hasInstance()) return;
             session.restoreSelectionState(GUI.getInstance().getSelections());
+            GUI.getInstance().updateConfigurationTree(); // manual segmenter has been restored
             GUI.getInstance().updateSelectionListUI();
             GUI.updateRoiDisplayForSelections();
         };

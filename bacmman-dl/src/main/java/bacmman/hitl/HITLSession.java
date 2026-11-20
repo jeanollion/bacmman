@@ -170,6 +170,7 @@ public class HITLSession implements SelectionTracker.Listener {
                 Thread.currentThread().interrupt();
             }
         }
+        restoreManualSegmenter();
         if (active == this) active = null;
         logger_.accept("Human-in-the-loop session stopped");
     }
@@ -435,12 +436,37 @@ public class HITLSession implements SelectionTracker.Listener {
     /**
      * Ensures that the manual segmenter of the foreground object class uses the model trained in the loop
      */
-    protected void ensureManualSegmenter() {
+    public static final String PREVIOUS_MANUAL_SEGMENTER = "previous_manual_segmenter.json", HITL_MANUAL_SEGMENTER = "hitl_manual_segmenter.json";
+    JSONObject previousManualSegmenter; // configuration of the manual segmenter before the session, restored at stop
+
+    protected PluginParameter<ManualSegmenter> getManualSegmenterParameter() {
         Structure s = mDAO.getExperiment().getStructure(fgOC);
-        PluginParameter<ManualSegmenter> msParam = (PluginParameter<ManualSegmenter>)s.getChildren().stream()
+        return (PluginParameter<ManualSegmenter>)s.getChildren().stream()
                 .filter(p -> p instanceof PluginParameter && ManualSegmenter.class.equals(((PluginParameter<?>)p).getPluginType()))
                 .findFirst().orElseThrow(() -> new RuntimeException("Manual segmenter parameter not found"));
+    }
+
+    /**
+     * Replaces the manual segmenter of the foreground object class by the one that uses the model trained in the loop (see {@link HumanInTheLoopTrainer#getHITLManualSegmenter(ManualSegmenter, int)}).
+     * The previous segmenter is saved (also in a file, in case the session is not stopped properly) and restored by {@link #restoreManualSegmenter()}.
+     * The configuration of the HITL segmenter (e.g. thresholds tuned by the user) is saved at stop and re-used at next start.
+     */
+    protected void ensureManualSegmenter() {
+        Structure s = mDAO.getExperiment().getStructure(fgOC);
+        PluginParameter<ManualSegmenter> msParam = getManualSegmenterParameter();
         ManualSegmenter current = msParam.instantiatePlugin();
+        Path prevFile = hitlDir.resolve(PREVIOUS_MANUAL_SEGMENTER);
+        JSONObject prevFromFile = readJSON(prevFile);
+        if (trainer.isHITLManualSegmenter(current) && prevFromFile != null) previousManualSegmenter = prevFromFile; // previous session was not stopped properly
+        else {
+            previousManualSegmenter = (JSONObject)msParam.toJSONEntry();
+            writeJSON(prevFile, previousManualSegmenter);
+        }
+        JSONObject hitlConf = readJSON(hitlDir.resolve(HITL_MANUAL_SEGMENTER));
+        if (hitlConf != null && !trainer.isHITLManualSegmenter(current)) { // re-use configuration of previous sessions
+            msParam.initFromJSONEntry(hitlConf);
+            current = msParam.instantiatePlugin();
+        }
         boolean set = !trainer.isHITLManualSegmenter(current);
         int margin = (int)Math.round(params.getPredictionMarginFactor() * Math.max(tileX, tileY));
         s.setManualSegmenter(trainer.getHITLManualSegmenter(current, margin)); // user-defined parameters (thresholds, margin) are kept if the segmenter is already set
@@ -451,6 +477,26 @@ public class HITLSession implements SelectionTracker.Listener {
         else logger.error("Model parameter not found in manual segmenter: could not configure it from metadata");
         if (!mDAO.isConfigurationReadOnly()) mDAO.storeExperiment();
         logger_.accept("Human-in-the-loop: manual segmenter of object class " + s.getName() + (set ? " has been set to use the model trained in the loop" : " configured from the model trained in the loop"));
+    }
+
+    /**
+     * Restores the manual segmenter of the foreground object class that was set before the session. The configuration of the HITL segmenter is saved for next sessions
+     */
+    protected void restoreManualSegmenter() {
+        if (previousManualSegmenter == null) return;
+        try {
+            PluginParameter<ManualSegmenter> msParam = getManualSegmenterParameter();
+            if (trainer.isHITLManualSegmenter(msParam.instantiatePlugin())) writeJSON(hitlDir.resolve(HITL_MANUAL_SEGMENTER), (JSONObject)msParam.toJSONEntry());
+            msParam.initFromJSONEntry(previousManualSegmenter);
+            if (!mDAO.isConfigurationReadOnly()) mDAO.storeExperiment();
+            deleteSilently(hitlDir.resolve(PREVIOUS_MANUAL_SEGMENTER));
+            logger_.accept("Human-in-the-loop: manual segmenter of object class " + mDAO.getExperiment().getStructure(fgOC).getName() + " restored");
+        } catch (Exception e) {
+            logger.error("Could not restore manual segmenter", e);
+            logger_.accept("Human-in-the-loop: could not restore manual segmenter: " + e.getMessage() + ". Its previous configuration is in " + hitlDir.resolve(PREVIOUS_MANUAL_SEGMENTER));
+            return;
+        }
+        previousManualSegmenter = null;
     }
 
     protected static <P extends Parameter> P findParameter(Parameter root, Class<P> clazz) {
