@@ -1,6 +1,6 @@
 # ILP Linker — design
 
-Status: design agreed, implementation not started. Branch: `dev-ILPLinker` (from `dev`).
+Status: implemented (compact model with exact LP presolve, column generation, optional tiling). Branch: `dev-ILPLinker` (from `dev`).
 The former `dev-ILPTracking` branch is abandoned (its model is infeasible: see "Lessons from dev-ILPTracking").
 
 ## Goals
@@ -175,6 +175,55 @@ Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on Nu
 - Not globally optimal: measure against whole-problem solutions where possible; optional repair pass on seams.
 - Automatic dimensions: only components above a target size (in candidate links, decreasing with candidates per object, calibrated by benchmarks) are tiled. Spatial margin = c × longest candidate link; temporal margin = maxGap + 1, and windows ≥ 2–3 × expected / max track length with track-length terms. Cut the axis with the lowest overhead (L + 2·margin) / L until tiles are below the target: fast cells → cut in time; slow cells / long movies / track-length terms → cut in space. Optional self-check: solve a sample tile with a doubled margin and compare core decisions.
 - Modes: none (default) / automatic / manual.
+
+### Implementation (`TiledSolver`, `Tiling`; `ILPLinker` parameter "Tiling" in the Solver group)
+
+- Hook: `AbstractLinkingSolver.solve()` sends connected components above the target (automatic: candidate links > target / max(1, links per object), default target 200,000; manual: ≥ 100 objects) to a `TiledSolver`, which chooses margins and grid first; a component that fits in one tile goes back to the normal (exact, parallel) path. Each tile is solved by a fresh solver of the same kind (`duplicate`) on a sub-graph (`CandidateGraph.subGraph`), so both methods (compact with its LP presolve, column generation) run unchanged inside tiles.
+- Axes: position coordinates (`LinkingProblem.getPositionFunction()`, if set) and time; without positions only time is cut. Grid of equal cores over the bounding box of the component; region = core ± margin.
+- Margins: spatial = `marginFactor` (default 2) × longest candidate link; temporal = `marginFactor` × longest frame difference of a link, at least the typical track length (mode of the length distribution / max / min length) with track-level terms. Minimal core = max(margin, 2 × reach): tiles of the same colour are then separated by a core wider than twice the reach of a link, so they never decide links touching the same object (no conflicts in parallel).
+- Colours: parity of the grid index on each cut axis (≤ 2^3 = 8 rounds); tiles of a colour are solved in parallel (threads split between them). Decisions are visible to a tile only if made in an earlier round (`decidedRound`), so concurrent writes are never read.
+- Tile model: region objects minus discarded ones; links decided absent are removed; kept objects are fixed (`fixedNodes`: x = 1 in CP-SAT and in the LP; cover = 1 in the column-generation master); links decided present are pinned. **Halo**: a decided-present link between a region object and an object outside the region is included with that object, so that the degree / split / merge constraints of region objects are complete (otherwise an object linked across the seam could get a second link).
+- Tile borders (`borderInfo` override): an object with a candidate link that leaves the model (and is not decided absent) is a start / end border: no start / end cost, only the too-long part of the length cost (tracks running out of a window are border tracks).
+- Inherited track state (`TrackState`: age, start-border flag, high-quality count, quality sum, counts including the object): computed for an object whose decided incoming continuation comes from outside the model, by walking back along decided continuation links; the chain start is a border if it has undecided incoming links. Used by the compact model (initial age state / layer, h and q start values; no low-quality-gap start rule) and by column generation (track length, feasibility, pricing start labels).
+- Only core decisions are committed (core objects and their outgoing links). The objective of a tiled component is evaluated with `SolutionEvaluator` (full model, unrounded costs, plus counts of violated structural constraints and hard track rules).
+- Optional self-check (automatic mode): the largest first-colour tile is solved with its margin and with a doubled margin; if core decisions differ, margins are enlarged (factor × 2, then × 3).
+- Column generation in tiles: tracks of the base solution that contain fixed objects are kept as columns even if they violate a hard rule, so that the base solution stays a feasible hint (otherwise CP-SAT could stall on the integer master).
+
+### Results
+
+Synthetic 2D problems (`TilingTest`: random walks with divisions, 5 % missed detections, 5 % low-quality false positives; split distance 1.5 × max distance; tiled vs whole, both evaluated with `SolutionEvaluator`; decisions = objects + links selected in either solution; "near seams" = less than one margin from a seam). No structural or track-rule violation in any tiled solution.
+
+| test | objects / links | tiles | cost diff | agreement (near seams / elsewhere) |
+|---|---|---|---|---|
+| compact, space × time (80 px, 10 frames) | 8,476 / 22,247 | 81 | +0.002 % | 0.9992 (0.9982 / 1.0000) |
+| compact, time only (no positions, 8 frames) | 7,015 / 19,461 | 85 | +0.006 % | 0.9968 (0.9955 / 0.9986) |
+| compact, automatic (small target) + self-check | 7,940 / 20,312 | 10 | 0 | 1.0000 (self-check agreement 1.0) |
+| compact, min length 3 + 2 high-quality objects (8 frames) | 921 / 1,162 | 8 | 0 | 1.0000 |
+| column generation, length cost (Gaussian 25 ± 8) + max 60 + 1 HQ, space (25 px) | 2,353 / 5,735 | 4 | 0 | 1.0000 |
+| same, time windows of 10 frames + 6 margin (< track length) | 2,353 / 5,735 | 18 | −0.14 % (better: CG is heuristic) | 0.9975 (0.9923 / 1.0000) |
+
+NucActin (compact, 75 px, split distance 20 px, 8 threads, automatic tiling):
+
+| frames | objects / links | untiled | tiled | grid (x, y, t) | comparison |
+|---|---|---|---|---|---|
+| 0–49 | 128,300 / 656,464 | 11.5 s | 7.0 s | 4 × 4 × 5 (cores 836 px / 10 frames, margins 150 px / 2 frames), 8 rounds, overhead 1.61 | same cost (−153,804.98), 0 objects and 10 links differ (equal-cost alternatives) |
+| 0–720 (whole movie) | 1,843,011 / 9,388,399 (one component of 1.84M objects / 9.38M links) | 246 s, 21.6 GB heap (LP 243 s, relaxation integral in all 31 parts: optimal) | 80 s, 13.2 GB | 4 × 4 × 66 = 1,056 tiles (cores 837 px / 10.9 frames), 8 rounds, overhead 1.64 | cost diff +0.001 (−2,209,534.37), 0 objects and 72 links differ out of 3.68M decisions (agreement 0.99998) |
+
+Calibration of the target (whole movie, tiled only; target per tile = target / 5.09 links per object; time and heap after solving, 8 threads, machine shared with another job):
+
+| target | tiles (x, y, t) | overhead (Σ region links / links) | time | heap | cost diff vs untiled |
+|---|---|---|---|---|---|
+| 50,000 | 11 × 12 × 192 = 25,344 | 4.38 | 243 s | 13.1 GB | +0.35 |
+| 200,000 (default) | 4 × 4 × 66 = 1,056 | 1.64 | 80 s | 13.2 GB | +0.001 |
+| 800,000 | 2 × 2 × 32 = 128 | 1.26 | 70 s | 17.6 GB | ≈ 0 |
+| 3,200,000 | 1 × 1 × 17 (time only) | 1.04 | 71 s | 22.1 GB | ≈ 0 |
+
+Conclusions: with the exact LP presolve, NucActin at 75 px is solved optimally without tiles even for the whole movie (4 min, ~22 GB); tiling divides time by ~3 (smaller LPs, parallel tiles) and peak memory by ~1.7 with no measurable loss (differences are equal-cost alternatives). Slow cells and a large search radius → large spatial margins (150 px), so the automatic grid cuts mostly in time. Tiles that are too small (target 50k) pay a large margin overhead. The default target (200,000 / links per object) is kept. Column generation with track-length terms is much slower per object than the compact model; inside tiles it works (inherited states, border tracks) but its integer master can be hard: give it a time limit.
+
+Known limitations / follow-ups:
+- Column generation throws when the integer master has no solution within the time limit (status UNKNOWN), instead of falling back to the base (compact) solution.
+- Inherited state assumes that decided links into an object stay a continuation (a later merge at that object, decided by another tile, would change it): only relevant when merges are allowed.
+- Margin decisions near the outer border of the region use truncated borders (no start / end cost): the self-check measures the effect on core decisions.
 
 ## Lessons from dev-ILPTracking
 
