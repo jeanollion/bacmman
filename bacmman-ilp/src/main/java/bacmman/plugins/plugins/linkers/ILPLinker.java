@@ -26,6 +26,27 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
     public final static Logger logger = LoggerFactory.getLogger(ILPLinker.class);
     static final String UNIT = "<br />Unit: cost of a link between successive frames at the maximal distance";
 
+    // linking settings (applied by configure(problem), see Linker)
+    static final String DUNIT = "<br />Unit: distance unit of the tracker that uses this linker";
+    BoundedNumberParameter maxDistance = new BoundedNumberParameter("Maximum Linking Distance (FTF)", 3, 0.4, 0, null).setEmphasized(true).setHint("Largest distance between objects of successive frames that can be linked. Candidate links beyond this distance are not considered" + DUNIT);
+    BoundedNumberParameter maxGap = new BoundedNumberParameter("Maximum Frame Gap", 0, 1, 0, null).setEmphasized(true).setHint("Maximum number of consecutive frames in which an object can be missing while still being linked across the gap. 0: links only between successive frames");
+    BoundedNumberParameter maxDistanceGap = new BoundedNumberParameter("Maximum Linking Distance", 3, 0.75, 0, null).setEmphasized(true).setHint("Largest distance of links across missing frames (the distance may include a gap penalty, see the tracker)" + DUNIT);
+    BooleanParameter allowSplitting = new BooleanParameter("Allow splitting", false).setHint("If set, an object can be linked to several objects of the next frame (see <em>Split Cost</em> and <em>Max. Children</em>)");
+    BooleanParameter allowMerging = new BooleanParameter("Allow merging", false).setHint("If set, several objects can be linked to the same object of the next frame (see <em>Merge Cost</em>)");
+    BoundedNumberParameter splitMergeDistance = new BoundedNumberParameter("Split / Merge Distance", 3, 0, 0, null).setHint("Largest distance of split / merge links (e.g. between a mother cell and its daughters), when it is larger than the maximal linking distance. 0: same as the maximal linking distance" + DUNIT);
+    BoundedNumberParameter qualityThreshold = new BoundedNumberParameter("Quality Threshold", 3, 0, null, null).setEmphasized(true).setHint("Only used when the tracker provides object qualities (e.g. NestedSpotTracker when segmentation and tracking are run together). Objects with quality at least equal to this value are high-quality objects: <em>Selection Reward</em> is the reward of an object at this quality, and track quality rules count high-quality objects");
+    GroupParameter linkingParameters = new GroupParameter("Linking", maxDistance, maxGap, maxDistanceGap, allowSplitting, allowMerging, splitMergeDistance, qualityThreshold).setEmphasized(true).setHint("Which objects can be linked, and quality reference");
+
+    @Override
+    public <S extends GraphObject<S>> void configure(LinkingProblem<S> problem) {
+        double u = problem.getDistanceUnit();
+        problem.setMaxDistance(maxDistance.getDoubleValue() * u)
+                .setGaps(maxGap.getIntValue(), maxDistanceGap.getDoubleValue() * u)
+                .setSplitAndMerge(allowSplitting.getSelected(), allowMerging.getSelected())
+                .setSplitMergeDistance(splitMergeDistance.getDoubleValue() > 0 ? splitMergeDistance.getDoubleValue() * u : Double.NaN)
+                .setQualityThreshold(qualityThreshold.getDoubleValue());
+    }
+
     BoundedNumberParameter distanceWeight = new BoundedNumberParameter("Distance Cost", 3, 1, 0, null).setEmphasized(true).setHint("Cost of a link between successive frames at the maximal linking distance. A link at distance d costs this value × (d / maximal distance)². It is the unit of all other costs");
     BoundedNumberParameter gapCost = new BoundedNumberParameter("Gap Cost", 3, 0.1, 0, null).setHint("Additional cost per missing frame of a link across a gap. Increase it to favor links between successive frames" + UNIT);
     BoundedNumberParameter startCost = new BoundedNumberParameter("Track Start Cost", 3, 0.55, 0, null).setEmphasized(true).setHint("Cost of a track that starts with no previous object (not applied to objects whose parent has no previous object, see the tracker). A link is preferred to a track end followed by a track start if its cost is lower than the sum of the start and end costs: with the default values (0.55 + 0.55), links up to the maximal distance are accepted" + UNIT);
@@ -180,7 +201,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, solverParameters};
+        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, solverParameters};
     }
 
     public ILPLinker setNumThreads(int numThreads) {

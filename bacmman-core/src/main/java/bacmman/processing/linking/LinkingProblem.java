@@ -37,6 +37,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
     java.util.function.Function<S, double[]> position;
     double searchRadius = Double.NaN;
+    double distanceUnit = 1;
 
     /**
      * @param mapper contains all objects of the problem with their regions
@@ -117,6 +118,26 @@ public class LinkingProblem<S extends GraphObject<S>> {
         this.minQuality = minQuality;
         this.qualityThreshold = qualityThreshold;
         return this;
+    }
+
+    /**
+     * @param qualityThreshold objects with quality at least equal to this value are high-quality objects (used by quality rules of linkers)
+     */
+    public LinkingProblem<S> setQualityThreshold(double qualityThreshold) {
+        this.qualityThreshold = qualityThreshold;
+        return this;
+    }
+
+    /**
+     * @param unit value of one distance unit of the linker parameters, in the units of the distance function (e.g. the pixel size in µm if linker distances are given in pixels and the distance function is in µm). Used by {@link bacmman.plugins.Linker#configure}
+     */
+    public LinkingProblem<S> setDistanceUnit(double unit) {
+        this.distanceUnit = unit;
+        return this;
+    }
+
+    public double getDistanceUnit() {
+        return distanceUnit;
     }
 
     public LinkingProblem<S> setEventProbabilities(EventProbabilityProvider<S> eventProbabilities) {

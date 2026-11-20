@@ -40,16 +40,13 @@ public class SpotLearningBenchmark {
         int oc = xp.getStructureIdx(objectClass);
         int parentOC = xp.experimentStructure.getParentObjectClassIdx(oc);
         NestedSpotTracker tracker = (NestedSpotTracker) ((ProcessingPipelineWithTracking<?, ?>) xp.getStructure(oc).getProcessingScheme()).getTracker();
-        // in-memory overrides of the tracker parameters (never saved: the configuration is read-only)
-        for (bacmman.configuration.parameters.Parameter p : tracker.getParameters()) {
-            String override = null;
-            if (p.getName().equals("Maximum Frame Gap")) override = System.getProperty("ilp.maxGapOverride");
-            else if (p.getName().equals("Maximum Linking Distance (FTF)")) override = System.getProperty("ilp.maxDistOverride");
-            else if (p.getName().equals("Maximum Linking Distance")) override = System.getProperty("ilp.maxDistGCOverride");
-            if (override != null && p instanceof bacmman.configuration.parameters.NumberParameter) {
-                ((bacmman.configuration.parameters.NumberParameter<?>) p).setValue(Double.parseDouble(override));
-            }
-            if (p instanceof bacmman.configuration.parameters.NumberParameter && (p.getName().startsWith("Maximum") || p.getName().equals("Gap Distance Penalty"))) System.out.println("LEARN tracker parameter " + p.getName() + " = " + ((bacmman.configuration.parameters.NumberParameter<?>) p).getDoubleValue());
+        // in-memory overrides of the tracker / linker parameters (never saved: the configuration is read-only)
+        for (String[] o : new String[][]{{"Maximum Frame Gap", "ilp.maxGapOverride"}, {"Maximum Linking Distance (FTF)", "ilp.maxDistOverride"}, {"Maximum Linking Distance", "ilp.maxDistGCOverride"}}) {
+            bacmman.configuration.parameters.NumberParameter<?> p = JointSegTrackBenchmark.findNumber(Arrays.asList(tracker.getParameters()), o[0]);
+            if (p == null) continue;
+            String v = System.getProperty(o[1]);
+            if (v != null) p.setValue(Double.parseDouble(v));
+            System.out.println("LEARN tracker parameter " + o[0] + " = " + p.getDoubleValue());
         }
         Selection sel = selName == null || selName.isEmpty() ? null : db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(selName)).findAny().orElseThrow(() -> new IllegalArgumentException("Selection not found: " + selName));
         List<String> positions = sel == null ? Arrays.asList(xp.getPositionsAsString()) : new ArrayList<>(sel.getAllPositions());

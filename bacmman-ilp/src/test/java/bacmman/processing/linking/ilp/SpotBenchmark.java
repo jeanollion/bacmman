@@ -195,7 +195,14 @@ public class SpotBenchmark {
     }
 
     static boolean splitSetting(NestedSpotTracker tracker, String name) {
-        for (bacmman.configuration.parameters.Parameter p : tracker.getParameters()) if (p.getName().equals(name) && p instanceof bacmman.configuration.parameters.BooleanParameter) return ((bacmman.configuration.parameters.BooleanParameter) p).getSelected();
+        return find(Arrays.asList(tracker.getParameters()), name);
+    }
+
+    static boolean find(List<? extends bacmman.configuration.parameters.Parameter> params, String name) {
+        for (bacmman.configuration.parameters.Parameter p : params) {
+            if (p.getName().equals(name) && p instanceof bacmman.configuration.parameters.BooleanParameter) return ((bacmman.configuration.parameters.BooleanParameter) p).getSelected();
+            if (p instanceof bacmman.configuration.parameters.ContainerParameter && find(((bacmman.configuration.parameters.ContainerParameter<?, ?>) p).getChildren(), name)) return true;
+        }
         return false;
     }
 

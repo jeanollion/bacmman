@@ -1,6 +1,6 @@
 package bacmman.plugins.plugins.linkers;
 
-import bacmman.configuration.parameters.Parameter;
+import bacmman.configuration.parameters.*;
 import bacmman.data_structure.GraphObject;
 import bacmman.data_structure.Region;
 import bacmman.plugins.Hint;
@@ -21,6 +21,20 @@ import java.util.EnumSet;
  */
 public class LAPLinkerPlugin implements Linker, Hint {
     public final static Logger logger = LoggerFactory.getLogger(LAPLinkerPlugin.class);
+    static final String UNIT = "<br />Unit: distance unit of the tracker that uses this linker";
+    BoundedNumberParameter maxDistanceFTF = new BoundedNumberParameter("Maximum Linking Distance (FTF)", 3, 0.4, 0, null).setEmphasized(true).setHint("Largest distance between objects of successive frames that can be linked. Used in the first linking step (frame-to-frame linking)" + UNIT);
+    BoundedNumberParameter maxDistanceGC = new BoundedNumberParameter("Maximum Linking Distance", 3, 0.75, 0, null).setEmphasized(true).setHint("Largest distance between objects that can be linked across missing frames, and largest distance of split / merge links. Used in the second linking step (gap closing), which links the ends of the track segments obtained by frame-to-frame linking" + UNIT);
+    BoundedNumberParameter maxGap = new BoundedNumberParameter("Maximum Frame Gap", 0, 1, 0, null).setEmphasized(true).setHint("Maximum number of consecutive frames in which an object can be missing while still being linked across the gap. 0: links only between successive frames");
+    BooleanParameter allowSplitting = new BooleanParameter("Allow splitting", false).setHint("If set, an object can be linked to two objects of the next frame. Splits are created in the gap-closing step");
+    BooleanParameter allowMerging = new BooleanParameter("Allow merging", false).setHint("If set, two objects can be linked to the same object of the next frame. Merges are created in the gap-closing step");
+
+    @Override
+    public <S extends GraphObject<S>> void configure(LinkingProblem<S> problem) {
+        double u = problem.getDistanceUnit();
+        problem.setMaxDistance(maxDistanceFTF.getDoubleValue() * u)
+                .setGaps(maxGap.getIntValue(), maxDistanceGC.getDoubleValue() * u)
+                .setSplitAndMerge(allowSplitting.getSelected(), allowMerging.getSelected());
+    }
 
     @Override
     public EnumSet<FEATURE> supportedFeatures() {
@@ -52,7 +66,7 @@ public class LAPLinkerPlugin implements Linker, Hint {
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[0];
+        return new Parameter[]{maxDistanceFTF, maxDistanceGC, maxGap, allowSplitting, allowMerging};
     }
 
     @Override

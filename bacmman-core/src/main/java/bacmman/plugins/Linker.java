@@ -34,6 +34,15 @@ public interface Linker extends Plugin {
      */
     EnumSet<FEATURE> supportedFeatures();
 
+    /**
+     * Applies the linking parameters of this plugin (maximal distances, maximal gap, splits / merges, quality threshold...) to the problem. Distances of the plugin parameters are multiplied by {@link LinkingProblem#getDistanceUnit()}.
+     * Called by trackers that use this plugin; problems built programmatically can be fully specified instead
+     */
+    default <S extends GraphObject<S>> void configure(LinkingProblem<S> problem) {}
+
+    /**
+     * Solves the problem as specified (see {@link #configure})
+     */
     <S extends GraphObject<S>> LinkingResult<S> link(LinkingProblem<S> problem);
 
     class LinkingResult<S extends GraphObject<S>> {
