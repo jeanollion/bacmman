@@ -211,3 +211,27 @@ Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on Nu
 4. Components, windows, tiles; benchmark.
 5. Integration in `NestedSpotTracker` and `DiSTNet2D` (alternatives on demand).
 6. Parameter estimation and learning.
+
+## Two-stage processing optimization (generic, GUI-reusable)
+
+`bacmman.processing.optimization` (core):
+- `ParameterSpec`: a parameter of the processing pipeline chosen by the user, identified by the names on its path (stable across conditional parameters, JSON). Numerical (optional range, log scale), choice (all or a subset of choices tried), or derived (`setRelativeTo(source, ratio)`: e.g. propagation threshold = ratio × the seed threshold of the map it propagates on). Non-optimized parameters keep their configured value.
+- `CuratedTracks`: curated scope from a selection (parent objects, ancestors, or a non-hierarchical class such as bacteria for spots: an object belongs to the object it overlaps most) or positions; parent tracks duplicated in memory (the dataset is never modified); `excludeFrames` (e.g. frames without images); train / test split.
+- `ProcessingSteps` (data_structure) and `TrackerSegmenterSteps` (plugins): segmentation and tracking run separately (NestedSpotTracker implements it).
+- `ProcessingOptimizer`: works on a copy of the pipeline, `apply` copies it back. Stage 1: segmentation parameters for a `SegmentationObjective`. Stage 2: segmentation fixed (snapshot restored before each evaluation; parameters flagged `resegment`, e.g. min. spot quality, trigger a new segmentation), linking / selection parameters for a `TrackingObjective`. Search: every combination of choices (choices only active under previous choices are skipped), compass search over the numerical parameters active in it.
+- Objectives are plugins (`bacmman.plugins.plugins.optimization`), defaults given by the segmenter or tracker (`OptimizationObjectiveProvider`), user can choose another one:
+  - `SpotDetectionObjective` (SpotSegmenter, NestedSpotTracker): miss weight × (1 − sensitivity) + FP weight × (1 − precision above the quality threshold keeping 95 % of detected curated spots) + discrimination weight × (1 − discrimination). Discrimination = ROC AUC between detected curated spots and false positives above that threshold (adding easily discriminated false positives does not change it; rank-based, so quality formulas are comparable).
+  - `SegmentationAccuracyObjective` (cells): missed, false positive, over-segmentation (curated object split), under-segmentation (curated objects merged), contour (1 − SEG); optional quality discrimination.
+  - `AOGMObjective`: AOGM with configurable matching and weights (CTC by default).
+
+Results (`ProcessingOptimizationBenchmark`; both long curated datasets, curated_bacteria, frame 0 excluded (no pre-processed image in 4 positions), alternate parent tracks train / test, 40 evaluations per search; stage 1: quality post-filter removed, min. spot quality 0, search over Quality Formula × Seed Laplacian Threshold [1; 6] × Seed Threshold [0.5; 5], Propagation Threshold tied to Seed Laplacian Threshold at the configured ratio; stage 2: ILPLinker (0.7 / 1.1 µm, gap 3), min. spot quality [0; 3], start / end / gap costs, selection reward, quality weight; spots matched by center distance 3 px; ~4 h on 16 cores).
+
+Test half (8,664 curated spots):
+| pipeline | AOGM | TRA | FN | FP | ED | EA |
+|---|---|---|---|---|---|---|
+| configured (LAP + low-quality logic, quality post-filter) | 27,445 | 0.720 | 2,229 | 103 | 597 | 2,970 |
+| configured with limits 0.7 / 1.1 µm, gap 3 | 27,679.5 | 0.718 | 2,229 | 103 | 890 | 2,931 |
+| optimized segmentation + ILP default costs | 13,989 | 0.857 | 766 | 2,380 | 1,639 | 1,540 |
+| optimized segmentation + optimized ILP | **13,292.5** | **0.865** | 852 | 1,379 | 842 | 1,701 |
+
+Per dataset: fluo151127 22,844 → 10,521 (GL, Seed Laplacian 1.16, Seed 1.67, min. quality 2.1); fluo160428 4,601 → 2,772 (L, Seed Laplacian 2.77, Seed 1.2, min. quality 1.0). The gain comes mostly from keeping curated spots (FN 2,229 → 852; CTC weights an FN 10 × an FP). Segmentation scores are flat (fluo151127: 0.2373 configured → 0.2336); the Gaussian quality formula is clearly worse. Caveat: the spot objective does not measure spot size, so a low Seed Laplacian Threshold with a tied propagation threshold (0.84 on fluo151127) may give larger spots; a minimal value for derived parameters or a size term would guard against it. With 2 test parent tracks, fluo160428 is a small test set.

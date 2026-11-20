@@ -62,7 +62,7 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization {
+public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization, bacmman.plugins.OptimizationObjectiveProvider {
     final static Logger logger = LoggerFactory.getLogger(NestedSpotTracker.class);
     private static final String CONF_HINT = "<br /><br /><b>Checking the configuration</b><br />In test mode, select exactly two spots and choose <em>Display Spot Projection</em> from the right-click menu: the first spot projected into the bacterium of the second spot is shown in orange (and the second spot projected back into the bacterium of the first spot), and the distances are written in the console (projection only, with rotation correction, with gap penalty, and the linking distance compared to the thresholds). <em>Display Spine</em> also opens the spines of the two bacteria.<br />The test image <em>Bacteria Spines</em> (contour, width directions, center line and first pole) shows the spine computed for each bacterium";
     public static String calibrationTT = "<br />Unit: µm if <em>Use calibrated distance</em> is set (check that the image calibration is correct, or set it manually in the parameters of the position: see <a href='https://github.com/jeanollion/bacmman/wiki/Image-Import#Image-calibration'>Image calibration on bacmman's wiki</a>), pixels otherwise";
@@ -172,6 +172,11 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
     }
     @Override public void segmentAndTrack(int structureIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
         segment(structureIdx, parentTrack, trackPreFilters, postFilters, factory, editor);
+        trackSegmented(structureIdx, parentTrack, factory, editor);
+    }
+
+    @Override
+    public void trackSegmented(int structureIdx, List<SegmentedObject> parentTrack, SegmentedObjectFactory factory, TrackLinkEditor editor) {
         bacmman.processing.linking.LinkingProblem<NestedSpot> settings = linkingSettings(linker.instantiatePlugin(), parentTrack);
         track(structureIdx, parentTrack, true, settings.allowSplit(), settings.allowMerge(), factory, editor);
     }
@@ -179,6 +184,7 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
     /**
      * Segmentation part of {@link #segmentAndTrack}: spots are segmented, their quality is computed if needed, and spots below the minimal quality are removed. No linking
      */
+    @Override
     public void segment(int structureIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
         long t0 = System.currentTimeMillis();
         SegmentOnly ps = new SegmentOnly(segmenter).setTrackPreFilters(trackPreFilters).setPostFilters(postFilters);
@@ -197,6 +203,29 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
                 factory.relabelChildren(p);
             }
         }
+    }
+
+    /**
+     * Criteria of parameter optimization: those of the segmenter if it gives them, otherwise spot detection (sensitivity / specificity relaxed by quality) and AOGM with spots matched by center distance
+     */
+    @Override
+    public bacmman.plugins.SegmentationObjective getSegmentationObjective() {
+        Segmenter s = getSegmenter();
+        if (s instanceof bacmman.plugins.OptimizationObjectiveProvider) {
+            bacmman.plugins.SegmentationObjective o = ((bacmman.plugins.OptimizationObjectiveProvider) s).getSegmentationObjective();
+            if (o != null) return o;
+        }
+        return new bacmman.plugins.plugins.optimization.SpotDetectionObjective();
+    }
+
+    @Override
+    public bacmman.plugins.TrackingObjective getTrackingObjective() {
+        Segmenter s = getSegmenter();
+        if (s instanceof bacmman.plugins.OptimizationObjectiveProvider) {
+            bacmman.plugins.TrackingObjective o = ((bacmman.plugins.OptimizationObjectiveProvider) s).getTrackingObjective();
+            if (o != null) return o;
+        }
+        return new bacmman.plugins.plugins.optimization.AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false);
     }
 
     @Override

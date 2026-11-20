@@ -21,7 +21,7 @@ public class CompassSearch {
     public static class Evaluation {
         public final double[] values;
         public final double score;
-        Evaluation(double[] values, double score) {
+        public Evaluation(double[] values, double score) {
             this.values = values;
             this.score = score;
         }

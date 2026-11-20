@@ -1,0 +1,71 @@
+package bacmman.processing.linking.ilp;
+
+import bacmman.data_structure.Region;
+import bacmman.data_structure.SegmentedObject;
+import bacmman.image.BlankMask;
+import bacmman.plugins.plugins.optimization.SegmentationAccuracyObjective;
+import bacmman.plugins.plugins.optimization.SpotDetectionObjective;
+import bacmman.processing.optimization.CuratedSample;
+import bacmman.processing.optimization.ObjectiveScore;
+import bacmman.processing.tracking_evaluation.ObjectMatcher;
+import org.junit.Test;
+
+import java.util.*;
+
+import static org.junit.Assert.assertEquals;
+
+/**
+ * Segmentation objectives on synthetic regions with known errors
+ */
+public class OptimizationObjectiveTest {
+    static int idx = 0;
+
+    static SegmentedObject rect(int x, int y, int w, int h, double quality) {
+        Region r = new Region(new BlankMask(w, h, 1, x, y, 0, 1, 1), 1, true).setIsAbsoluteLandmark(true);
+        r.setQuality(quality);
+        return new SegmentedObject(0, 0, idx++, r, null);
+    }
+
+    static CuratedSample sample(List<SegmentedObject> gt, List<SegmentedObject> res) {
+        Map<Integer, List<SegmentedObject>> g = new HashMap<>(), r = new HashMap<>();
+        g.put(0, gt);
+        r.put(0, res);
+        return new CuratedSample(g, r);
+    }
+
+    @Test
+    public void segmentationAccuracy() {
+        List<SegmentedObject> gt = Arrays.asList(rect(0, 0, 10, 10, 0), rect(20, 0, 10, 10, 0), rect(40, 0, 10, 10, 0), rect(60, 0, 10, 10, 0), rect(80, 0, 10, 10, 0));
+        List<SegmentedObject> res = Arrays.asList(
+                rect(0, 0, 10, 10, 0), // exact
+                rect(20, 0, 5, 10, 0), rect(25, 0, 5, 10, 0), // second curated object split in two
+                rect(40, 0, 30, 10, 0), // third and fourth merged
+                rect(100, 0, 10, 10, 0)); // false positive; fifth curated object missed
+        ObjectiveScore s = new SegmentationAccuracyObjective().evaluate(Collections.singletonList(sample(gt, res)));
+        assertEquals(5, s.get("curated"), 0);
+        assertEquals(1, s.get("missed"), 0);
+        assertEquals(1, s.get("FP"), 0);
+        assertEquals(1, s.get("overSegmented"), 0);
+        assertEquals(1, s.get("underSegmented"), 0);
+        double seg = (1 + 1. / 3 + 1. / 3) / 5;
+        assertEquals(seg, s.get("SEG"), 1e-9);
+        assertEquals(4. / 5 + (1 - seg), s.value, 1e-9);
+    }
+
+    @Test
+    public void spotDetection() {
+        List<SegmentedObject> gt = Arrays.asList(rect(0, 0, 3, 3, 0), rect(20, 0, 3, 3, 0), rect(40, 0, 3, 3, 0), rect(60, 0, 3, 3, 0));
+        List<SegmentedObject> res = Arrays.asList(rect(1, 0, 3, 3, 5), rect(20, 1, 3, 3, 6), rect(40, 0, 3, 3, 7), // detected (4th missed)
+                rect(100, 0, 3, 3, 1), // false positive discriminated by its quality
+                rect(120, 0, 3, 3, 6.5)); // false positive with a high quality
+        SpotDetectionObjective o = new SpotDetectionObjective().setMatching(ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false).setWeights(1, 1, 1, 1);
+        ObjectiveScore s = o.evaluate(Collections.singletonList(sample(gt, res)));
+        assertEquals(0.75, s.get("sensitivity"), 1e-9);
+        assertEquals(5, s.get("qualityThreshold"), 1e-9);
+        assertEquals(1, s.get("FPAbove"), 0);
+        assertEquals(0.75, s.get("precisionAbove"), 1e-9);
+        assertEquals(1. / 3, s.get("discrimination"), 1e-9);
+        assertEquals(4. / 6, s.get("AUC"), 1e-9);
+        assertEquals(0.25 + 0.25 + 2. / 3, s.value, 1e-9);
+    }
+}
