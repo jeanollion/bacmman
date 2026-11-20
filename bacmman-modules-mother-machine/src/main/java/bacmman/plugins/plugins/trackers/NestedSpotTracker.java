@@ -184,8 +184,30 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
      * @param parentTrack parent track containing objects to link at structure {@param structureIdx}
      * @param LQSpots whether objects of structure: {@param structureIdx} contain high- and low-quality spots (unlinkable low quality spots will be removed)
      */
-    public void track(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge, SegmentedObjectFactory factory, TrackLinkEditor editor) {
-        //if (true) return;
+    /**
+     * Spots of a parent track with the distance of the tracker: parameters, containing bacteria and spine localizers
+     */
+    class SpotContext {
+        int compartmentStructure, maxFrameDiff;
+        double spotQualityThreshold, maxLinkingDistance, maxLinkingDistanceGC, gapPenalty;
+        DistanceComputationParameters distParams;
+        Map<Region, SegmentedObject> mutationMapParentBacteria;
+        HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap;
+        MultipleException me;
+
+        /**
+         * @return the spot of the region, or null if its bacteria or the spine of its bacteria is not found
+         */
+        NestedSpot toSpot(Region o) {
+            SegmentedObject b = mutationMapParentBacteria.get(o);
+            if (b==null) return null;
+            if (localizerMap.get(b)==null) return null;
+            if (o.getCenter()==null) o.setCenter(o.getGeomCenter(false));
+            return new NestedSpot(o, b, localizerMap, distParams);
+        }
+    }
+
+    SpotContext prepare(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots) {
         int compartmentStructure=this.compartmentStructure.getSelectedIndex();
         int maxFrameDiff  = this.maxGap.getValue().intValue()+1; // parameter = count only the frames where the spot is missing
         double spotQualityThreshold = LQSpots ? this.spotQualityThreshold.getValue().doubleValue() : Double.NEGATIVE_INFINITY;
@@ -239,20 +261,52 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         final HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap = HashMapGetCreate.getRedirectedMap(Utils.applyCollectEx((SegmentedObject s) -> new BacteriaSpineLocalizer(s.getRegion(), coordinates3D), me), HashMapGetCreate.Syncronization.SYNC_ON_KEY);
         localizerMap.putAll(lMap);
         
-        LAPLinker<NestedSpot> tmi = new LAPLinker<>((o, frame) -> {
-            SegmentedObject b = mutationMapParentBacteria.get(o);
-            if (b==null) {
-                // if exception is thrown -> all objects are removed...
-                //me.addExceptions(new Pair<>(parentTrack.stream().filter(p->p.getFrame()==frame).findAny().get()+"-spot#"+o.getLabel(), new RuntimeException("Mutation's parent bacteria not found")));
-                return null;
-            }
-            if (localizerMap.get(b)==null) {
-                //me.addExceptions(new Pair<>(b.toString(), new RuntimeException("Mutation's parent bacteria spine could not be computed")));
-                return null;
-            }
-            if (o.getCenter()==null) o.setCenter(o.getGeomCenter(false));
-            return new NestedSpot(o, b, localizerMap, distParams);
+        SpotContext ctx = new SpotContext();
+        ctx.compartmentStructure = compartmentStructure;
+        ctx.maxFrameDiff = maxFrameDiff;
+        ctx.spotQualityThreshold = spotQualityThreshold;
+        ctx.maxLinkingDistance = maxLinkingDistance;
+        ctx.maxLinkingDistanceGC = maxLinkingDistanceGC;
+        ctx.gapPenalty = gapPenalty;
+        ctx.distParams = distParams;
+        ctx.mutationMapParentBacteria = mutationMapParentBacteria;
+        ctx.localizerMap = localizerMap;
+        ctx.me = me;
+        return ctx;
+    }
+
+    /**
+     * Linking problem of the spots of {@param parentTrack} with the distance of the tracker (spine coordinates, gap penalty), its maximal distances, maximal gap and spot quality. Nothing is modified: the problem can be solved with any {@link bacmman.plugins.Linker}.
+     * @param LQSpots whether low-quality spots are present (quality threshold and minimal quality of the tracker are then set in the problem)
+     */
+    public bacmman.processing.linking.LinkingProblem<NestedSpot> getLinkingProblem(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge) {
+        SpotContext ctx = prepare(structureIdx, parentTrack, LQSpots);
+        ctx.distParams.includeLQ = true;
+        bacmman.processing.matching.GraphObjectMapper<NestedSpot> mapper = new bacmman.processing.matching.GraphObjectMapper.GraphObjectMapperImpl<>();
+        SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), structureIdx).forEach(o -> {
+            NestedSpot s = ctx.toSpot(o.getRegion());
+            if (s != null) mapper.add(o.getRegion(), s);
         });
+        bacmman.processing.linking.LinkingProblem<NestedSpot> problem = bacmman.processing.linking.LinkingProblem.ofSpots(mapper)
+                .setMaxDistance(ctx.maxLinkingDistance)
+                .setGaps(ctx.maxFrameDiff - 1, ctx.maxLinkingDistanceGC)
+                .setSplitAndMerge(allowSplit, allowMerge);
+        if (LQSpots) problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), ctx.spotQualityThreshold);
+        return problem;
+    }
+
+    public void track(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        SpotContext ctx = prepare(structureIdx, parentTrack, LQSpots);
+        int compartmentStructure = ctx.compartmentStructure;
+        int maxFrameDiff = ctx.maxFrameDiff;
+        double spotQualityThreshold = ctx.spotQualityThreshold;
+        double maxLinkingDistance = ctx.maxLinkingDistance;
+        double maxLinkingDistanceGC = ctx.maxLinkingDistanceGC;
+        DistanceComputationParameters distParams = ctx.distParams;
+        Map<Region, SegmentedObject> mutationMapParentBacteria = ctx.mutationMapParentBacteria;
+        final HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap = ctx.localizerMap;
+        MultipleException me = ctx.me;
+        LAPLinker<NestedSpot> tmi = new LAPLinker<>((o, frame) -> ctx.toSpot(o));
         Map<Integer, List<SegmentedObject>> objectsF = SegmentedObjectUtils.getChildrenByFrame(parentTrack, structureIdx);
         long t0 = System.currentTimeMillis();
         tmi.addObjects(objectsF);

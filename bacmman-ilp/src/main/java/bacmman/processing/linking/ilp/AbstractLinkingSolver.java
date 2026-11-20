@@ -81,7 +81,8 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
 
     // costs
     double edgeCost(CandidateGraph.Edge e) {
-        double dMax = e.eventOnly ? problem.getSplitMergeDistance() : problem.getMaxDistance(); // split / merge links beyond the maximal distance are normalized by the split / merge distance
+        // a link between successive frames at the maximal distance costs distanceWeight; links across gaps use the same scale (on NestedSpotTracker curated data, normalizing them by the maximal gap distance made the global solution choose many wrong gap links: TRA 0.972 vs 0.984). Split / merge links beyond the maximal distance are normalized by the split / merge distance
+        double dMax = e.eventOnly ? problem.getSplitMergeDistance() : problem.getMaxDistance();
         double distCost = Double.isFinite(dMax) && dMax > 0 ? costs.distanceWeight * e.squareDistance / (dMax * dMax) : 0;
         return distCost + costs.gapCost * (e.frameDiff - 1);
     }

@@ -38,6 +38,35 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         super(graph, costs);
     }
 
+    /** cumulated statistics over components */
+    static class Stats {
+        long components, objects, base, lp, pricing, integer, rounds, columns, integralLP;
+        synchronized void integralLP() {++integralLP;}
+        int maxComponent;
+        synchronized void add(int n, long base, long lp, long pricing, long integer, long rounds, long columns) {
+            ++components;
+            objects += n;
+            maxComponent = Math.max(maxComponent, n);
+            this.base += base;
+            this.lp += lp;
+            this.pricing += pricing;
+            this.integer += integer;
+            this.rounds += rounds;
+            this.columns += columns;
+        }
+        @Override public synchronized String toString() {
+            return String.format("%d components (%d objects, largest %d, %d with integral linear optimum): time base+setup %dms, LP %dms, pricing %dms, integer %dms (cumulated over threads); rounds %d, columns %d", components, objects, maxComponent, integralLP, base, lp, pricing, integer, rounds, columns);
+        }
+    }
+    final Stats stats = new Stats();
+
+    @Override
+    public void solve() {
+        long t0 = System.currentTimeMillis();
+        super.solve();
+        if (verbose || logger.isDebugEnabled()) logger.info("column generation total: {}ms, {}", System.currentTimeMillis() - t0, stats);
+    }
+
     /**
      * @param tolerance column generation stops when (linear value - Lagrangian lower bound) ≤ tolerance × max(1, |linear value|)
      */
@@ -177,7 +206,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         baseCosts.minHighQualityObjects = 0;
         baseCosts.minMeanQuality = Double.NaN;
         baseCosts.forbidLowQualityGapExtremities = false;
-        ILPSolver<S> base = new ILPSolver<>(graph, baseCosts);
+        ILPSolver<S> base = new ILPSolver<>(graph, baseCosts).setLPPresolveMinNodes(2); // the relaxation is usually integral: cheaper than CP-SAT even for small components
         base.timeLimit = timeLimit;
         base.solveComponent(nodes, workers);
         if (!costs.hasTrackLevelTerms()) { // the compact solution is optimal: nothing to generate
@@ -254,6 +283,22 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 ++rebuilds;
             } else for (Track t : newCols) lp.addColumn(t);
         }
+        if (converged && lp.isIntegral()) { // the linear optimum is integral: optimal among all tracks, within the gap tolerance of the bound
+            lp.recordLinearSolution();
+            double value = lp.solver.objective().value();
+            lp.solver.delete();
+            addObjective(value);
+            stats.add(nodes.length, t0 - tStart, tLP, tPricing, 0, round, columns.size());
+            stats.integralLP();
+            synchronized (this) {
+                lastLowerBound = lowerBound;
+                lastIntegerCost = value;
+                lastColumns = columns.size();
+                lastRounds = round;
+                lastConverged = true;
+            }
+            return;
+        }
         lp.solver.delete();
         // integer master, with reduced-cost filtering: a track P can be part of a solution of cost ≤ UB only if rc(P) ≤ UB - LB
         final Duals d = duals;
@@ -281,6 +326,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         }
         ip.recordSolution();
         long tIP = System.currentTimeMillis() - tc;
+        stats.add(nodes.length, t0 - tStart, tLP, tPricing, tIP, round, columns.size());
         synchronized (this) {
             lastLowerBound = lowerBound;
             lastIntegerCost = ip.objective;
@@ -425,6 +471,28 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         final List<BoolVar> lambda = new ArrayList<>();
         final List<MPVariable> lambdaLP = new ArrayList<>();
         final Set<List<Integer>> keys = new HashSet<>();
+        final Map<Integer, MPVariable> wLP = new HashMap<>(), sLP = new HashMap<>(), mLP = new HashMap<>();
+
+        /**
+         * @return whether the current linear solution is integral (tracks, split / merge links and indicators)
+         */
+        boolean isIntegral() {
+            for (MPVariable v : lambdaLP) if (Math.abs(v.solutionValue() - Math.rint(v.solutionValue())) > 1e-6) return false;
+            for (Map<Integer, MPVariable> map : Arrays.asList(wLP, sLP, mLP)) for (MPVariable v : map.values()) if (Math.abs(v.solutionValue() - Math.rint(v.solutionValue())) > 1e-6) return false;
+            return true;
+        }
+
+        /**
+         * Records the (integral) linear solution in the selected nodes / edges of the solver
+         */
+        void recordLinearSolution() {
+            for (int i = 0; i < lambdaLP.size(); ++i) if (lambdaLP.get(i).solutionValue() > 0.5) {
+                Track t = tracks.get(i);
+                for (int v : t.nodes) selectedNodes[v] = true;
+                for (int e : t.edges) selectedEdges[e] = true;
+            }
+            for (Map.Entry<Integer, MPVariable> en : wLP.entrySet()) if (en.getValue().solutionValue() > 0.5) selectedEdges[en.getKey()] = true;
+        }
 
         /** tracks with a positive value in the current linear solution */
         List<Track> usedTracks() {
@@ -463,7 +531,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 o.setCoefficient(d, cd);
                 endRow.put(v, dr);
             }
-            Map<Integer, MPVariable> s = new HashMap<>(), m = new HashMap<>();
+            Map<Integer, MPVariable> s = sLP, m = mLP;
             int maxCh = Math.max(2, costs.maxChildren);
             for (int v : ev.splitNodes) {
                 MPVariable sv = solver.makeNumVar(0, Double.POSITIVE_INFINITY, "s" + v);
@@ -475,7 +543,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 o.setCoefficient(mv, costs.mergeCost + eventCost(v, false, MULTIPLE, 1));
                 m.put(v, mv);
             }
-            Map<Integer, MPVariable> w = new HashMap<>();
+            Map<Integer, MPVariable> w = wLP;
             for (int e : ev.eventEdges) {
                 CandidateGraph.Edge ed = graph.edges.get(e);
                 MPVariable we = solver.makeNumVar(0, Double.POSITIVE_INFINITY, "w" + e);
