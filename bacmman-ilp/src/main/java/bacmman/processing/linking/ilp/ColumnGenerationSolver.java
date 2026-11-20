@@ -38,6 +38,18 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         super(graph, costs);
     }
 
+    @Override
+    ColumnGenerationSolver<S> duplicate(CandidateGraph<S> graph) {
+        ColumnGenerationSolver<S> res = new ColumnGenerationSolver<>(graph, costs);
+        copyParameters(res);
+        res.maxRounds = maxRounds;
+        res.maxColumnsPerRound = maxColumnsPerRound;
+        res.maxParetoLabels = maxParetoLabels;
+        res.relativeGapTolerance = relativeGapTolerance;
+        res.smoothing = smoothing;
+        return res;
+    }
+
     /** cumulated statistics over components */
     static class Stats {
         long components, objects, base, lp, pricing, integer, rounds, columns, integralLP;
@@ -112,11 +124,11 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
     }
 
     boolean startBorder(int v) {
-        return problem.getBorderInfo().isStartBorder(graph.nodes.get(v));
+        return border().isStartBorder(graph.nodes.get(v));
     }
 
     boolean endBorder(int v) {
-        return problem.getBorderInfo().isEndBorder(graph.nodes.get(v));
+        return border().isEndBorder(graph.nodes.get(v));
     }
 
     boolean hq(int v) {
@@ -141,15 +153,24 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
     boolean feasible(int[] nodes, int[] edges) {
         if (nodes.length == 0) return false;
         int first = nodes[0], last = nodes[nodes.length - 1];
-        int length = graph.nodes.get(last).getFrame() - graph.nodes.get(first).getFrame() + 1;
+        TrackState st = initialState(first);
+        int length = length(nodes);
         if (costs.maxTrackLength > 0 && length > costs.maxTrackLength) return false;
         if (!hardRules()) return true;
-        boolean border = startBorder(first) || endBorder(last);
+        boolean border = (st != null ? st.border : startBorder(first)) || endBorder(last);
         if (costs.minTrackLength > 1 && !border && length < costs.minTrackLength) return false;
-        if (costs.minHighQualityObjects > 0 && Arrays.stream(nodes).filter(this::hq).count() < costs.minHighQualityObjects) return false;
-        if (meanQualityRule() && Arrays.stream(nodes).mapToDouble(this::qualityDelta).sum() < -EPS) return false;
+        if (costs.minHighQualityObjects > 0) {
+            long n = Arrays.stream(nodes).filter(this::hq).count();
+            if (st != null) n += st.hqCount - (hq(first) ? 1 : 0);
+            if (n < costs.minHighQualityObjects) return false;
+        }
+        if (meanQualityRule()) {
+            double q = Arrays.stream(nodes).mapToDouble(this::qualityDelta).sum();
+            if (st != null) q += st.qualitySum - qualityDelta(first);
+            if (q < -EPS) return false;
+        }
         if (lqGapRule() && edges.length > 0) {
-            if (!hq(first) && graph.edges.get(edges[0]).frameDiff > 1) return false;
+            if (!hq(first) && (st == null || st.age == 0) && graph.edges.get(edges[0]).frameDiff > 1) return false;
             if (!hq(last) && graph.edges.get(edges[edges.length - 1]).frameDiff > 1) return false;
         }
         return true;
@@ -160,9 +181,18 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         for (int v : nodes) c += nodeCost[v];
         for (int e : edges) c += continuationCost(e);
         int first = nodes[0], last = nodes[nodes.length - 1];
-        int length = graph.nodes.get(last).getFrame() - graph.nodes.get(first).getFrame() + 1;
-        c += trackLengthCost(length, startBorder(first) || endBorder(last));
+        TrackState st = initialState(first);
+        c += trackLengthCost(length(nodes), (st != null ? st.border : startBorder(first)) || endBorder(last));
         return c;
+    }
+
+    /**
+     * @return length of a track in frames, including the inherited age of its first object (track started outside of the graph)
+     */
+    int length(int[] nodes) {
+        int first = nodes[0], last = nodes[nodes.length - 1];
+        TrackState st = initialState(first);
+        return graph.nodes.get(last).getFrame() - graph.nodes.get(first).getFrame() + 1 + (st != null ? st.age : 0);
     }
 
     Track track(int[] nodes, int[] edges) {
@@ -208,6 +238,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         baseCosts.forbidLowQualityGapExtremities = false;
         ILPSolver<S> base = new ILPSolver<>(graph, baseCosts).setLPPresolveMinNodes(2); // the relaxation is usually integral: cheaper than CP-SAT even for small components
         base.timeLimit = timeLimit;
+        copyTileSettings(base);
         base.solveComponent(nodes, workers);
         if (!costs.hasTrackLevelTerms()) { // the compact solution is optimal: nothing to generate
             for (int v : nodes) if (base.isNodeSelected(v)) selectedNodes[v] = true;
@@ -222,7 +253,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         for (Track t : segments(baseTracks, 20 * nodes.length)) columns.putIfAbsent(t.key, t);
         for (int v : nodes) { // singletons
             Track t = track(new int[]{v}, new int[0]);
-            if (feasible(t.nodes, t.edges)) columns.putIfAbsent(t.key, t);
+            if (feasible(t.nodes, t.edges) || isFixed(v)) columns.putIfAbsent(t.key, t); // an object that must be kept is always covered
         }
         List<Track> initial = new ArrayList<>(columns.values());
         // linear master
@@ -442,7 +473,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 if (cut) {
                     int[] n = tn.subList(from, i).stream().mapToInt(Integer::intValue).toArray();
                     int[] e = te.subList(from, i - 1).stream().mapToInt(Integer::intValue).toArray();
-                    if (feasible(n, e)) res.add(track(n, e));
+                    if (feasible(n, e) || Arrays.stream(n).anyMatch(this::isFixed)) res.add(track(n, e)); // tracks with objects that must be kept (tiles) are kept so that the base solution remains a feasible hint
                     from = i;
                 }
             }
@@ -517,7 +548,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
             o.setMinimization();
             double coverLB = costs.selectObjects ? 0 : 1;
             for (int v : nodes) {
-                cover.put(v, solver.makeConstraint(coverLB, 1, "cover" + v));
+                cover.put(v, solver.makeConstraint(isFixed(v) ? 1 : coverLB, 1, "cover" + v));
                 double ca = appearCost(v), cd = disappearCost(v);
                 // start_v - Σ_in w - a_v <= 0 ; end_v - Σ_out w - d_v <= 0
                 MPConstraint ar = solver.makeConstraint(Double.NEGATIVE_INFINITY, 0, "appear" + v);
@@ -713,7 +744,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         void solveInteger(int workers, boolean record) {
             boolean exactCover = !costs.selectObjects;
             for (int v : nodes) {
-                if (exactCover) model.addEquality(coverExpr.get(v), 1);
+                if (exactCover || isFixed(v)) model.addEquality(coverExpr.get(v), 1);
                 else model.addLessOrEqual(coverExpr.get(v), 1);
             }
             int maxCh = Math.max(2, costs.maxChildren);
@@ -835,7 +866,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         Pricing(int[] nodes, EventStructure ev) {
             this.nodes = Arrays.stream(nodes).boxed().sorted(Comparator.comparingInt(v -> graph.nodes.get(v).getFrame())).mapToInt(Integer::intValue).toArray();
             int minF = graph.nodes.get(this.nodes[0]).getFrame(), maxF = graph.nodes.get(this.nodes[this.nodes.length - 1]).getFrame();
-            K = maxAgeState(maxF - minF);
+            K = maxAgeState(maxF - minF + maxInheritedAge(nodes));
             saturated = costs.maxTrackLength <= 0;
             nHQ = hardRules() ? costs.minHighQualityObjects : 0;
             meanRule = meanQualityRule();
@@ -901,7 +932,9 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
             for (int v : nodes) nodeTerm.put(v, nodeCost[v] - lp.node.get(v));
             // starts
             for (int v : nodes) {
-                Label l = new Label(v, 0, startBorder(v), nHQ > 0 && hq(v) ? 1 : 0, false, nodeTerm.get(v) - lp.start.get(v), qualityDelta(v), null, -1);
+                TrackState st = initialState(v);
+                Label l = st == null ? new Label(v, 0, startBorder(v), nHQ > 0 && hq(v) ? 1 : 0, false, nodeTerm.get(v) - lp.start.get(v), qualityDelta(v), null, -1)
+                        : new Label(v, Math.min(K, st.age), st.border, Math.min(nHQ, st.hqCount), false, nodeTerm.get(v) - lp.start.get(v), st.qualitySum, null, -1); // track started outside of the graph
                 insert(labels.get(v), l);
             }
             // propagation in frame order

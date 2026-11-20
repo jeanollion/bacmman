@@ -46,6 +46,17 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
     }
 
     @Override
+    ILPSolver<S> duplicate(CandidateGraph<S> graph) {
+        ILPSolver<S> res = new ILPSolver<>(graph, costs);
+        copyParameters(res);
+        res.lpPresolve = lpPresolve;
+        res.lpPresolveMinNodes = lpPresolveMinNodes;
+        res.incumbentTimeLimit = incumbentTimeLimit;
+        res.maxBranchAndBoundNodes = maxBranchAndBoundNodes;
+        return res;
+    }
+
+    @Override
     void solveComponent(int[] nodes, int workers) {
         if (lpPresolve && !costs.hasTrackLevelTerms() && nodes.length >= lpPresolveMinNodes) {
             solveWithReducedCostFixing(nodes, workers);
@@ -262,7 +273,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             List<Object[]> attached = model.attached;
             Map<Integer, com.google.ortools.linearsolver.MPVariable> x = model.x, xe = model.xe, s = model.s, m = model.m;
             for (int v : nodes) {
-                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects ? 0 : 1, 1, "x" + v);
+                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects && !isFixed(v) ? 0 : 1, 1, "x" + v);
                 x.put(v, xv);
                 double c = round(nodeCost[v]);
                 o.setCoefficient(xv, c);
@@ -505,7 +516,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         for (int v : nodes) {
             BoolVar xv = model.newBoolVar("x" + v);
             x.put(v, xv);
-            if (!costs.selectObjects) model.addEquality(xv, 1);
+            if (!costs.selectObjects || isFixed(v)) model.addEquality(xv, 1);
         }
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
@@ -590,7 +601,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * </ul>
      */
     void addTrackLevelTerms(CpModel model, LinearExprBuilder obj, int[] nodes, List<Integer> edgeIdx, Map<Integer, BoolVar> x, Map<Integer, BoolVar> xe, Map<Integer, BoolVar> s, Map<Integer, BoolVar> m) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = border();
         boolean hard = hardRules();
         // continuation links
         Map<Integer, BoolVar> c = new HashMap<>(edgeIdx.size() * 2);
@@ -634,7 +645,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             for (int e : edgeIdx) {
                 CandidateGraph.Edge ed = graph.edges.get(e);
                 if (ed.frameDiff <= 1) continue;
-                if (!problem.isHighQuality(graph.nodes.get(ed.source))) model.addImplication(c.get(e), t.get(ed.source).not());
+                if (!problem.isHighQuality(graph.nodes.get(ed.source)) && !inherited(ed.source)) model.addImplication(c.get(e), t.get(ed.source).not());
                 if (!problem.isHighQuality(graph.nodes.get(ed.target))) model.addImplication(c.get(e), u.get(ed.target).not());
             }
         }
@@ -647,7 +658,8 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             Map<Integer, IntVar> h = new HashMap<>(nodes.length * 2);
             for (int v : nodes) h.put(v, model.newIntVar(0, n, "hq" + v));
             for (int v : nodes) {
-                int hq = problem.isHighQuality(graph.nodes.get(v)) ? 1 : 0;
+                TrackState st = initialState(v);
+                int hq = st != null ? Math.min(n, st.hqCount) : problem.isHighQuality(graph.nodes.get(v)) ? 1 : 0;
                 model.addLessOrEqual(h.get(v), hq).onlyEnforceIf(t.get(v));
                 model.addGreaterOrEqual(h.get(v), n).onlyEnforceIf(u.get(v));
             }
@@ -661,16 +673,24 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         if (hard && !Double.isNaN(costs.minMeanQuality) && problem.hasQuality()) {
             Map<Integer, Long> delta = new HashMap<>(nodes.length * 2);
             long lo = 0, hi = 0;
+            Map<Integer, Long> start = new HashMap<>(nodes.length * 2); // value at a track start (inherited sum for objects whose track started outside of the graph)
             for (int v : nodes) {
                 long d = scale(problem.getQuality(graph.nodes.get(v)) - costs.minMeanQuality);
                 delta.put(v, d);
                 if (d < 0) lo += d;
                 else hi += d;
+                TrackState st = initialState(v);
+                long s0 = st != null ? scale(st.qualitySum) : d;
+                start.put(v, s0);
+                if (st != null) {
+                    if (s0 < 0) lo += s0;
+                    else hi += s0;
+                }
             }
             Map<Integer, IntVar> q = new HashMap<>(nodes.length * 2);
             for (int v : nodes) q.put(v, model.newIntVar(lo, hi, "q" + v));
             for (int v : nodes) {
-                model.addEquality(q.get(v), delta.get(v)).onlyEnforceIf(t.get(v));
+                model.addEquality(q.get(v), start.get(v)).onlyEnforceIf(t.get(v));
                 model.addGreaterOrEqual(q.get(v), 0).onlyEnforceIf(u.get(v));
             }
             for (int e : edgeIdx) {
@@ -692,23 +712,24 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * On a chain, this is a shortest-path problem over (object, age) states, whose linear relaxation is integral.
      */
     void addTrackLengthStates(CpModel model, LinearExprBuilder obj, int[] nodes, List<Integer> edgeIdx, Map<Integer, BoolVar> x, Map<Integer, BoolVar> c, Map<Integer, BoolVar> t) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = border();
         int minF = Integer.MAX_VALUE, maxF = Integer.MIN_VALUE;
         for (int v : nodes) {
             int f = graph.nodes.get(v).getFrame();
             minF = Math.min(minF, f);
             maxF = Math.max(maxF, f);
         }
-        final int K = maxAgeState(maxF - minF);
+        int inheritedAge = maxInheritedAge(nodes);
+        final int K = maxAgeState(maxF - minF + inheritedAge);
         final boolean saturated = costs.maxTrackLength <= 0;
-        boolean anyStartBorder = Arrays.stream(nodes).anyMatch(v -> border.isStartBorder(graph.nodes.get(v)));
+        boolean anyStartBorder = Arrays.stream(nodes).anyMatch(v -> initialState(v) != null ? initialState(v).border : border.isStartBorder(graph.nodes.get(v)));
         boolean softCost = costs.trackLength != null && costs.trackLengthWeight != 0;
         boolean hardMin = hardRules() && costs.minTrackLength > 1;
         int nLayers = anyStartBorder && (softCost || hardMin) ? 2 : 1;
         // states
         Map<Integer, BoolVar[][]> z = new HashMap<>(nodes.length * 2);
         for (int v : nodes) {
-            int maxK = Math.min(K, graph.nodes.get(v).getFrame() - minF); // a track cannot be older than the component
+            int maxK = Math.min(K, graph.nodes.get(v).getFrame() - minF + inheritedAge); // a track cannot be older than the component (plus inherited ages)
             BoolVar[][] zv = new BoolVar[nLayers][maxK + 1];
             LinearExprBuilder sum = LinearExpr.newBuilder();
             for (int l = 0; l < nLayers; ++l) {
@@ -729,8 +750,10 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 in[l][k] = LinearExpr.newBuilder();
                 out[l][k] = LinearExpr.newBuilder();
             }
-            int startLayer = nLayers == 2 && border.isStartBorder(graph.nodes.get(v)) ? 1 : 0;
-            in[startLayer][0].add(t.get(v));
+            TrackState st = initialState(v);
+            int startLayer = nLayers == 2 && (st != null ? st.border : border.isStartBorder(graph.nodes.get(v))) ? 1 : 0;
+            int startAge = st != null ? Math.min(st.age, zv[startLayer].length - 1) : 0; // a track that started outside of the graph continues with its age
+            in[startLayer][startAge].add(t.get(v));
             inflow.put(v, in);
             outflow.put(v, out);
         }
@@ -775,6 +798,11 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 }
             }
         }
+    }
+
+    boolean inherited(int v) {
+        TrackState st = initialState(v);
+        return st != null && st.age > 0;
     }
 
     /**

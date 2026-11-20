@@ -36,6 +36,37 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     double objective = 0;
     final double[] edgeCost;
     final double[] nodeCost;
+    // decomposition into tiles (optional), and the settings of a solver of a tile
+    Tiling tiling;
+    /** border override (tiles: objects whose candidate links leave the tile are borders); null: borders of the problem */
+    BorderInfo<S> borderInfo;
+    /** objects that must be kept (tiles: decided by a neighbouring tile); null: none */
+    boolean[] fixedNodes;
+    /** track state inherited by objects whose track started outside of the graph (tiles); null: none */
+    Map<Integer, TrackState> initialStates;
+    /** tiled components of the last call to {@link #solve()} */
+    final List<TiledSolver<S>> tiledComponents = Collections.synchronizedList(new ArrayList<>());
+
+    /**
+     * State of a track at an object, inherited from objects outside of the graph (decided in another tile). Counts include the object itself
+     */
+    public static class TrackState {
+        /** frames since the start of the track (0: the track starts at the object) */
+        public final int age;
+        /** the track started at a start border */
+        public final boolean border;
+        /** number of high-quality objects */
+        public final int hqCount;
+        /** Σ (quality - minimal mean quality) */
+        public final double qualitySum;
+        public TrackState(int age, boolean border, int hqCount, double qualitySum) {
+            this.age = age;
+            this.border = border;
+            this.hqCount = hqCount;
+            this.qualitySum = qualitySum;
+        }
+        @Override public String toString() {return "TrackState{age=" + age + ", border=" + border + ", hq=" + hqCount + ", q=" + qualitySum + "}";}
+    }
 
     protected AbstractLinkingSolver(CandidateGraph<S> graph, ILPCosts costs) {
         this.graph = graph;
@@ -72,6 +103,64 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         return this;
     }
 
+    /**
+     * Optional decomposition of large connected components into tiles with margins (not globally optimal). null or mode NONE: no tiling
+     */
+    public AbstractLinkingSolver<S> setTiling(Tiling tiling) {
+        this.tiling = tiling;
+        return this;
+    }
+
+    public Tiling getTiling() {
+        return tiling;
+    }
+
+    BorderInfo<S> border() {
+        return borderInfo != null ? borderInfo : problem.getBorderInfo();
+    }
+
+    boolean isFixed(int v) {
+        return fixedNodes != null && fixedNodes[v];
+    }
+
+    TrackState initialState(int v) {
+        return initialStates == null ? null : initialStates.get(v);
+    }
+
+    /**
+     * @return largest inherited track age among {@param nodes} (0 if none)
+     */
+    int maxInheritedAge(int[] nodes) {
+        if (initialStates == null) return 0;
+        int res = 0;
+        for (int v : nodes) {
+            TrackState s = initialStates.get(v);
+            if (s != null) res = Math.max(res, s.age);
+        }
+        return res;
+    }
+
+    /**
+     * @return a solver of the same kind and with the same parameters (but no tiling) for another graph of the same problem (e.g. a tile)
+     */
+    abstract AbstractLinkingSolver<S> duplicate(CandidateGraph<S> graph);
+
+    void copyParameters(AbstractLinkingSolver<S> other) {
+        other.numThreads = numThreads;
+        other.timeLimit = timeLimit;
+        other.relativeGapLimit = relativeGapLimit;
+        other.verbose = verbose;
+    }
+
+    /**
+     * Copies the tile settings (borders, fixed objects, inherited track states) to a solver of the same graph
+     */
+    void copyTileSettings(AbstractLinkingSolver<S> other) {
+        other.borderInfo = borderInfo;
+        other.fixedNodes = fixedNodes;
+        other.initialStates = initialStates;
+    }
+
     static synchronized void loadNative() {
         if (!nativeLoaded) {
             Loader.loadNativeLibraries();
@@ -105,13 +194,13 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     }
 
     double appearCost(int v) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = border();
         if (border.isStartBorder(graph.nodes.get(v))) return 0; // objects may exist before: neither start cost nor "no link" probability
         return costs.startCost + eventCost(v, false, NONE, 0);
     }
 
     double disappearCost(int v) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = border();
         if (border.isEndBorder(graph.nodes.get(v))) return 0;
         return costs.endCost + eventCost(v, true, NONE, 0);
     }
@@ -127,8 +216,11 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         loadNative();
         List<int[]> components = graph.connectedComponents();
         List<int[]> small = new ArrayList<>(), large = new ArrayList<>();
+        List<TiledSolver<S>> tiled = new ArrayList<>();
         for (int[] c : components) {
-            if (c.length == 1) solveSingleton(c[0]);
+            TiledSolver<S> ts = tiling != null && tiling.isTiled(this, c) ? new TiledSolver<>(this, c) : null;
+            if (ts != null && ts.prepare()) tiled.add(ts); // components that fit in one tile are solved as usual
+            else if (c.length == 1) solveSingleton(c[0]);
             else if (c.length > LARGE_COMPONENT) large.add(c);
             else small.add(c);
         }
@@ -145,7 +237,12 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
             } else small.forEach(c -> solveComponent(c, numThreads));
         }
         large.forEach(c -> solveComponent(c, numThreads));
-        logger.debug("{}: linking {} objects, {} candidate links, {} components ({} large), objective: {}", getClass().getSimpleName(), graph.nodes.size(), graph.edges.size(), components.size(), large.size(), objective);
+        tiledComponents.clear();
+        for (TiledSolver<S> ts : tiled) {
+            ts.solve();
+            tiledComponents.add(ts);
+        }
+        logger.debug("{}: linking {} objects, {} candidate links, {} components ({} large, {} tiled), objective: {}", getClass().getSimpleName(), graph.nodes.size(), graph.edges.size(), components.size(), large.size(), tiled.size(), objective);
     }
 
     /**
@@ -162,13 +259,13 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      */
     double solveSingletonValue(int v) {
         S o = graph.nodes.get(v);
-        boolean border = problem.getBorderInfo().isStartBorder(o) || problem.getBorderInfo().isEndBorder(o);
+        boolean border = border().isStartBorder(o) || border().isEndBorder(o);
         double c = nodeCost[v] + appearCost(v) + disappearCost(v) + trackLengthCost(1, border);
         boolean violates = hardRules() && (
                 (costs.minTrackLength > 1 && !border)
-                || (costs.minHighQualityObjects > 0 && !problem.isHighQuality(o))
+                || costs.minHighQualityObjects > (problem.isHighQuality(o) ? 1 : 0)
                 || (!Double.isNaN(costs.minMeanQuality) && problem.hasQuality() && problem.getQuality(o) < costs.minMeanQuality));
-        boolean keep = !costs.selectObjects || (c < 0 && !violates);
+        boolean keep = !costs.selectObjects || isFixed(v) || (c < 0 && !violates);
         selectedNodes[v] = keep;
         return keep ? c : 0;
     }
