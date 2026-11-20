@@ -906,6 +906,7 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
             }
         }
         //logger.debug("split object: {}({}) -> {} c={} & {}({}) -> {} c={}", this, getId(), this.getBounds(), this.region.getCenterOrGeomCenter(), res, res.getId(), res.getBounds(), res.region.getCenterOrGeomCenter());
+        SelectionTracker.objectsSplit(this, res); // new objects are added to tracked selections containing this object
         return res;
     }
 

@@ -412,6 +412,7 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
 
     @Override
     public void store(Collection<SegmentedObject> objects) {
+        bacmman.data_structure.SelectionTracker.objectsStored(objects); // tracked selections (e.g. human-in-the-loop annotations)
         if (readOnly) return;
         if (objects.isEmpty()) return;
         Map<Integer, List<SegmentedObject>> oByOcIdx = SegmentedObjectUtils.splitByStructureIdx(objects, true);

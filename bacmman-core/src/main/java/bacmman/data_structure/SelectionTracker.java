@@ -14,13 +14,14 @@ import java.util.stream.Collectors;
  * <ul>
  *     <li>Selections store objects as index paths, that change when objects are relabeled (e.g. after a deletion). For tracked selections, index paths are updated when children are relabeled (see {@link SegmentedObject#relabelChildren(int, Collection)})</li>
  *     <li>Deleted objects are removed from tracked selections (normally objects are not removed from selections when they are deleted)</li>
- *     <li>Listeners are notified when objects are added to (or re-added: object was already in the selection) or removed from a tracked selection</li>
+ *     <li>Listeners are notified when objects are added to (or re-added: object was already in the selection) or removed from a tracked selection, and when objects of a tracked selection are stored (MODIFIED: e.g. after edition)</li>
+ *     <li>When an object of a tracked selection is split, the new objects are added to the selection</li>
  * </ul>
  * Used e.g. by human-in-the-loop training, where selections define annotations.
  */
 public class SelectionTracker {
     private static final Logger logger = LoggerFactory.getLogger(SelectionTracker.class);
-    public enum CHANGE {ADDED, READDED, REMOVED}
+    public enum CHANGE {ADDED, READDED, REMOVED, MODIFIED}
 
     public interface Listener {
         /**
@@ -99,6 +100,47 @@ public class SelectionTracker {
             s.removeElements(objects); // fires REMOVED
             store(s);
         });
+    }
+
+    /**
+     * Notifies listeners that objects of tracked selections have been stored (i.e. possibly modified). Only performed if listeners are registered.
+     * Called by object DAOs.
+     * @param storedObjects
+     */
+    public static void objectsStored(Collection<SegmentedObject> storedObjects) {
+        if (TRACKED.isEmpty() || LISTENERS.isEmpty() || storedObjects == null || storedObjects.isEmpty()) return;
+        Map<Selection, Map<String, Set<String>>> elementCache = new HashMap<>();
+        Map<Selection, Map<String, List<SegmentedObject>>> modified = new HashMap<>();
+        for (SegmentedObject o : storedObjects) {
+            if (o == null || o.isRoot() || !isTracking(o.getStructureIdx())) continue;
+            String position = o.getPositionName();
+            for (Selection s : getTracked(o)) {
+                Set<String> elements = elementCache.computeIfAbsent(s, ss -> new HashMap<>()).computeIfAbsent(position, s::getElementStrings);
+                if (elements.contains(Selection.indicesString(o))) modified.computeIfAbsent(s, ss -> new HashMap<>()).computeIfAbsent(position, p -> new ArrayList<>()).add(o);
+            }
+        }
+        modified.forEach((s, byPos) -> byPos.forEach((pos, objects) -> fire(s, CHANGE.MODIFIED, pos, objects)));
+    }
+
+    public static void objectsStored(SegmentedObject storedObject) {
+        if (TRACKED.isEmpty() || LISTENERS.isEmpty() || storedObject == null) return;
+        objectsStored(Collections.singletonList(storedObject));
+    }
+
+    /**
+     * When an object of a tracked selection is split, new objects are added to the selection
+     * @param original split object (modified)
+     * @param newObjects objects resulting from the split, excluding {@code original}
+     */
+    static void objectsSplit(SegmentedObject original, List<SegmentedObject> newObjects) {
+        if (TRACKED.isEmpty() || newObjects.isEmpty()) return;
+        for (Selection s : getTracked(original)) {
+            if (s.contains(original)) {
+                s.addElements(newObjects); // fires ADDED
+                fire(s, CHANGE.MODIFIED, original.getPositionName(), Collections.singletonList(original));
+                store(s);
+            }
+        }
     }
 
     /**

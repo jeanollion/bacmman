@@ -1,6 +1,7 @@
 package bacmman.hitl;
 
 import bacmman.configuration.experiment.Structure;
+import bacmman.configuration.parameters.*;
 import bacmman.core.Core;
 import bacmman.data_structure.*;
 import bacmman.data_structure.dao.MasterDAO;
@@ -51,12 +52,30 @@ public class HITLSession implements SelectionTracker.Listener {
     final String[] channelNames;
     final int tileX, tileY;
     final Map<String, Pending> pending = new HashMap<>();
+    final Map<String, Exported> exported = new HashMap<>(); // object id -> shape at last export: allows to ignore stores that do not modify the shape (e.g. relabel, links) and to re-export the previous area of modified objects
     final Map<String, String> manifest = new TreeMap<>(); // sample name -> file name
     int manifestVersion = 0;
     ScheduledExecutorService executor;
     ScheduledFuture<?> scheduledSync;
     Consumer<String> logger_ = Core::userLog;
     volatile boolean running;
+
+    static class Exported {
+        final String signature;
+        final CropManager.Box box;
+        Exported(String signature, CropManager.Box box) {this.signature = signature; this.box = box;}
+    }
+
+    protected static String getSignature(SegmentedObject o) {
+        return o.getBounds().toString() + "|" + o.getRegion().size();
+    }
+
+    protected synchronized void recordExported(Collection<SegmentedObject> objects) {
+        for (SegmentedObject o : objects) {
+            SegmentedObject parent = getSampleParent(o);
+            if (parent != null) exported.put(o.getId().toString(), new Exported(getSignature(o), getRelativeBox(o, parent)));
+        }
+    }
 
     static class Pending {
         final SegmentedObject parent;
@@ -113,6 +132,14 @@ public class HITLSession implements SelectionTracker.Listener {
         boolean fullSync = manifest.isEmpty();
         if (!fullSync) { // check that sample files exist
             fullSync = manifest.values().stream().anyMatch(f -> !Files.exists(samplesDir.resolve(f)));
+        }
+        if (!fullSync) { // shapes of current annotations are considered exported
+            for (Selection s : new Selection[]{getFgSelection(), getBckSelection()}) {
+                for (String pos : s.getAllPositions()) {
+                    List<SegmentedObject> objects = s.getElements(pos);
+                    if (objects != null) recordExported(objects.stream().filter(Objects::nonNull).collect(Collectors.toList()));
+                }
+            }
         }
         if (fullSync) {
             cropManager.initFromJSON(new JSONObject());
@@ -238,7 +265,31 @@ public class HITLSession implements SelectionTracker.Listener {
     public void selectionChanged(Selection selection, SelectionTracker.CHANGE change, String position, List<SegmentedObject> objects) {
         if (!running) return;
         if (!selection.getName().equals(params.getFgSelectionName()) && !selection.getName().equals(params.getBckSelectionName())) return;
-        addPending(objects, SelectionTracker.CHANGE.REMOVED.equals(change));
+        switch (change) {
+            case REMOVED:
+                addPending(objects, true);
+                synchronized (this) {for (SegmentedObject o : objects) exported.remove(o.getId().toString());}
+                break;
+            case MODIFIED: { // object stored: re-export only if its shape changed since last export. Previous area is also re-exported
+                List<SegmentedObject> changed = new ArrayList<>();
+                synchronized (this) {
+                    for (SegmentedObject o : objects) {
+                        Exported e = exported.get(o.getId().toString());
+                        if (e != null && e.signature.equals(getSignature(o))) continue;
+                        changed.add(o);
+                        if (e != null) {
+                            SegmentedObject parent = getSampleParent(o);
+                            if (parent != null) pending.computeIfAbsent(getParentKey(parent), k -> new Pending(parent)).removed.add(e.box);
+                        }
+                    }
+                }
+                if (changed.isEmpty()) return;
+                addPending(changed, false);
+                break;
+            }
+            default:
+                addPending(objects, false);
+        }
         scheduleSync();
     }
 
@@ -304,6 +355,8 @@ public class HITLSession implements SelectionTracker.Listener {
                 List<CropManager.Box> all = new ArrayList<>();
                 for (SegmentedObject o : fg) all.add(getRelativeBox(o, parent));
                 for (SegmentedObject o : bck) all.add(getRelativeBox(o, parent));
+                recordExported(fg);
+                recordExported(bck);
                 CropManager.Update update = cropManager.update(e.getKey(), getParentBox(parent), e.getValue().added, e.getValue().removed, all);
                 for (CropManager.Crop c : update.removed) {
                     removeSample(sampleName(e.getKey(), c));
@@ -384,13 +437,31 @@ public class HITLSession implements SelectionTracker.Listener {
      */
     protected void ensureManualSegmenter() {
         Structure s = mDAO.getExperiment().getStructure(fgOC);
-        ManualSegmenter current = s.getManualSegmenter();
-        if (trainer.isHITLManualSegmenter(current)) return;
-        DLModelMetadata metadata = trainer.getDLModelMetadata(hitlDir.getParent().toString());
+        PluginParameter<ManualSegmenter> msParam = (PluginParameter<ManualSegmenter>)s.getChildren().stream()
+                .filter(p -> p instanceof PluginParameter && ManualSegmenter.class.equals(((PluginParameter<?>)p).getPluginType()))
+                .findFirst().orElseThrow(() -> new RuntimeException("Manual segmenter parameter not found"));
+        ManualSegmenter current = msParam.instantiatePlugin();
+        boolean set = !trainer.isHITLManualSegmenter(current);
         int margin = (int)Math.round(params.getPredictionMarginFactor() * Math.max(tileX, tileY));
-        s.setManualSegmenter(trainer.getHITLManualSegmenter(metadata, margin));
+        s.setManualSegmenter(trainer.getHITLManualSegmenter(current, margin)); // user-defined parameters (thresholds, margin) are kept if the segmenter is already set
+        // configure parameters from the model metadata, as when configuring from the DL model library
+        DLModelMetadata metadata = trainer.getDLModelMetadata(hitlDir.getParent().toString()).setDockerDLTrainer(trainer);
+        MLModelFileParameter modelFile = findParameter(msParam, MLModelFileParameter.class);
+        if (modelFile != null) DLMetadataConfigurable.configureParentsAndSiblings(metadata, modelFile);
+        else logger.error("Model parameter not found in manual segmenter: could not configure it from metadata");
         if (!mDAO.isConfigurationReadOnly()) mDAO.storeExperiment();
-        logger_.accept("Human-in-the-loop: manual segmenter of object class " + s.getName() + " has been set to use the model trained in the loop");
+        logger_.accept("Human-in-the-loop: manual segmenter of object class " + s.getName() + (set ? " has been set to use the model trained in the loop" : " configured from the model trained in the loop"));
+    }
+
+    protected static <P extends Parameter> P findParameter(Parameter root, Class<P> clazz) {
+        if (clazz.isInstance(root)) return (P)root;
+        if (root instanceof ContainerParameter) {
+            for (Object c : ((ContainerParameter<?, ?>)root).getChildren()) {
+                P res = findParameter((Parameter)c, clazz);
+                if (res != null) return res;
+            }
+        }
+        return null;
     }
 
     // -- state --

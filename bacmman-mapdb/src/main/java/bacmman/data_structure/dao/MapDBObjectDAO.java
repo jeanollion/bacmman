@@ -649,6 +649,7 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
     
     @Override
     public void store(SegmentedObject object) {
+        bacmman.data_structure.SelectionTracker.objectsStored(object); // tracked selections (e.g. human-in-the-loop annotations)
         if (readOnly) return;
         Pair<String, Integer> key = new Pair(object.getParentTrackHeadId(), object.getStructureIdx());
         if (object.hasMeasurementModifications()) upsertMeasurement(object);
@@ -734,6 +735,7 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
     }
     @Override
     public void store(Collection<SegmentedObject> objects) {
+        bacmman.data_structure.SelectionTracker.objectsStored(objects); // tracked selections (e.g. human-in-the-loop annotations)
         store(objects, !safeMode);
     }
 

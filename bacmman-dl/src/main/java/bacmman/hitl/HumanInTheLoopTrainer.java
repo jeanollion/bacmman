@@ -28,11 +28,12 @@ public interface HumanInTheLoopTrainer extends DockerDLTrainer {
      */
     default String getHITLClassesKeyword() {return "classes";}
     /**
-     * @param metadata metadata of the model trained in the loop
-     * @param margin margin (in pixels) around points for prediction
-     * @return manual segmenter used to create objects with the model trained in the loop
+     * @param current current manual segmenter (can be null)
+     * @param margin margin (in pixels) around points for prediction, used when a new segmenter is created
+     * @return manual segmenter used to create objects with the model trained in the loop: if {@code current} already uses it ({@link #isHITLManualSegmenter(ManualSegmenter)}), it is updated (e.g. input channels) and user-defined parameters are kept, otherwise a new one is created.
+     * Parameters that depend on the model (e.g. input scaling) are then configured from the model metadata (see {@link bacmman.configuration.parameters.DLMetadataConfigurable#configureParentsAndSiblings})
      */
-    ManualSegmenter getHITLManualSegmenter(DLModelMetadata metadata, int margin);
+    ManualSegmenter getHITLManualSegmenter(ManualSegmenter current, int margin);
     /**
      * @param segmenter current manual segmenter
      * @return true if {@code segmenter} uses the model trained in the loop

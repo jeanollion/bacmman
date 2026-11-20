@@ -296,6 +296,15 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
         return this;
     }
 
+    /**
+     * @param channels input channels fed to the model (empty: channel of the segmented object class)
+     */
+    public ProbabilityMapSegmenter setInputChannels(int... channels) {
+        inputChannels.setChildrenNumber(channels.length);
+        for (int i = 0; i<channels.length; ++i) inputChannels.getChildAt(i).setSelectedIndex(channels[i]);
+        return this;
+    }
+
     public DLEngine getEngine() {
         return dlEngine.instantiatePlugin();
     }
