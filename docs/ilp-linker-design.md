@@ -170,6 +170,19 @@ Both long datasets (curated_bacteria), parent tracks split in halves (train / te
 - Limits estimated from curated distances (0.7 / 1.1 µm, max gap 3; 115 curated links not candidates): LAP 641 (TRA 0.9934); compact default 666 → learned **590.5** (TRA 0.9939, learned in 10 s: start 2.19, end 0.78, gap 0.41); column generation + length default 764.5 → learned 604.5 (better on the training half: 847.5 vs 900; 286 s).
 - Candidate limits matter most: they must be estimated from curated link distances with the tracker's own distance (estimable parameters).
 
+## Joint optimization: segmentation + quality + linking with object selection (`JointSegTrackBenchmark`)
+
+Curated parent tracks duplicated in memory (test-mode mechanism), re-segmented with the configured pre / post filters and SpotSegmenter, linked with the ILP (object selection, spot quality as reward), matched to curated spots by center distance (3 px). Both long datasets, train / test halves, limits 0.7 / 1.1 µm, max gap 3. Compass search over 3 segmentation thresholds, 2 quality thresholds, 5 linking costs: 101 evaluations, 2.5 h (each segmentation change re-segments 32 parent tracks and recomputes spines).
+
+Test half (8,677 curated spots, 7,629 links):
+| pipeline | AOGM | TRA | FN | FP | ED | EA |
+|---|---|---|---|---|---|---|
+| current (configured segmentation, NestedSpotTracker LAP + LQ logic) | 13802.5 | 0.8595 | 949 | 726 | 1386 | 1467 |
+| current tracker, learned segmentation / quality | 11580 | 0.8821 | 672 | 1192 | 1799 | 1246 |
+| learned segmentation + ILP compact with object selection | **10777.5** | **0.8903** | 626 | 1161 | 1408 | 1299 |
+
+Learned: Seed Laplacian Threshold 2.15 → 0.5, Seed Threshold 1.2 → 0.3, Propagation Threshold 1.75 (unchanged), Min. Spot Quality −1.25, Spot Quality Threshold 2.75 (unchanged; 4.7 collapses TRA to 0.61), start cost 0.39, gap cost 0.15. Selection reward and quality weight were not improved by the search (search budget spent mostly on segmentation). Next: cache spines across segmentations, tune linking costs at each segmentation (nested search), column generation with track length in the joint search.
+
 ## OR-Tools 9.9 vs 9.14 (protobuf 3.25 vs 4.31.1, same machine, back to back)
 
 Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on NucActin 75 px (11 s). CP-SAT alone is slightly better with 9.14 (dense 797, 60 s: −866.05 vs −865.54, optimum −866.26, neither proven; compact with track length, 10 s: −129.8 vs −120.1, optimum −140.7). Column generation 0–17 % faster. No decisive gain: 9.9 is kept (compatible with protobuf 3.25 used by Fiji / tensorflow-java ≤ 1.1; tensorflow-java 1.2 and OR-Tools 9.14 both use protobuf 4.31.1).
