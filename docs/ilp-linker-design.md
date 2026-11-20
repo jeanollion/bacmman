@@ -154,6 +154,15 @@ CP-SAT alone cannot prove optimality even on ~95-object ambiguous problems (60 s
 
 Results: random problems (~95 objects): 10–256 ms instead of 4–60+ s; one fractional case: 99 branch-and-bound nodes (0.6 s). Dense 797 objects / 3,930 links: proven optimal in 3–4 s (CP-SAT alone: 60 s, worse). NucActin 50 frames at 75 px (128k objects, 656k links): 11 s instead of > 28 min; the relaxation was integral in all parts (largest component 105k objects / 578k links: LP 9.5 s).
 
+## Curated spots (NestedSpotTracker distance, curated_bacteria selection, all spots kept, track-length distribution from the curated tracks' histogram)
+
+| dataset | spots | LAP | compact + length | column generation + length |
+|---|---|---|---|---|
+| fluo160428 | 4,098 | 0.27 s, TRA 0.9870 | 2.8 s, TRA 0.9836 | 0.58 s, TRA 0.9836 |
+| fluo151127v1 | 14,509 | 1.3 s, TRA 0.9842 | 7.6 s, TRA 0.9809 | 1.8 s, TRA 0.9808 |
+
+Curated tracks: mean length ≈ 10 frames (sd 4.5), no spot split. Column generation: ~60 tiny components per parent track; base solution from the LP presolve and integral linear masters (348 / 349 components) remove most CP-SAT calls. The ILP models are still below LAP in accuracy (more missing gap links): costs need calibration (parameter learning). Normalizing gap links by the gap distance made it worse (TRA 0.972). With a Gaussian length cost and object selection, curated spots were discarded (TRA 0.915): object selection must be off when objects are curated.
+
 ## OR-Tools 9.9 vs 9.14 (protobuf 3.25 vs 4.31.1, same machine, back to back)
 
 Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on NucActin 75 px (11 s). CP-SAT alone is slightly better with 9.14 (dense 797, 60 s: −866.05 vs −865.54, optimum −866.26, neither proven; compact with track length, 10 s: −129.8 vs −120.1, optimum −140.7). Column generation 0–17 % faster. No decisive gain: 9.9 is kept (compatible with protobuf 3.25 used by Fiji / tensorflow-java ≤ 1.1; tensorflow-java 1.2 and OR-Tools 9.14 both use protobuf 4.31.1).
