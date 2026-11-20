@@ -151,6 +151,15 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      * An isolated object is kept if its total cost (object, start, end, track length of 1) is negative and it satisfies the hard track-level rules
      */
     void solveSingleton(int v) {
+        double c = solveSingletonValue(v);
+        if (selectedNodes[v]) addObjective(c);
+    }
+
+    /**
+     * Decides an isolated object (recorded in selectedNodes)
+     * @return its cost if kept, 0 otherwise
+     */
+    double solveSingletonValue(int v) {
         S o = graph.nodes.get(v);
         boolean border = problem.getBorderInfo().isStartBorder(o) || problem.getBorderInfo().isEndBorder(o);
         double c = nodeCost[v] + appearCost(v) + disappearCost(v) + trackLengthCost(1, border);
@@ -160,7 +169,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
                 || (!Double.isNaN(costs.minMeanQuality) && problem.hasQuality() && problem.getQuality(o) < costs.minMeanQuality));
         boolean keep = !costs.selectObjects || (c < 0 && !violates);
         selectedNodes[v] = keep;
-        if (keep) addObjective(c);
+        return keep ? c : 0;
     }
 
     /**
