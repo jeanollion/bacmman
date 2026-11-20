@@ -135,6 +135,14 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         return this;
     }
     @Override public void segmentAndTrack(int structureIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        segment(structureIdx, parentTrack, trackPreFilters, postFilters, factory, editor);
+        track(structureIdx, parentTrack, true, allowSplitting.getSelected(), allowMerging.getSelected(), factory, editor);
+    }
+
+    /**
+     * Segmentation part of {@link #segmentAndTrack}: spots are segmented, their quality is computed if needed, and spots below the minimal quality are removed. No linking
+     */
+    public void segment(int structureIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
         long t0 = System.currentTimeMillis();
         SegmentOnly ps = new SegmentOnly(segmenter).setTrackPreFilters(trackPreFilters).setPostFilters(postFilters);
         ps.segmentAndTrack(structureIdx, parentTrack, factory, editor);
@@ -152,7 +160,6 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
                 factory.relabelChildren(p);
             }
         }
-        track(structureIdx, parentTrack, true, allowSplitting.getSelected(), allowMerging.getSelected(), factory, editor);
     }
 
     @Override

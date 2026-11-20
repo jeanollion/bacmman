@@ -24,6 +24,8 @@ public class LinkingTrainingSet<S extends GraphObject<S>> {
         final CandidateGraph<S> graph;
         final Set<S> scope, gtObjects;
         final Set<UnaryPair<S>> gtLinks;
+        /** ground-truth objects (resp. links) of the scope that have no matching candidate (e.g. missed by the segmentation): counted as FN (resp. EA) */
+        public int unmatchedObjects, unmatchedLinks;
         /**
          * @param scope objects that are evaluated
          * @param gtObjects ground-truth objects (subset of the problem's objects)
@@ -83,6 +85,10 @@ public class LinkingTrainingSet<S extends GraphObject<S>> {
             if (!sel.contains(l)) ++e.ea;
         }
         for (UnaryPair<S> l : sel) if (!inst.gtLinks.contains(l)) ++e.ed;
+        e.fn += inst.unmatchedObjects;
+        e.gtObjects += inst.unmatchedObjects;
+        e.ea += inst.unmatchedLinks;
+        e.gtLinks += inst.unmatchedLinks;
         return e;
     }
 
