@@ -81,7 +81,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
 
     // costs
     double edgeCost(CandidateGraph.Edge e) {
-        double dMax = problem.getMaxDistance();
+        double dMax = e.eventOnly ? problem.getSplitMergeDistance() : problem.getMaxDistance(); // split / merge links beyond the maximal distance are normalized by the split / merge distance
         double distCost = Double.isFinite(dMax) && dMax > 0 ? costs.distanceWeight * e.squareDistance / (dMax * dMax) : 0;
         return distCost + costs.gapCost * (e.frameDiff - 1);
     }

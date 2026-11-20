@@ -23,6 +23,18 @@
             <artifactId>ortools-java</artifactId>
             <version>9.9.3963</version>
         </dependency>
+        <dependency> <!-- tests on real datasets -->
+            <groupId>com.github.jeanollion.bacmman</groupId>
+            <artifactId>bacmman-objectbox</artifactId>
+            <version>${bacmman.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.github.jeanollion.bacmman</groupId>
+            <artifactId>bacmman-mapdb</artifactId>
+            <version>${bacmman.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>junit</groupId>
             <artifactId>junit</artifactId>

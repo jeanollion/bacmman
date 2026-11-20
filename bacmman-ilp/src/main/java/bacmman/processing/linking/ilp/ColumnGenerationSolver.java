@@ -180,6 +180,12 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         ILPSolver<S> base = new ILPSolver<>(graph, baseCosts);
         base.timeLimit = timeLimit;
         base.solveComponent(nodes, workers);
+        if (!costs.hasTrackLevelTerms()) { // the compact solution is optimal: nothing to generate
+            for (int v : nodes) if (base.isNodeSelected(v)) selectedNodes[v] = true;
+            for (int v : nodes) for (int e : graph.outgoing(v)) if (base.isEdgeSelected(e)) selectedEdges[e] = true;
+            addObjective(base.getObjective());
+            return;
+        }
         Map<List<Integer>, Track> columns = new LinkedHashMap<>();
         Set<Integer> baseEventEdges = new HashSet<>();
         List<Track> baseTracks = extractTracks(base, nodes, ev, baseEventEdges);
@@ -836,6 +842,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                     for (Label l : list) {
                         for (int e : graph.outgoing(v)) {
                             CandidateGraph.Edge ed = graph.edges.get(e);
+                            if (ed.eventOnly) continue; // only a split or merge link
                             if (gapRule && l.age == 0 && ed.frameDiff > 1 && !hq(v)) continue; // low-quality start followed by a gap
                             int age = l.age + ed.frameDiff;
                             if (age > K) {

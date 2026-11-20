@@ -28,12 +28,15 @@ public class LinkingProblem<S extends GraphObject<S>> {
     double maxDistanceGap = Double.NaN;
     int maxGap = 0;
     boolean allowSplit = false, allowMerge = false;
+    double splitMergeDistance = Double.NaN;
     ToDoubleFunction<S> quality;
     double minQuality = Double.NEGATIVE_INFINITY;
     double qualityThreshold = Double.NEGATIVE_INFINITY;
     EventProbabilityProvider<S> eventProbabilities;
     BorderInfo<S> borderInfo;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
+    java.util.function.Function<S, double[]> position;
+    double searchRadius = Double.NaN;
 
     /**
      * @param mapper contains all objects of the problem with their regions
@@ -81,6 +84,30 @@ public class LinkingProblem<S extends GraphObject<S>> {
     }
 
     /**
+     * @param distance maximal distance of split / merge links (successive frames), e.g. between a mother cell and its daughters, which can be larger than the motion between successive frames. Pairs whose distance is between {@link #getMaxDistance()} and this value can only be used as split or merge links. NaN: same as the maximal distance
+     */
+    public LinkingProblem<S> setSplitMergeDistance(double distance) {
+        this.splitMergeDistance = distance;
+        return this;
+    }
+
+    public double getSplitMergeDistance() {
+        return Double.isNaN(splitMergeDistance) ? maxDistance : Math.max(maxDistance, splitMergeDistance);
+    }
+
+    /**
+     * @return square distance if the two objects (successive frames) can only be linked by a split or merge link (distance between the maximal distance and the split / merge distance), +∞ otherwise
+     */
+    public double eventOnlyLinkSquareDistance(S source, S target) {
+        if (source.getFrame() > target.getFrame()) return eventOnlyLinkSquareDistance(target, source);
+        if (!(allowSplit || allowMerge) || target.getFrame() - source.getFrame() != 1) return Double.POSITIVE_INFINITY;
+        double sd = getSplitMergeDistance();
+        if (sd <= maxDistance) return Double.POSITIVE_INFINITY;
+        double d2 = squareDistance(source, target);
+        return d2 > maxDistance * maxDistance && d2 <= sd * sd ? d2 : Double.POSITIVE_INFINITY;
+    }
+
+    /**
      * @param quality quality of each object (higher = more reliable)
      * @param minQuality objects with lower quality are removed before linking
      * @param qualityThreshold objects with quality at least equal to this value are high-quality objects (used by track-level rules)
@@ -109,6 +136,29 @@ public class LinkingProblem<S extends GraphObject<S>> {
         if (source.getFrame() > target.getFrame()) pinnedLinks.add(new UnaryPair<>(target, source));
         else pinnedLinks.add(new UnaryPair<>(source, target));
         return this;
+    }
+
+    /**
+     * Limits candidate links to pairs of objects whose positions are within {@param searchRadius} (euclidean distance, e.g. center to center): the distance function is only evaluated for these pairs.
+     * Without this, all pairs of objects within the frame range are evaluated. The radius must be an upper bound of the position distance of any pair that can be linked (including across gaps); with a distance that corrects for motion (e.g. predicted displacement), add the largest displacement.
+     * @param position position of an object (2 or 3 coordinates)
+     */
+    public LinkingProblem<S> setCandidateSearch(java.util.function.Function<S, double[]> position, double searchRadius) {
+        this.position = position;
+        this.searchRadius = searchRadius;
+        return this;
+    }
+
+    public boolean hasCandidateSearch() {
+        return position != null && Double.isFinite(searchRadius);
+    }
+
+    public java.util.function.Function<S, double[]> getPositionFunction() {
+        return position;
+    }
+
+    public double getSearchRadius() {
+        return searchRadius;
     }
 
     // getters

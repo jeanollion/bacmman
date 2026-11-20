@@ -130,6 +130,29 @@ A track (no split or merge inside, gaps allowed) becomes a column whose cost is 
 - Price-and-branch: solve the linear master with GLOP until no negative-reduced-cost track exists, then the integer master over the generated tracks with CP-SAT (warm-started with the compact base solution).
 - The linear relaxation of a track formulation cannot mix ages within a track, so it is much tighter than the age-state model.
 
+## Real data: Silberzan/NucActin (last position, Nuclei, uncurated: stored links from DiSTNet2D)
+
+1.84M nuclei, 721 frames, ~2,550 per frame. Stored links: median displacement 0 px, q99.9 ≈ 4–6 px, max 73 px (most cells barely move, some move fast; faster in other conditions). Divisions: mother–daughter distance 9–17 px.
+
+| max distance | frames | candidate links / object | compact time |
+|---|---|---|---|
+| 5–6 px (q99.9 × 1.2) | 0–720 (1.84M objects) | ≈ 1.0 | 36 s, 9.6 GB, TRA 0.9998 vs stored |
+| 15 / 25 px | 0–49 | 1.04 / 1.11 | 3 s |
+| 50 px | 0–49 | 2.5 (3 large components) | 24 s |
+| 75 px | 0–49 | — | > 28 min (killed) |
+
+LAP (6 px, frames 0–99): 84 s vs 5.6 s compact; it over-detects divisions (78 vs 21 stored). Column generation without track-level terms had a large per-component overhead (1,099 s): it now returns the compact solution directly in that case.
+Divisions need a split/merge distance larger than the motion (`LinkingProblem.setSplitMergeDistance`: pairs between the two distances can only be split / merge links) and tuned costs.
+
+## Decomposition (optional): tiles with margins and pinning
+
+- Exact first: connected components; merge unambiguous chains (single candidate in both directions).
+- Tiles (space × time) with a core and a margin ≥ the interaction range; every object / link belongs to the core of exactly one tile (link: tile of its earlier object), so every candidate link of a core object is visible in its tile. Only core decisions are kept.
+- Tiles are coloured (checkerboard); same-colour tiles are solved in parallel; decisions of already-solved neighbours are pinned in the margin (objects kept / discarded, links present / absent), so a link across a seam is decided once. Pinned objects carry their track state (age, high-quality count…) for track-level terms; tracks running out of a window end are border tracks.
+- Not globally optimal: measure against whole-problem solutions where possible; optional repair pass on seams.
+- Automatic dimensions: only components above a target size (in candidate links, decreasing with candidates per object, calibrated by benchmarks) are tiled. Spatial margin = c × longest candidate link; temporal margin = maxGap + 1, and windows ≥ 2–3 × expected / max track length with track-length terms. Cut the axis with the lowest overhead (L + 2·margin) / L until tiles are below the target: fast cells → cut in time; slow cells / long movies / track-length terms → cut in space. Optional self-check: solve a sample tile with a doubled margin and compare core decisions.
+- Modes: none (default) / automatic / manual.
+
 ## Lessons from dev-ILPTracking
 
 - Link-category bounds written `Σ edges + y ≤ 1` instead of `Σ edges ≤ 1 + M(1−y)`: any category other than "none" is infeasible, then `source + sink ≤ 1` makes every object infeasible.

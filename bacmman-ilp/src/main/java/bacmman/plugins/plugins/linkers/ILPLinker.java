@@ -183,6 +183,19 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         return new Parameter[]{distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, solverParameters};
     }
 
+    public ILPLinker setNumThreads(int numThreads) {
+        this.numThreads = numThreads <= 0 ? Runtime.getRuntime().availableProcessors() : numThreads;
+        return this;
+    }
+
+    /**
+     * @param seconds time limit per connected group of objects (0: none)
+     */
+    public ILPLinker setTimeLimit(double seconds) {
+        this.timeLimit.setValue(seconds);
+        return this;
+    }
+
     @Override
     public void setMultiThread(boolean parallel) {
         numThreads = parallel ? Runtime.getRuntime().availableProcessors() : 1;

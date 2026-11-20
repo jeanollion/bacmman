@@ -40,7 +40,7 @@ public class LAPLinkerPlugin implements Linker, Hint {
         if (lap.graphObjectMapper.isEmpty()) return new LinkingResult<>(result, null);
         boolean ok = lap.processFTF(problem.getMaxDistance());
         boolean segments = problem.getMaxGap() > 0 || problem.allowSplit() || problem.allowMerge();
-        if (ok && segments) ok = lap.processSegments(Math.max(problem.getMaxDistance(), problem.getMaxDistanceGap()), problem.getMaxGap(), problem.allowSplit(), problem.allowMerge());
+        if (ok && segments) ok = lap.processSegments(Math.max(problem.getSplitMergeDistance(), Math.max(problem.getMaxDistance(), problem.getMaxDistanceGap())), problem.getMaxGap(), problem.allowSplit(), problem.allowMerge());
         if (!ok) throw new RuntimeException("LAP linking failed: " + lap.errorMessage);
         for (DefaultWeightedEdge e : lap.getEdges()) {
             ProxySpot<S> source = lap.getObject(e, true);
@@ -75,7 +75,7 @@ public class LAPLinkerPlugin implements Linker, Hint {
 
         @Override
         public double squareDistanceTo(ProxySpot<S> other) {
-            return problem.linkSquareDistance(object, other.object);
+            return Math.min(problem.linkSquareDistance(object, other.object), problem.eventOnlyLinkSquareDistance(object, other.object)); // split / merge links: only used by the segment step (frame-to-frame linking is limited to the maximal distance)
         }
     }
 }

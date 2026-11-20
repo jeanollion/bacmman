@@ -73,6 +73,12 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 if (mm != null) model.addBoolOr(new Literal[]{var.not(), mm.not()});
             }
             if (ss != null && mm != null) model.addBoolOr(new Literal[]{var.not(), ss.not(), mm.not()}); // no many-to-many
+            if (ed.eventOnly) { // only a split or merge link
+                if (ss == null && mm == null) model.addEquality(var, 0);
+                else if (ss == null) model.addImplication(var, mm);
+                else if (mm == null) model.addImplication(var, ss);
+                else model.addBoolOr(new Literal[]{var.not(), ss, mm});
+            }
             // single-link probabilities
             double cBW = eventCost(ed.target, false, SINGLE, ed.frameDiff);
             double cFW = eventCost(ed.source, true, SINGLE, ed.frameDiff);

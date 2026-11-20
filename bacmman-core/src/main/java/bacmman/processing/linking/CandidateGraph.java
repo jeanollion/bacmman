@@ -18,12 +18,18 @@ public class CandidateGraph<S extends GraphObject<S>> {
         public final int source, target, frameDiff;
         public final double squareDistance;
         public final boolean pinned;
+        /** the link can only be a split or merge link (distance beyond the maximal distance, within the split / merge distance) */
+        public final boolean eventOnly;
         Edge(int source, int target, int frameDiff, double squareDistance, boolean pinned) {
+            this(source, target, frameDiff, squareDistance, pinned, false);
+        }
+        Edge(int source, int target, int frameDiff, double squareDistance, boolean pinned, boolean eventOnly) {
             this.source = source;
             this.target = target;
             this.frameDiff = frameDiff;
             this.squareDistance = squareDistance;
             this.pinned = pinned;
+            this.eventOnly = eventOnly;
         }
     }
     public final LinkingProblem<S> problem;
@@ -44,22 +50,31 @@ public class CandidateGraph<S extends GraphObject<S>> {
         int maxDiff = problem.getMaxGap() + 1;
         List<Integer> frames = new ArrayList<>(byFrame.keySet());
         Set<UnaryPair<S>> pinned = problem.getPinnedLinks();
+        Map<Integer, SpatialGrid<S>> grids = new HashMap<>();
+        if (problem.hasCandidateSearch()) {
+            Utils.parallel(frames.stream(), parallel).map(f -> new AbstractMap.SimpleEntry<>(f, new SpatialGrid<>(byFrame.get(f), problem.getPositionFunction(), problem.getSearchRadius()))).collect(Collectors.toList()).forEach(e -> grids.put(e.getKey(), e.getValue()));
+        }
         List<List<Edge>> edgesByFrame = Utils.parallel(frames.stream(), parallel).map(f -> {
             List<Edge> res = new ArrayList<>();
             for (S s : byFrame.get(f)) {
                 int si = index.get(s);
+                double[] ps = problem.hasCandidateSearch() ? problem.getPositionFunction().apply(s) : null;
                 for (int d = 1; d <= maxDiff; ++d) {
                     List<S> targets = byFrame.get(f + d);
                     if (targets == null) continue;
-                    for (S t : targets) {
+                    final int fd = d;
+                    java.util.function.Consumer<S> test = t -> {
                         boolean pin = pinned.contains(new UnaryPair<>(s, t));
                         double d2 = problem.linkSquareDistance(s, t);
-                        if (Double.isFinite(d2)) res.add(new Edge(si, index.get(t), d, d2, pin));
+                        if (Double.isFinite(d2)) res.add(new Edge(si, index.get(t), fd, d2, pin));
+                        else if (!pin && Double.isFinite(d2 = problem.eventOnlyLinkSquareDistance(s, t))) res.add(new Edge(si, index.get(t), fd, d2, false, true));
                         else if (pin) {
                             double dd2 = problem.squareDistance(s, t);
-                            res.add(new Edge(si, index.get(t), d, Double.isFinite(dd2) ? dd2 : Math.pow(problem.getMaxDistanceGap(), 2), true));
+                            res.add(new Edge(si, index.get(t), fd, Double.isFinite(dd2) ? dd2 : Math.pow(problem.getMaxDistanceGap(), 2), true));
                         }
-                    }
+                    };
+                    if (ps != null) grids.get(f + d).forEachWithin(ps, problem.getSearchRadius(), test);
+                    else targets.forEach(test);
                 }
             }
             return res;
