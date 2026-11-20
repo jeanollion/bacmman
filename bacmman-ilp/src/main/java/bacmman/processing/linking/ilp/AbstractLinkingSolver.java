@@ -145,6 +145,11 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      */
     abstract AbstractLinkingSolver<S> duplicate(CandidateGraph<S> graph);
 
+    /**
+     * Adds the statistics of a solver of a tile to this solver's
+     */
+    void mergeStatistics(AbstractLinkingSolver<S> tileSolver) {}
+
     void copyParameters(AbstractLinkingSolver<S> other) {
         other.numThreads = numThreads;
         other.timeLimit = timeLimit;

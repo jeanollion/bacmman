@@ -26,9 +26,11 @@ public class SolutionEvaluator<S extends GraphObject<S>> {
         public int structureViolations;
         /** hard track-level rules violated (min / max length, high-quality objects, mean quality, low-quality extremities with gap) */
         public int trackRuleViolations;
+        /** track-rule violations by rule: min length, max length, high-quality objects, mean quality, low-quality extremity with gap */
+        public final int[] trackRuleViolationsByRule = new int[5];
         public int tracks, objects, links;
         @Override public String toString() {
-            return String.format("cost=%.4f objects=%d links=%d tracks=%d violations: structure=%d track rules=%d", cost, objects, links, tracks, structureViolations, trackRuleViolations);
+            return String.format("cost=%.4f objects=%d links=%d tracks=%d violations: structure=%d track rules=%d%s", cost, objects, links, tracks, structureViolations, trackRuleViolations, trackRuleViolations == 0 ? "" : " (min length, max length, HQ, mean quality, LQ gap: " + java.util.Arrays.toString(trackRuleViolationsByRule) + ")");
         }
     }
 
@@ -123,6 +125,11 @@ public class SolutionEvaluator<S extends GraphObject<S>> {
         return r;
     }
 
+    static void violation(Result r, int rule) {
+        ++r.trackRuleViolations;
+        ++r.trackRuleViolationsByRule[rule];
+    }
+
     double trackTerms(List<Integer> nodes, List<Integer> edges, Result r) {
         ILPCosts costs = solver.costs;
         int first = nodes.get(0), last = nodes.get(nodes.size() - 1);
@@ -131,20 +138,20 @@ public class SolutionEvaluator<S extends GraphObject<S>> {
         boolean startB = st != null ? st.border : solver.border().isStartBorder(graph.nodes.get(first));
         boolean border = startB || solver.border().isEndBorder(graph.nodes.get(last));
         double c = solver.trackLengthCost(length, border);
-        if (costs.maxTrackLength > 0 && length > costs.maxTrackLength) ++r.trackRuleViolations;
+        if (costs.maxTrackLength > 0 && length > costs.maxTrackLength) violation(r, 1);
         if (solver.hardRules()) {
-            if (costs.minTrackLength > 1 && !border && length < costs.minTrackLength) ++r.trackRuleViolations;
+            if (costs.minTrackLength > 1 && !border && length < costs.minTrackLength) violation(r, 0);
             if (costs.minHighQualityObjects > 0) {
                 long n = nodes.stream().filter(v -> solver.problem.isHighQuality(graph.nodes.get(v))).count();
-                if (n < costs.minHighQualityObjects) ++r.trackRuleViolations;
+                if (n < costs.minHighQualityObjects) violation(r, 2);
             }
             if (solver.problem.hasQuality() && !Double.isNaN(costs.minMeanQuality)) {
                 double q = nodes.stream().mapToDouble(v -> solver.problem.getQuality(graph.nodes.get(v)) - costs.minMeanQuality).sum();
-                if (q < -1e-6) ++r.trackRuleViolations;
+                if (q < -1e-6) violation(r, 3);
             }
             if (solver.problem.hasQuality() && costs.forbidLowQualityGapExtremities && !edges.isEmpty()) {
-                if (!solver.problem.isHighQuality(graph.nodes.get(first)) && graph.edges.get(edges.get(0)).frameDiff > 1) ++r.trackRuleViolations;
-                if (!solver.problem.isHighQuality(graph.nodes.get(last)) && graph.edges.get(edges.get(edges.size() - 1)).frameDiff > 1) ++r.trackRuleViolations;
+                if (!solver.problem.isHighQuality(graph.nodes.get(first)) && graph.edges.get(edges.get(0)).frameDiff > 1) violation(r, 4);
+                if (!solver.problem.isHighQuality(graph.nodes.get(last)) && graph.edges.get(edges.get(edges.size() - 1)).frameDiff > 1) violation(r, 4);
             }
         }
         return c;

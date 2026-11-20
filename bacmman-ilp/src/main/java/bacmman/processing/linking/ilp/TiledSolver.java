@@ -99,6 +99,17 @@ public class TiledSolver<S extends GraphObject<S>> {
     }
 
     /**
+     * @return maximal number of frames of a decided downstream chain included in a tile model: beyond, track-level terms do not change (hard maximal length, saturation of the length cost, minimal length)
+     */
+    int chainCap() {
+        ILPCosts c = parent.costs;
+        int cap = Math.max(c.minTrackLength, c.maxTrackLength);
+        if (c.trackLength != null && c.trackLengthWeight != 0) cap = Math.max(cap, c.trackLength.getMaxLength());
+        if (cap <= 0 || c.minHighQualityObjects > 0 || !Double.isNaN(c.minMeanQuality)) cap = Math.max(cap, (int) Math.ceil(extent(D))); // quality rules: whole track
+        return cap;
+    }
+
+    /**
      * Typical track length used for the temporal margin with track-level terms (0 if none)
      */
     int trackScale() {
@@ -481,6 +492,25 @@ public class TiledSolver<S extends GraphObject<S>> {
                     }
                 }
             }
+            boolean trackTerms0 = parent.costs.hasTrackLevelTerms();
+            if (trackTerms0) { // decided downstream continuation chains leaving the region are included (fixed), so that track-level rules see the decided rest of the track
+                int cap = chainCap();
+                List<Integer> starts = new ArrayList<>(nodeList);
+                starts.addAll(halo);
+                for (int v : starts) {
+                    int f0 = graph.nodes.get(v).getFrame(), cur = v;
+                    while (true) {
+                        int e = decidedContinuationNext(cur);
+                        if (e < 0) break;
+                        int w = graph.edges.get(e).target;
+                        if (regionSet.contains(w) || halo.contains(w)) break; // already in the model (its own chain is followed from it)
+                        if (graph.nodes.get(w).getFrame() - f0 > cap) break;
+                        halo.add(w);
+                        edgeList.add(e);
+                        cur = w;
+                    }
+                }
+            }
             nodeList.addAll(halo);
             nodeList.sort(Comparator.comparingInt(v -> graph.nodes.get(v).getFrame()));
             nodes = nodeList.stream().mapToInt(Integer::intValue).toArray();
@@ -501,15 +531,19 @@ public class TiledSolver<S extends GraphObject<S>> {
                 int v = nodes[i];
                 S o = graph.nodes.get(v);
                 fixed[i] = halo.contains(v) || (decided(v) && parent.selectedNodes[v]);
+                // border: a candidate link leaves the model and is undecided, or is a decided continuation (the track goes on outside). A decided split / merge link leaving the model does not make a border (the track ends there)
                 boolean truncIn = false, truncOut = false, decidedOutsideIn = false, inModelIn = false;
                 for (int e : graph.incoming(v)) {
                     if (edgeLocal.containsKey(e)) inModelIn = true;
                     else if (!decidedAbsent(e)) {
-                        truncIn = true;
-                        if (edgePresent(e)) decidedOutsideIn = true;
+                        if (!edgePresent(e)) truncIn = true;
+                        else if (isDecidedContinuation(e)) {
+                            truncIn = true;
+                            decidedOutsideIn = true;
+                        }
                     }
                 }
-                for (int e : graph.outgoing(v)) if (!edgeLocal.containsKey(e) && !decidedAbsent(e)) {
+                for (int e : graph.outgoing(v)) if (!edgeLocal.containsKey(e) && !decidedAbsent(e) && (!edgePresent(e) || isDecidedContinuation(e))) {
                     truncOut = true;
                     break;
                 }
@@ -525,6 +559,28 @@ public class TiledSolver<S extends GraphObject<S>> {
         /**
          * @return previous object along a decided continuation link, or -1
          */
+        boolean isDecidedContinuation(int e) {
+            if (!edgePresent(e)) return false;
+            CandidateGraph.Edge ed = graph.edges.get(e);
+            int out = 0, in = 0;
+            for (int f : graph.outgoing(ed.source)) if (parent.selectedEdges[f]) ++out;
+            for (int f : graph.incoming(ed.target)) if (edgePresent(f)) ++in;
+            return out == 1 && in == 1;
+        }
+
+        /**
+         * @return the decided continuation link leaving {@param v}, or -1
+         */
+        int decidedContinuationNext(int v) {
+            if (!decided(v)) return -1;
+            int next = -1;
+            for (int e : graph.outgoing(v)) if (parent.selectedEdges[e]) {
+                if (next >= 0) return -1; // split
+                next = e;
+            }
+            return next >= 0 && isDecidedContinuation(next) ? next : -1;
+        }
+
         int decidedContinuationPrev(int v) {
             int prev = -1, count = 0;
             for (int e : graph.incoming(v)) if (edgePresent(e)) {
@@ -583,6 +639,7 @@ public class TiledSolver<S extends GraphObject<S>> {
             solver.initialStates = states.isEmpty() ? null : states;
             long t0 = System.currentTimeMillis();
             solver.solve();
+            parent.mergeStatistics(solver);
             long regionLinks = edges.length;
             synchronized (TiledSolver.this) {
                 sumRegionLinks += regionLinks;
