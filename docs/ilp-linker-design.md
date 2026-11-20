@@ -144,6 +144,20 @@ A track (no split or merge inside, gaps allowed) becomes a column whose cost is 
 LAP (6 px, frames 0–99): 84 s vs 5.6 s compact; it over-detects divisions (78 vs 21 stored). Column generation without track-level terms had a large per-component overhead (1,099 s): it now returns the compact solution directly in that case.
 Divisions need a split/merge distance larger than the motion (`LinkingProblem.setSplitMergeDistance`: pairs between the two distances can only be split / merge links) and tuned costs.
 
+## Exact LP presolve of the compact model (no track-level terms)
+
+CP-SAT alone cannot prove optimality even on ~95-object ambiguous problems (60 s, its own bound stays far from the optimum), while the linear relaxation (GLOP) is tight: its bound equals the optimum, and its solution is usually integral.
+`ILPSolver.solveWithReducedCostFixing` (components ≥ 30 objects):
+1. Relaxation with GLOP (costs rounded as in CP-SAT, so that bounds are exact): bound LB and reduced cost rc_e of each link.
+2. Phase 1: keep links with x_e > 0 or rc_e ≤ 0.5; split into connected parts. A part where the relaxation is integral is optimal as is. Other parts: CP-SAT for 2 s with the part's relaxation bound as a constraint on the objective, then branch-and-bound on the relaxation (GLOP, most fractional variable, pruning with the incumbent), CP-SAT as fallback.
+3. Phase 2: links with rc_e ≤ UB - LB that were excluded are added back and solved again. Result optimal.
+
+Results: random problems (~95 objects): 10–256 ms instead of 4–60+ s; one fractional case: 99 branch-and-bound nodes (0.6 s). Dense 797 objects / 3,930 links: proven optimal in 3–4 s (CP-SAT alone: 60 s, worse). NucActin 50 frames at 75 px (128k objects, 656k links): 11 s instead of > 28 min; the relaxation was integral in all parts (largest component 105k objects / 578k links: LP 9.5 s).
+
+## OR-Tools 9.9 vs 9.14 (protobuf 3.25 vs 4.31.1, same machine, back to back)
+
+Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on NucActin 75 px (11 s). CP-SAT alone is slightly better with 9.14 (dense 797, 60 s: −866.05 vs −865.54, optimum −866.26, neither proven; compact with track length, 10 s: −129.8 vs −120.1, optimum −140.7). Column generation 0–17 % faster. No decisive gain: 9.9 is kept (compatible with protobuf 3.25 used by Fiji / tensorflow-java ≤ 1.1; tensorflow-java 1.2 and OR-Tools 9.14 both use protobuf 4.31.1).
+
 ## Decomposition (optional): tiles with margins and pinning
 
 - Exact first: connected components; merge unambiguous chains (single candidate in both directions).
