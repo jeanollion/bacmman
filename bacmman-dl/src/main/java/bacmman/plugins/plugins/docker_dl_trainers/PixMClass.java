@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.IntSupplier;
+import java.util.stream.IntStream;
 
 import static bacmman.configuration.parameters.InputShapesParameter.getInputShapeParameter;
 
@@ -40,7 +41,14 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
             .setHint("Select object classes that represent background, foreground (and contour)").addValidationFunction(oc -> oc.getSelectedIndices().length>=2);
     BooleanParameter autoContourLowConnectivity = new BooleanParameter("Contour Connectivity", "4 (6 in 3D)", "8 (26 in 3D)", false).setHint("Connectivity used to determine whether two objects touch");
     BooleanParameter autoContours = new BooleanParameter("Automatic Contours", false).setHint("If true, a contour class is generated automatically: a one-pixel line is drawn at the interface between touching foreground objects. In this case, only background and foreground classes should be selected in <em>Classification classes</em>, and touching foreground objects must be annotated as distinct objects. <br>The model should then predict 3 classes");
-    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, autoContourLowConnectivity);
+    ObjectClassParameter fgClass = new ObjectClassParameter("Foreground Class", -1, false, false)
+            .setHint("Class among <em>Classification classes</em> that represents foreground objects (label 2): contours are computed at the interface between touching objects of this class. The other selected class is the background (label 1)")
+            .addValidationFunction(p -> {
+                int fg = p.getSelectedClassIdx();
+                int[] sel = extractClasses.getSelectedIndices();
+                return fg >= 0 && sel.length == 2 && IntStream.of(sel).anyMatch(i -> i == fg);
+            });
+    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, fgClass, autoContourLowConnectivity);
     ObjectClassParameter extractParentClass = new ObjectClassParameter("Parent Class", -1, true, false)
         .setNoSelectionString("ViewField").setHint("Class that will define bounds of the extracted images");
     EnumChoiceParameter<SELECTION_MODE> selMode = new EnumChoiceParameter<>("Selection", SELECTION_MODE.values(), SELECTION_MODE.NEW).setHint("Which subset of the current dataset should be included into the extracted dataset. EXISTING: choose previously defined selection. NEW: will generate a selection (it will include only annotated images)");
@@ -110,10 +118,20 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
         return extractChannels.getSelectedIndices();
     }
 
+    /**
+     * @return object classes in label order (label = index + 1). With automatic contours: [background, foreground] (foreground explicitly set), otherwise order of selected classes
+     */
+    public int[] getLabelClasses() {
+        int[] sel = extractClasses.getSelectedIndices();
+        int fg = fgClass.getSelectedClassIdx();
+        if (autoContours.getSelected() && fg >= 0 && sel.length == 2 && IntStream.of(sel).anyMatch(i -> i == fg)) return new int[]{sel[0] == fg ? sel[1] : sel[0], fg};
+        return sel;
+    }
+
     @Override
     public int[] getHITLObjectClasses() {
-        int[] oc = extractClasses.getSelectedIndices();
-        if (oc.length < 2) throw new IllegalArgumentException("Select background and foreground classes in extraction parameters");
+        int[] oc = getLabelClasses();
+        if (oc.length < 2) throw new IllegalArgumentException("Select background and foreground classes in extraction parameters (Classification classes and Foreground Class)");
         return new int[]{oc[0], oc[1]};
     }
 
@@ -158,7 +176,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     @Override
     public DatasetExportTask getDatasetExportTask(MasterDAO mDAO, String outputFile, List<String> selectionContainer) {
         int compression = PropertyUtils.get("extract_DS_compression", 0);
-        int[] selOC = extractClasses.getSelectedIndices();
+        int[] selOC = getLabelClasses();
         List<String> selections;
         switch (selMode.getSelectedEnum()) {
             case NEW:

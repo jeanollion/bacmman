@@ -833,6 +833,13 @@ public class DockerTrainingWindow implements ProgressDisplay {
         writeConfigFile(false, true, false, false);
         writeModelTrainConfigFile();
         bacmman.hitl.HumanInTheLoopTrainer trainer = (bacmman.hitl.HumanInTheLoopTrainer)trainerParameter.instantiatePlugin();
+        if (extractConfig == null) {
+            setMessage("Human-in-the-loop training: set extraction parameters (channels, classes) first");
+            return;
+        }
+        // extraction parameters (channels, classes, parent class) are configured in the extraction panel
+        ParameterUtils.setContent(trainer.getDatasetExtractionParameters(), ((ContainerParameter<Parameter, ?>) extractConfig.getRoot()).getChildren().toArray(new Parameter[0]));
+        for (Parameter p : trainer.getDatasetExtractionParameters()) p.setParent(mDAO.getExperiment());
         Path wd = Paths.get(workingDirPanel.getCurrentWorkingDirectory());
         Path exchange = DockerGateway.hasShm() ? Paths.get("/dev/shm", "bacmman_hitl_" + bacmman.data_structure.dao.UUID.get().toHexString()) : wd.resolve(bacmman.hitl.HITLSession.HITL_DIR).resolve("exchange");
         bacmman.hitl.HITLSession session;
