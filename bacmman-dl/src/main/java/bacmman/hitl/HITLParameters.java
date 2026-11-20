@@ -29,7 +29,7 @@ public class HITLParameters {
     final GroupParameter training = new GroupParameter("Training", stepsPerEpoch, learningRate, warmupEpochs, checkpointEpochs, workers);
 
     final BoundedNumberParameter debounce = new BoundedNumberParameter("Sync Delay", 1, 2, 0, null).setHint("Delay (s) after the last annotation modification before the training set is updated");
-    final FloatParameter predictionMargin = new FloatParameter("Prediction Margin", 0.25).setLowerBound(0).setHint("Margin around points (create object command) for prediction, in tile units. Prediction is performed on a area of at least one tile");
+    final FloatParameter predictionMargin = new FloatParameter("Prediction Margin", 0.5).setLowerBound(0).setHint("Margin around points (create object command) for prediction, in tile units. The area is enlarged automatically if a created object touches its border");
 
     final GroupParameter group = new GroupParameter("Human-in-the-loop", selections, crops, training, debounce, predictionMargin)
             .setHint("Human-in-the-loop training: training is performed in the background, fed by annotations as they are curated, and the current model is used to create new objects (create object command / ctrl + C on points)");

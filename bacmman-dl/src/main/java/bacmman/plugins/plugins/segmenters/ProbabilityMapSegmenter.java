@@ -304,7 +304,13 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
      * Prediction is performed in the minimal area containing the seeds extended by a margin (see {@link DLResizeAndScale#getOptimalPredictionBoundingBox(BoundingBox, BoundingBox)}), then watershed is performed from the seeds
      */
     protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ) {
-        int margin = manualSegMargin.getIntValue();
+        return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, manualSegMargin.getIntValue(), 0);
+    }
+
+    /**
+     * If a segmented object touches the border of the prediction area (and this border is not the border of the image), the object is likely truncated: the margin is doubled and segmentation is performed again (at most 4 times)
+     */
+    protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ, int margin, int attempt) {
         MutableBoundingBox minimalBounds = new MutableBoundingBox();
         seedsXYZ.forEach(minimalBounds::union);  // landmark = relative to parent
         minimalBounds.extend(new SimpleBoundingBox(-margin, margin, -margin, margin, 0, 0));
@@ -328,6 +334,16 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
         WatershedTransform.WatershedConfiguration config = new WatershedTransform.WatershedConfiguration().decreasingPropagation(true);
         RegionPopulation res = WatershedTransform.watershed(probaMap, pMask, seedObjects, config);
         res.filter(new RegionPopulation.Size().setMin(2)); // remove seeds outside mask
+        if (attempt < 4 && !predBB.sameBounds(inputBounds)) {
+            BoundingBox pb = predBB;
+            boolean truncated = res.getRegions().stream().map(Region::getBounds).anyMatch(b -> {
+                int xMin = res.isAbsoluteLandmark() ? b.xMin() : b.xMin() + pb.xMin(), xMax = res.isAbsoluteLandmark() ? b.xMax() : b.xMax() + pb.xMin();
+                int yMin = res.isAbsoluteLandmark() ? b.yMin() : b.yMin() + pb.yMin(), yMax = res.isAbsoluteLandmark() ? b.yMax() : b.yMax() + pb.yMin();
+                return xMin <= pb.xMin() && pb.xMin() > inputBounds.xMin() || xMax >= pb.xMax() && pb.xMax() < inputBounds.xMax()
+                        || yMin <= pb.yMin() && pb.yMin() > inputBounds.yMin() || yMax >= pb.yMax() && pb.yMax() < inputBounds.yMax();
+            });
+            if (truncated) return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, Math.max(1, margin) * 2, attempt + 1);
+        }
         if (!res.isAbsoluteLandmark()) res.translate(predBB, false); // relative to parent
         res.translate(parent.getBounds(), true);
         res.sortBySpatialOrder(ObjectOrderTracker.IndexingOrder.YXZ);
