@@ -24,7 +24,7 @@ import java.util.*;
  * Two-stage optimization of the NestedSpotTracker pipeline with the generic {@link ProcessingOptimizer} (as it would run from the GUI), on curated parent tracks (first half), evaluated on the other half against the configured pipeline:
  * 1) segmentation parameters (sensitivity + specificity relaxed by quality), minimal spot quality fixed at 0;
  * 2) linking: ILPLinker (or the LAP linker of the configuration) with the minimal spot quality, linking costs and quality threshold.
- * Run with -Dilp.datasets=DIR1,DIR2 [-Dilp.selection=curated_bacteria] [-Dilp.maxEvaluations=60] [-Dilp.excludeFrames=0,1] [-Dilp.linker=ILP|LAP] [-Dilp.maxDist=0.7 -Dilp.maxDistGC=1.1 -Dilp.maxGap=3]
+ * Run with -Dilp.datasets=DIR1,DIR2 [-Dilp.selection=curated_bacteria] [-Dilp.maxEvaluations=60] [-Dilp.excludeFrames=0,1] [-Dilp.linkers=LAP,ILP] [-Dilp.segmentation.DBNAME=Quality Formula=GL;Seed Laplacian Threshold=1.16 (skips the segmentation stage)] [-Dilp.maxDist=0.7 -Dilp.maxDistGC=1.1 -Dilp.maxGap=3]
  */
 public class ProcessingOptimizationBenchmark {
 
@@ -61,8 +61,13 @@ public class ProcessingOptimizationBenchmark {
         Assume.assumeTrue(datasets != null);
         Core.getCore();
         int maxEval = Integer.getInteger("ilp.maxEvaluations", 60);
-        boolean ilp = !"LAP".equals(System.getProperty("ilp.linker", "ILP"));
-        Map<String, Double> totBase = new LinkedHashMap<>(), totBaseLimits = new LinkedHashMap<>(), totSeg = new LinkedHashMap<>(), totFinal = new LinkedHashMap<>();
+        List<String> linkers = Arrays.asList(System.getProperty("ilp.linkers", "LAP,ILP").split(","));
+        Map<String, Double> totBase = new LinkedHashMap<>(), totBaseLimits = new LinkedHashMap<>();
+        Map<String, Map<String, Double>> totSeg = new LinkedHashMap<>(), totFinal = new LinkedHashMap<>();
+        for (String l : linkers) {
+            totSeg.put(l, new LinkedHashMap<>());
+            totFinal.put(l, new LinkedHashMap<>());
+        }
         for (String dir : datasets.split(",")) {
             MasterDAO<?, ?> db = MasterDAOFactory.getDAO(Paths.get(dir));
             db.setConfigurationReadOnly(true);
@@ -120,42 +125,58 @@ public class ProcessingOptimizationBenchmark {
                         ParameterSpec.of(pp, ParameterSpec.find(pp, "Propagation Threshold")).setRelativeTo(propSource, propRatio));
                 log(name, "watershed map: " + wsMap);
                 log(name, "segmentation parameters: " + segSpecs);
-                long t1 = System.currentTimeMillis();
-                opt.optimizeSegmentation(segSpecs);
-                log(name, String.format("segmentation stage done in %ds", (System.currentTimeMillis() - t1) / 1000));
+                String fixedSeg = System.getProperty("ilp.segmentation." + name);
+                if (fixedSeg != null) { // segmentation stage skipped: given values (name=value;...)
+                    for (String kv : fixedSeg.split(";")) {
+                        String[] e = kv.split("=");
+                        Parameter p = findByName(pp, e[0].trim());
+                        if (p instanceof AbstractChoiceParameter) ((AbstractChoiceParameter<?, ?>) p).setSelectedItem(e[1].trim());
+                        else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
+                    }
+                    segSpecs.forEach(sp -> sp.applyDerived(pp));
+                    log(name, "segmentation stage skipped, fixed values: " + segSpecs.stream().map(sp -> String.valueOf(sp.get(pp))).reduce((a, b) -> a + ", " + b).orElse(""));
+                } else {
+                    long t1 = System.currentTimeMillis();
+                    opt.optimizeSegmentation(segSpecs);
+                    log(name, String.format("segmentation stage done in %ds", (System.currentTimeMillis() - t1) / 1000));
+                }
                 log(name, "test segmentation (optimized): " + new ProcessingOptimizer(pp, oc, test).evaluateSegmentation(test));
 
-                // stage 2: linking
-                PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(pp, "Linking Algorithm");
-                if (ilp) {
-                    ILPLinker l = new ILPLinker();
-                    linkerParam.setPlugin(l);
+                // stage 2: linking, for each linker on the same segmentation, same budget and same linking limits
+                for (String linkerName : linkers) {
+                    boolean ilp = linkerName.equals("ILP");
+                    ProcessingOptimizer optL = new ProcessingOptimizer(pp, oc, train).setMaxEvaluations(maxEval).setLogger(m -> log(name + " " + linkerName, m));
+                    PluginParameter<ProcessingPipeline> ppL = optL.getPipeline();
+                    PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(ppL, "Linking Algorithm");
+                    if (ilp) linkerParam.setPlugin(new ILPLinker());
+                    log(name, linkerName + " linker: " + linkerParam.getPluginName());
+                    setLimits(ppL);
+                    set(ppL, "Min. Spot Quality", 1);
+                    ObjectiveScore segOnly = new ProcessingOptimizer(ppL, oc, test).evaluatePipeline(test);
+                    log(name, linkerName + " test optimized segmentation, initial linking: " + segOnly);
+                    add(totSeg.get(linkerName), segOnly);
+                    ParameterSpec minQ = spec(ppL, "Min. Spot Quality", 0, 3, false);
+                    List<ParameterSpec> linkSpecs = new ArrayList<>();
+                    linkSpecs.add(minQ);
+                    linkSpecs.add(spec(ppL, "Gap Distance Penalty", 0.01, 1, true)); // tracker distance, used by both linkers
+                    if (ilp) {
+                        linkSpecs.add(spec(ppL, "Track Start Cost", 0.02, 5, true));
+                        linkSpecs.add(spec(ppL, "Track End Cost", 0.02, 5, true));
+                        linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));
+                        linkSpecs.add(spec(ppL, "Selection Reward", 0.1, 10, true));
+                        linkSpecs.add(spec(ppL, "Quality Weight", 0.001, 100, true));
+                    } else {
+                        linkSpecs.add(spec(ppL, "Spot Quality Threshold", 1, 10, false));
+                    }
+                    optL.setResegment(Collections.singleton(minQ));
+                    long t2 = System.currentTimeMillis();
+                    optL.optimizeLinking(linkSpecs);
+                    log(name, String.format("%s linking stage done in %ds", linkerName, (System.currentTimeMillis() - t2) / 1000));
+                    ObjectiveScore fin = new ProcessingOptimizer(ppL, oc, test).evaluatePipeline(test);
+                    log(name, linkerName + " test optimized pipeline: " + fin);
+                    add(totFinal.get(linkerName), fin);
+                    log(name, linkerName + " optimized parameters: " + segSpecs.stream().map(sp -> String.valueOf(sp.get(ppL))).reduce((a, b) -> a + ", " + b).orElse("") + " | " + linkSpecs.stream().map(sp -> sp.getName() + "=" + sp.resolve(ppL).getDoubleValue()).reduce((a, b) -> a + ", " + b).orElse(""));
                 }
-                setLimits(pp);
-                set(pp, "Min. Spot Quality", 1);
-                ObjectiveScore segOnly = new ProcessingOptimizer(pp, oc, test).evaluatePipeline(test);
-                log(name, "test optimized segmentation, initial linking: " + segOnly);
-                add(totSeg, segOnly);
-                ParameterSpec minQ = spec(pp, "Min. Spot Quality", 0, 3, false);
-                List<ParameterSpec> linkSpecs = new ArrayList<>();
-                linkSpecs.add(minQ);
-                if (ilp) {
-                    linkSpecs.add(spec(pp, "Track Start Cost", 0.02, 5, true));
-                    linkSpecs.add(spec(pp, "Track End Cost", 0.02, 5, true));
-                    linkSpecs.add(spec(pp, "Gap Cost", 0.005, 2, true));
-                    linkSpecs.add(spec(pp, "Selection Reward", 0.1, 10, true));
-                    linkSpecs.add(spec(pp, "Quality Weight", 0.001, 100, true));
-                } else {
-                    linkSpecs.add(spec(pp, "Spot Quality Threshold", 1, 10, false));
-                }
-                opt.setResegment(Collections.singleton(minQ));
-                long t2 = System.currentTimeMillis();
-                opt.optimizeLinking(linkSpecs);
-                log(name, String.format("linking stage done in %ds", (System.currentTimeMillis() - t2) / 1000));
-                ObjectiveScore fin = new ProcessingOptimizer(pp, oc, test).evaluatePipeline(test);
-                log(name, "test optimized pipeline: " + fin);
-                add(totFinal, fin);
-                log(name, "optimized parameters: " + segSpecs.stream().map(s -> s.getName() + "=" + s.get(pp)).reduce((a, b) -> a + ", " + b).orElse("") + " | " + linkSpecs.stream().map(s -> s.getName() + "=" + s.resolve(pp).getDoubleValue()).reduce((a, b) -> a + ", " + b).orElse(""));
             } finally {
                 db.unlockConfiguration();
                 db.clearCache(false, false, true);
@@ -163,8 +184,10 @@ public class ProcessingOptimizationBenchmark {
         }
         log("ALL", "test configured pipeline: " + total(totBase));
         log("ALL", "test configured pipeline with linking limits: " + total(totBaseLimits));
-        log("ALL", "test optimized segmentation, initial linking: " + total(totSeg));
-        log("ALL", "test optimized pipeline: " + total(totFinal));
+        for (String l : linkers) {
+            log("ALL", l + " test optimized segmentation, initial linking: " + total(totSeg.get(l)));
+            log("ALL", l + " test optimized pipeline: " + total(totFinal.get(l)));
+        }
     }
 
     static void setLimits(PluginParameter<ProcessingPipeline> pp) {

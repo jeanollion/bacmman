@@ -235,3 +235,15 @@ Test half (8,664 curated spots):
 | optimized segmentation + optimized ILP | **13,292.5** | **0.865** | 852 | 1,379 | 842 | 1,701 |
 
 Per dataset: fluo151127 22,844 → 10,521 (GL, Seed Laplacian 1.16, Seed 1.67, min. quality 2.1); fluo160428 4,601 → 2,772 (L, Seed Laplacian 2.77, Seed 1.2, min. quality 1.0). The gain comes mostly from keeping curated spots (FN 2,229 → 852; CTC weights an FN 10 × an FP). Segmentation scores are flat (fluo151127: 0.2373 configured → 0.2336); the Gaussian quality formula is clearly worse. Caveat: the spot objective does not measure spot size, so a low Seed Laplacian Threshold with a tied propagation threshold (0.84 on fluo151127) may give larger spots; a minimal value for derived parameters or a size term would guard against it. With 2 test parent tracks, fluo160428 is a small test set.
+
+### Linker comparison on the same segmentation (`-Dilp.linkers=LAP,ILP`, segmentation fixed by `-Dilp.segmentation.DBNAME`)
+
+Optimized segmentation of the previous run fixed, linking limits 0.7 / 1.1 µm, gap 3 for both, 40 evaluations each; both optimize Min. Spot Quality and Gap Distance Penalty; LAP (NestedSpotLAPLinker: LAP + low-quality rule) also the Spot Quality Threshold, ILP start / end / gap costs, selection reward, quality weight. Test half (8,664 curated spots):
+| linker | AOGM | TRA | FN | FP | ED | EA |
+|---|---|---|---|---|---|---|
+| LAP, initial | 14,031 | 0.857 | 939 | 885 | 1,503 | 1,502 |
+| ILP, default costs | 13,991.5 | 0.857 | 766 | 2,380 | 1,640 | 1,541 |
+| **LAP, optimized** | **13,011** | **0.867** | 856 | 947 | 1,242 | 1,508 |
+| ILP, optimized | 13,258 | 0.865 | 852 | 1,379 | 935 | 1,616 |
+
+Tuned LAP is slightly better (−1.9 %): the ILP makes 25 % fewer wrong links but keeps 46 % more false spots. LAP's low-quality rule (a low-quality spot is kept only if linked to a high-quality one) is a strong selection; the ILP equivalent (Min. High-Quality Objects = 1 with the Quality Threshold) was not enabled, and selection reward / quality weight were never moved by the search (7 parameters, 40 evaluations). Gap Distance Penalty hit its upper bound (1.0) on fluo160428 for both linkers. Most of the improvement over the configured pipeline (27,445) comes from segmentation and quality settings, not from the linker.
