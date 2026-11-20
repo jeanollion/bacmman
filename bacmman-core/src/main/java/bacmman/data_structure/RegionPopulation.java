@@ -752,6 +752,42 @@ public class RegionPopulation {
         return gcdm;
     }
 
+    /**
+     * Draws a one-voxel-thick line at the interface between touching regions: only voxels of the region with the higher label that touch a region of lower label are drawn, so that the line lies on one side of the interface only (as opposed to {@link #eraseTouchingContours(boolean)} that removes contact voxels on both sides).
+     * @param output image with the same dimensions as the label map of this population (relative landmark)
+     * @param value value drawn on interface voxels
+     * @param lowConnectivity if true, regions touch through 4-connectivity (6 in 3D), otherwise through 8-connectivity (26 in 3D)
+     * @return number of drawn voxels
+     */
+    public int drawInterfaceContours(Image output, double value, boolean lowConnectivity) {
+        if (getRegions().size()<2) return 0;
+        ImageInteger<?> lm = getLabelMap();
+        if (!output.sameDimensions(lm)) throw new IllegalArgumentException("Output image should have same dimensions as label map");
+        double rad = lowConnectivity ? 1 : 1.5;
+        EllipsoidalNeighborhood neigh = lm.sizeZ()>1 ? new EllipsoidalNeighborhood(rad, rad, true) : new EllipsoidalNeighborhood(rad, true);
+        int sX = lm.sizeX(), sY = lm.sizeY(), sZ = lm.sizeZ();
+        int count = 0;
+        for (int z = 0; z<sZ; ++z) {
+            for (int y = 0; y<sY; ++y) {
+                for (int x = 0; x<sX; ++x) {
+                    int l = lm.getPixelInt(x, y, z);
+                    if (l<=1) continue; // label 1 cannot touch a lower label
+                    for (int i = 0; i<neigh.dx.length; ++i) {
+                        int xx = x + neigh.dx[i], yy = y + neigh.dy[i], zz = z + (neigh.is3D() ? neigh.dz[i] : 0);
+                        if (xx<0 || yy<0 || zz<0 || xx>=sX || yy>=sY || zz>=sZ) continue;
+                        int l2 = lm.getPixelInt(xx, yy, zz);
+                        if (l2>0 && l2<l) {
+                            output.setPixel(x, y, z, value);
+                            ++count;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
     public RegionPopulation eraseTouchingContours(boolean lowConnectivity) {
         if (getRegions().isEmpty()) return this;
         redrawLabelMap(false);

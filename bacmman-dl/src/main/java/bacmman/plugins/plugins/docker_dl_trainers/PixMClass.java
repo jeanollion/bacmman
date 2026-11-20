@@ -31,6 +31,9 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     ChannelImageParameter extractChannels = new ChannelImageParameter("Channel", new int[0]).unique().setHint("Select object class associated to the channel that will be used for segmentation. Channel name in the extracted dataset are identical as the selected channels image");
     ObjectClassParameter extractClasses = new ObjectClassParameter("Classification classes", new int[0], false).unique()
             .setHint("Select object classes that represent background, foreground (and contour)").addValidationFunction(oc -> oc.getSelectedIndices().length>=2);
+    BooleanParameter autoContourLowConnectivity = new BooleanParameter("Contour Connectivity", "4 (6 in 3D)", "8 (26 in 3D)", false).setHint("Connectivity used to determine whether two objects touch");
+    BooleanParameter autoContours = new BooleanParameter("Automatic Contours", false).setHint("If true, a contour class is generated automatically: a one-pixel line is drawn at the interface between touching foreground objects. In this case, only background and foreground classes should be selected in <em>Classification classes</em>, and touching foreground objects must be annotated as distinct objects. <br>The model should then predict 3 classes");
+    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, autoContourLowConnectivity);
     ObjectClassParameter extractParentClass = new ObjectClassParameter("Parent Class", -1, true, false)
         .setNoSelectionString("ViewField").setHint("Class that will define bounds of the extracted images");
     EnumChoiceParameter<SELECTION_MODE> selMode = new EnumChoiceParameter<>("Selection", SELECTION_MODE.values(), SELECTION_MODE.NEW).setHint("Which subset of the current dataset should be included into the extracted dataset. EXISTING: choose previously defined selection. NEW: will generate a selection (it will include only annotated images)");
@@ -42,7 +45,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     ExtractZAxisParameter extractZAxisParameter = new ExtractZAxisParameter(new ExtractZAxisParameter.ExtractZAxis[]{ExtractZAxisParameter.ExtractZAxis.IMAGE3D, ExtractZAxisParameter.ExtractZAxis.BATCH, ExtractZAxisParameter.ExtractZAxis.MIDDLE_PLANE, ExtractZAxisParameter.ExtractZAxis.SINGLE_PLANE}, ExtractZAxisParameter.ExtractZAxis.IMAGE3D);
     ArchitectureParameter arch = new ArchitectureParameter("Architecture");
 
-    GroupParameter extractionParameters = new GroupParameter("ExtractionParameters", extractChannels, extractClasses, extractZAxisParameter, selModeCond);
+    GroupParameter extractionParameters = new GroupParameter("ExtractionParameters", extractChannels, extractClasses, autoContoursCond, extractZAxisParameter, selModeCond);
 
     TrainingConfigurationParameter configuration = new TrainingConfigurationParameter("Configuration", true, false, true, trainingParameters, datasetParameters, dataAugmentationParameters, otherDatasetParameters, new Parameter[]{arch}, null)
             .setEpochNumber(500).setStepNumber(100).setDockerImageRequirements(getDockerImageName(), null, null, null);
@@ -119,7 +122,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
             }
         }
         if (selectionContainer != null) selectionContainer.addAll(selections);
-        return DatasetExportTasks.getPixMClassDatasetTask(mDAO, extractChannels.getSelectedIndices(), selOC, extractZAxisParameter.getConfig(), selections, outputFile, compression);
+        return DatasetExportTasks.getPixMClassDatasetTask(mDAO, extractChannels.getSelectedIndices(), selOC, autoContours.getSelected(), autoContourLowConnectivity.getSelected(), extractZAxisParameter.getConfig(), selections, outputFile, compression);
     }
 
     public String getDockerImageName() {
