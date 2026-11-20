@@ -8,6 +8,12 @@ import bacmman.data_structure.SelectionOperations;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.DLModelMetadata;
 import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLEngine;
+import bacmman.plugins.ManualSegmenter;
+import bacmman.plugins.plugins.dl_engines.DockerEngine;
+import bacmman.plugins.plugins.segmenters.ProbabilityMapSegmenter;
+import bacmman.hitl.HITLParameters;
+import bacmman.hitl.HumanInTheLoopTrainer;
 import bacmman.py_dataset.DatasetExportTasks;
 import bacmman.ui.PropertyUtils;
 import org.json.simple.JSONArray;
@@ -20,7 +26,8 @@ import java.util.function.IntSupplier;
 
 import static bacmman.configuration.parameters.InputShapesParameter.getInputShapeParameter;
 
-public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecision, DockerDLTrainer.TestPredict {
+public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecision, DockerDLTrainer.TestPredict, HumanInTheLoopTrainer {
+    HITLParameters hitlParameters = new HITLParameters();
     BooleanParameter mixedPrecision = TrainingConfigurationParameter.getMixedPrecisionParameter(true);
     EnumChoiceParameter<TrainingConfigurationParameter.EXPORT_PRECISION> exportPrecision = TrainingConfigurationParameter.getExportPrecisionParameter();
     Parameter[] trainingParameters = new Parameter[]{TrainingConfigurationParameter.getStartEpochParameter(), TrainingConfigurationParameter.getValidationStepParameter(100), TrainingConfigurationParameter.getValidationFreqParameter(1), new TrainingConfigurationParameter.CategoryLossParameter("Loss Parameters", "category_loss_parameters", true, false, true, false), mixedPrecision, exportPrecision};
@@ -86,7 +93,56 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
 
     @Override
     public Parameter[] getParameters() {
-        return getConfiguration().getChildParameters();
+        Parameter[] conf = getConfiguration().getChildParameters();
+        Parameter[] res = Arrays.copyOf(conf, conf.length + 1);
+        res[conf.length] = hitlParameters.getParameter();
+        return res;
+    }
+
+    // human-in-the-loop
+    @Override
+    public HITLParameters getHITLParameters() {
+        return hitlParameters;
+    }
+
+    @Override
+    public int[] getHITLChannels() {
+        return extractChannels.getSelectedIndices();
+    }
+
+    @Override
+    public int[] getHITLObjectClasses() {
+        int[] oc = extractClasses.getSelectedIndices();
+        if (oc.length < 2) throw new IllegalArgumentException("Select background and foreground classes in extraction parameters");
+        return new int[]{oc[0], oc[1]};
+    }
+
+    @Override
+    public int getHITLParentObjectClass() {
+        return selMode.getSelectedEnum().equals(SELECTION_MODE.NEW) ? extractParentClass.getSelectedClassIdx() : -1;
+    }
+
+    @Override
+    public boolean autoContours() {
+        return autoContours.getSelected();
+    }
+
+    @Override
+    public boolean contourLowConnectivity() {
+        return autoContourLowConnectivity.getSelected();
+    }
+
+    @Override
+    public ManualSegmenter getHITLManualSegmenter(DLModelMetadata metadata, int margin) {
+        DockerEngine engine = new DockerEngine().setHumanInTheLoop(true);
+        return new ProbabilityMapSegmenter().configure(engine, metadata, 1, margin); // output channel 1: foreground probability
+    }
+
+    @Override
+    public boolean isHITLManualSegmenter(ManualSegmenter segmenter) {
+        if (!(segmenter instanceof ProbabilityMapSegmenter)) return false;
+        DLEngine engine = ((ProbabilityMapSegmenter)segmenter).getEngine();
+        return engine instanceof DockerEngine && ((DockerEngine)engine).isHumanInTheLoop();
     }
 
     @Override

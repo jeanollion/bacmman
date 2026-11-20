@@ -1,0 +1,427 @@
+package bacmman.hitl;
+
+import bacmman.configuration.experiment.Structure;
+import bacmman.core.Core;
+import bacmman.data_structure.*;
+import bacmman.data_structure.dao.MasterDAO;
+import bacmman.data_structure.dao.SelectionDAO;
+import bacmman.github.gist.DLModelMetadata;
+import bacmman.image.*;
+import bacmman.plugins.ManualSegmenter;
+import bacmman.py_dataset.HDF5IO;
+import bacmman.utils.FileIO;
+import bacmman.utils.JSONUtils;
+import ch.systemsx.cisd.hdf5.IHDF5Writer;
+import org.json.simple.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
+
+/**
+ * Human-in-the-loop training session.
+ * <ul>
+ *     <li>Annotations are the objects of the foreground / background selections, that are tracked (see {@link SelectionTracker}). Adding (or re-adding), removing or deleting objects triggers a (debounced) update of the training set</li>
+ *     <li>Training samples are crops of the parent images around annotations (see {@link CropManager}), written as one .h5 file per crop version in {@code <working dir>/hitl/samples}, indexed by {@code manifest.json}</li>
+ *     <li>The training script (option --hitl) reloads the samples when the manifest changes, and serves predictions in the exchange directory, with the file protocol of {@link bacmman.plugins.plugins.dl_engines.DockerEngine}</li>
+ * </ul>
+ */
+public class HITLSession implements SelectionTracker.Listener {
+    private static final Logger logger = LoggerFactory.getLogger(HITLSession.class);
+    private static volatile HITLSession active;
+    public static final String HITL_DIR = "hitl", SAMPLES_DIR = "samples", MANIFEST = "manifest.json", CROPS = "crops.json", STATUS = "status.json", CONTROL = "control.json", CONFIG = "hitl_configuration.json";
+
+    public static HITLSession getActive() {
+        return active;
+    }
+
+    final MasterDAO<?, ?> mDAO;
+    final HumanInTheLoopTrainer trainer;
+    final HITLParameters params;
+    final Path hitlDir, samplesDir, exchangeDir;
+    final CropManager cropManager;
+    final int parentOC, bckOC, fgOC;
+    final int[] channels;
+    final String[] channelNames;
+    final int tileX, tileY;
+    Selection fgSel, bckSel;
+    final Map<String, Pending> pending = new HashMap<>();
+    final Map<String, String> manifest = new TreeMap<>(); // sample name -> file name
+    int manifestVersion = 0;
+    ScheduledExecutorService executor;
+    ScheduledFuture<?> scheduledSync;
+    Consumer<String> logger_ = Core::userLog;
+    volatile boolean running;
+
+    static class Pending {
+        final SegmentedObject parent;
+        final List<CropManager.Box> added = new ArrayList<>(), removed = new ArrayList<>();
+        Pending(SegmentedObject parent) {this.parent = parent;}
+    }
+
+    /**
+     * @param workingDir training working directory (mounted as /data in the training container)
+     * @param exchangeDir directory used to exchange prediction requests with the training container
+     * @param tileYX training tile shape (Y, X)
+     */
+    public HITLSession(MasterDAO<?, ?> mDAO, HumanInTheLoopTrainer trainer, Path workingDir, Path exchangeDir, int[] tileYX) {
+        this.mDAO = mDAO;
+        this.trainer = trainer;
+        this.params = trainer.getHITLParameters();
+        this.hitlDir = workingDir.resolve(HITL_DIR);
+        this.samplesDir = hitlDir.resolve(SAMPLES_DIR);
+        this.exchangeDir = exchangeDir;
+        this.tileY = tileYX[tileYX.length - 2];
+        this.tileX = tileYX[tileYX.length - 1];
+        this.cropManager = new CropManager(params.getCropParameters(tileX, tileY));
+        this.parentOC = trainer.getHITLParentObjectClass();
+        int[] ocs = trainer.getHITLObjectClasses();
+        this.bckOC = ocs[0];
+        this.fgOC = ocs[1];
+        this.channels = trainer.getHITLChannels();
+        String[] allChannels = mDAO.getExperiment().experimentStructure.getChannelNames();
+        this.channelNames = Arrays.stream(channels).mapToObj(c -> allChannels[c]).toArray(String[]::new);
+    }
+
+    public Path getHitlDir() {return hitlDir;}
+    public Path getExchangeDir() {return exchangeDir;}
+    public MasterDAO<?, ?> getMasterDAO() {return mDAO;}
+    public boolean isRunning() {return running;}
+
+    public synchronized void start() throws IOException {
+        if (active != null && active != this) active.stop();
+        Files.createDirectories(samplesDir);
+        Files.createDirectories(exchangeDir);
+        loadState();
+        initSelections();
+        ensureManualSegmenter();
+        writeConfiguration();
+        executor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "HITL-sync");
+            t.setDaemon(true);
+            return t;
+        });
+        SelectionTracker.addListener(this);
+        running = true;
+        active = this;
+        // initial synchronization: all current annotations
+        boolean fullSync = manifest.isEmpty();
+        if (!fullSync) { // check that sample files exist
+            fullSync = manifest.values().stream().anyMatch(f -> !Files.exists(samplesDir.resolve(f)));
+        }
+        if (fullSync) {
+            cropManager.initFromJSON(new JSONObject());
+            manifest.clear();
+            clearSampleDir();
+            for (Selection s : new Selection[]{fgSel, bckSel}) {
+                for (String pos : s.getAllPositions()) {
+                    List<SegmentedObject> objects = s.getElements(pos);
+                    if (objects != null) addPending(objects.stream().filter(Objects::nonNull).collect(Collectors.toList()), false);
+                }
+            }
+            executor.submit(this::sync);
+        }
+        logger_.accept("Human-in-the-loop session started: " + countAnnotations()[1] + " foreground and " + countAnnotations()[0] + " background objects. Annotate with shift+Z (foreground) / shift+E (background)");
+    }
+
+    public synchronized void stop() {
+        if (!running) return;
+        running = false;
+        SelectionTracker.removeListener(this);
+        if (scheduledSync != null) scheduledSync.cancel(false);
+        if (executor != null) {
+            executor.submit(this::sync); // flush pending modifications
+            executor.shutdown();
+            try {
+                executor.awaitTermination(60, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (active == this) active = null;
+        logger_.accept("Human-in-the-loop session stopped");
+    }
+
+    // -- annotations --
+
+    protected void initSelections() {
+        SelectionDAO dao = mDAO.getSelectionDAO();
+        fgSel = getOrCreate(dao, params.getFgSelectionName(), fgOC, 0, "Green");
+        bckSel = getOrCreate(dao, params.getBckSelectionName(), bckOC, 1, "Magenta");
+        for (Selection s : dao.getSelections()) { // only HITL selections are active in groups 0 & 1
+            if (s != fgSel && s.isActive(0) || s != bckSel && s.isActive(1)) s.setActive(-1);
+        }
+    }
+
+    protected static Selection getOrCreate(SelectionDAO dao, String name, int objectClass, int activeGroup, String color) {
+        Selection s = dao.getOrCreate(name, false);
+        if (s.getObjectClassIdx() == -2 || s.isEmpty()) s.setObjectClassIdx(objectClass);
+        else if (s.getObjectClassIdx() != objectClass) throw new IllegalArgumentException("Selection: " + name + " contains objects of class " + s.getObjectClassIdx() + " instead of " + objectClass);
+        if (!s.isTracked()) {
+            s.setTracked(true);
+            s.setColor(color);
+        }
+        s.setActive(activeGroup);
+        s.setIsDisplayingObjects(true);
+        dao.store(s);
+        return s;
+    }
+
+    /**
+     * @return number of background and foreground annotations
+     */
+    public int[] countAnnotations() {
+        return new int[]{bckSel == null ? 0 : bckSel.count(), fgSel == null ? 0 : fgSel.count()};
+    }
+
+    public boolean enoughAnnotations() {
+        int[] c = countAnnotations();
+        return c[0] >= params.getMinBck() && c[1] >= params.getMinFg();
+    }
+
+    @Override
+    public void selectionChanged(Selection selection, SelectionTracker.CHANGE change, String position, List<SegmentedObject> objects) {
+        if (!running) return;
+        if (!selection.getName().equals(params.getFgSelectionName()) && !selection.getName().equals(params.getBckSelectionName())) return;
+        addPending(objects, SelectionTracker.CHANGE.REMOVED.equals(change));
+        scheduleSync();
+    }
+
+    protected SegmentedObject getSampleParent(SegmentedObject o) {
+        return parentOC < 0 ? o.getRoot() : o.getParent(parentOC);
+    }
+
+    protected static String getParentKey(SegmentedObject parent) {
+        return parent.getPositionName() + "_" + Selection.indicesString(parent);
+    }
+
+    protected static CropManager.Box getRelativeBox(SegmentedObject o, SegmentedObject parent) {
+        BoundingBox b = o.getBounds(), p = parent.getBounds();
+        return new CropManager.Box(b.xMin() - p.xMin(), b.xMax() - p.xMin(), b.yMin() - p.yMin(), b.yMax() - p.yMin());
+    }
+
+    protected static CropManager.Box getParentBox(SegmentedObject parent) {
+        return CropManager.Box.ofSize(0, 0, parent.getBounds().sizeX(), parent.getBounds().sizeY());
+    }
+
+    protected synchronized void addPending(List<SegmentedObject> objects, boolean removed) {
+        for (SegmentedObject o : objects) {
+            SegmentedObject parent = getSampleParent(o);
+            if (parent == null) continue;
+            Pending p = pending.computeIfAbsent(getParentKey(parent), k -> new Pending(parent));
+            (removed ? p.removed : p.added).add(getRelativeBox(o, parent));
+        }
+    }
+
+    protected synchronized void scheduleSync() {
+        if (executor == null || executor.isShutdown()) return;
+        if (scheduledSync != null) scheduledSync.cancel(false);
+        scheduledSync = executor.schedule(this::sync, (long)(params.getDebounceSeconds() * 1000), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Synchronizes pending modifications now
+     */
+    public void syncNow() {
+        if (executor != null && !executor.isShutdown()) executor.submit(this::sync);
+    }
+
+    protected List<SegmentedObject> getAnnotations(Selection s, SegmentedObject parent) {
+        List<SegmentedObject> objects = s.getElements(parent.getPositionName());
+        if (objects == null) return Collections.emptyList();
+        return objects.stream().filter(Objects::nonNull).filter(o -> parent.equals(getSampleParent(o))).collect(Collectors.toList());
+    }
+
+    protected void sync() {
+        Map<String, Pending> toProcess;
+        synchronized (this) {
+            if (pending.isEmpty()) return;
+            toProcess = new HashMap<>(pending);
+            pending.clear();
+        }
+        boolean modified = false;
+        int nChanged = 0, nRemoved = 0;
+        for (Map.Entry<String, Pending> e : toProcess.entrySet()) {
+            try {
+                SegmentedObject parent = e.getValue().parent;
+                List<SegmentedObject> fg = getAnnotations(fgSel, parent);
+                List<SegmentedObject> bck = getAnnotations(bckSel, parent);
+                List<CropManager.Box> all = new ArrayList<>();
+                for (SegmentedObject o : fg) all.add(getRelativeBox(o, parent));
+                for (SegmentedObject o : bck) all.add(getRelativeBox(o, parent));
+                CropManager.Update update = cropManager.update(e.getKey(), getParentBox(parent), e.getValue().added, e.getValue().removed, all);
+                for (CropManager.Crop c : update.removed) {
+                    removeSample(sampleName(e.getKey(), c));
+                    ++nRemoved;
+                }
+                for (CropManager.Crop c : update.changed) {
+                    String name = sampleName(e.getKey(), c);
+                    String fileName = name + "_v" + c.getVersion() + ".h5";
+                    writeSample(parent, c.getBox(), name, samplesDir.resolve(fileName), fg, bck);
+                    String old = manifest.put(name, fileName);
+                    if (old != null && !old.equals(fileName)) deleteSilently(samplesDir.resolve(old));
+                    ++nChanged;
+                }
+                modified |= !update.isEmpty();
+            } catch (Exception ex) {
+                logger.error("Error while synchronizing HITL annotations for parent: " + e.getKey(), ex);
+                logger_.accept("Human-in-the-loop: error while exporting annotations: " + ex.getMessage());
+            }
+        }
+        if (modified) {
+            ++manifestVersion;
+            writeState();
+            int[] count = countAnnotations();
+            logger_.accept("Human-in-the-loop: training set updated (" + nChanged + " sample(s) exported, " + nRemoved + " removed; " + manifest.size() + " samples, " + count[1] + " foreground / " + count[0] + " background objects)" + (enoughAnnotations() ? "" : ". Not enough annotations to start training"));
+        }
+    }
+
+    protected static String sampleName(String parentKey, CropManager.Crop c) {
+        return (parentKey + "_c" + c.id).replaceAll("[^A-Za-z0-9_.\\-]", "_");
+    }
+
+    protected void removeSample(String name) {
+        String f = manifest.remove(name);
+        if (f != null) deleteSilently(samplesDir.resolve(f));
+    }
+
+    /**
+     * Writes a training sample: channels and label image (0: not annotated, 1: background, 2: foreground, 3: contours (optional)).
+     * File is written to a temporary file and then moved, so that it is never read partially.
+     */
+    protected void writeSample(SegmentedObject parent, CropManager.Box box, String name, Path file, List<SegmentedObject> fg, List<SegmentedObject> bck) throws IOException {
+        BoundingBox pb = parent.getBounds();
+        Image ref = parent.getRawImageByChannel(channels[0]);
+        MutableBoundingBox cropBB = new MutableBoundingBox(pb.xMin() + box.xMin, pb.xMin() + box.xMax, pb.yMin() + box.yMin, pb.yMin() + box.yMax, ref.zMin(), ref.zMax());
+        Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
+        deleteSilently(tmp);
+        IHDF5Writer writer = HDF5IO.getWriter(tmp.toFile(), false);
+        try {
+            ImageByte labels = null;
+            for (int i = 0; i < channels.length; ++i) {
+                Image raw = parent.getRawImageByChannel(channels[i]).cropWithOffset(cropBB);
+                if (labels == null) labels = new ImageByte(trainer.getHITLClassesKeyword(), raw);
+                HDF5IO.savePyDataset(Collections.singletonList(raw), writer, "/" + name + "/" + channelNames[i], 0, null, null, null);
+            }
+            for (SegmentedObject o : bck) o.getRegion().draw(labels, 1);
+            for (SegmentedObject o : fg) o.getRegion().draw(labels, 2);
+            if (trainer.autoContours() && fg.size() > 1) {
+                List<Region> regions = new ArrayList<>(fg.size());
+                for (int i = 0; i < fg.size(); ++i) {
+                    Region r = fg.get(i).getRegion().duplicate();
+                    r.setLabel(i + 1);
+                    regions.add(r);
+                }
+                RegionPopulation pop = new RegionPopulation(regions, new SimpleImageProperties(labels));
+                pop.drawInterfaceContours(labels, 3, trainer.contourLowConnectivity());
+            }
+            HDF5IO.savePyDataset(Collections.singletonList(labels), writer, "/" + name + "/" + trainer.getHITLClassesKeyword(), 0, null, null, null);
+        } finally {
+            writer.close();
+        }
+        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    // -- prediction configuration --
+
+    /**
+     * Ensures that the manual segmenter of the foreground object class uses the model trained in the loop
+     */
+    protected void ensureManualSegmenter() {
+        Structure s = mDAO.getExperiment().getStructure(fgOC);
+        ManualSegmenter current = s.getManualSegmenter();
+        if (trainer.isHITLManualSegmenter(current)) return;
+        DLModelMetadata metadata = trainer.getDLModelMetadata(hitlDir.getParent().toString());
+        int margin = (int)Math.round(params.getPredictionMarginFactor() * Math.max(tileX, tileY));
+        s.setManualSegmenter(trainer.getHITLManualSegmenter(metadata, margin));
+        if (!mDAO.isConfigurationReadOnly()) mDAO.storeExperiment();
+        logger_.accept("Human-in-the-loop: manual segmenter of object class " + s.getName() + " has been set to use the model trained in the loop");
+    }
+
+    // -- state --
+
+    protected void writeConfiguration() {
+        JSONObject conf = params.getPythonConfiguration();
+        conf.put("channel_names", JSONUtils.toJSONArray(channelNames));
+        conf.put("classes_name", trainer.getHITLClassesKeyword());
+        conf.put("n_classes", trainer.autoContours() ? 3 : 2);
+        writeJSON(hitlDir.resolve(CONFIG), conf);
+    }
+
+    protected synchronized void writeState() {
+        JSONObject m = new JSONObject();
+        m.put("version", manifestVersion);
+        m.put("samples", new JSONObject(manifest));
+        int[] count = countAnnotations();
+        m.put("n_background", count[0]);
+        m.put("n_foreground", count[1]);
+        m.put("enough_annotations", enoughAnnotations());
+        writeJSON(samplesDir.resolve(MANIFEST), m);
+        writeJSON(hitlDir.resolve(CROPS), cropManager.toJSON());
+    }
+
+    protected void loadState() {
+        JSONObject crops = readJSON(hitlDir.resolve(CROPS));
+        if (crops != null) cropManager.initFromJSON(crops);
+        JSONObject m = readJSON(samplesDir.resolve(MANIFEST));
+        manifest.clear();
+        if (m != null) {
+            manifestVersion = ((Number)m.getOrDefault("version", 0)).intValue();
+            Map<?, ?> samples = (Map<?, ?>)m.get("samples");
+            if (samples != null) samples.forEach((k, v) -> manifest.put((String)k, (String)v));
+        }
+    }
+
+    protected void clearSampleDir() {
+        File[] files = samplesDir.toFile().listFiles();
+        if (files != null) for (File f : files) if (f.getName().endsWith(".h5") || f.getName().endsWith(".tmp")) f.delete();
+    }
+
+    /**
+     * @return status written by the training process, or null
+     */
+    public JSONObject getStatus() {
+        return readJSON(hitlDir.resolve(STATUS));
+    }
+
+    public void sendCommand(String command) {
+        JSONObject o = new JSONObject();
+        o.put("command", command);
+        o.put("time", System.currentTimeMillis());
+        writeJSON(hitlDir.resolve(CONTROL), o);
+    }
+
+    protected static void writeJSON(Path path, JSONObject o) {
+        Path tmp = path.resolveSibling(path.getFileName().toString() + ".tmp");
+        FileIO.writeToFile(tmp.toString(), Collections.singletonList(o), (JSONObject jo) -> jo.toJSONString());
+        try {
+            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            logger.error("Could not write: " + path, e);
+        }
+    }
+
+    protected static JSONObject readJSON(Path path) {
+        if (!Files.exists(path)) return null;
+        try {
+            List<String> lines = FileIO.readFromFile(path.toString(), s -> s, null);
+            if (lines.isEmpty()) return null;
+            return JSONUtils.parse(String.join("\n", lines));
+        } catch (Exception e) {
+            logger.debug("could not read: {}", path);
+            return null;
+        }
+    }
+
+    protected static void deleteSilently(Path p) {
+        try {
+            Files.deleteIfExists(p);
+        } catch (IOException e) { }
+    }
+}

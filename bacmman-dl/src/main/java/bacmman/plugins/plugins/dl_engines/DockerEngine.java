@@ -57,7 +57,8 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
             .setActionParameters(Z_AXIS.CHANNEL, channelIdx)
             .setLegacyParameter((p, a) -> a.setActionValue( ((BooleanParameter)p[0]).getSelected()? Z_AXIS.CHANNEL : Z_AXIS.Z), new BooleanParameter("Z as Channel", false));
     GroupParameter dockerParameters = new GroupParameter("Docker Parameters", dockerVisibleGPUList, initTimeout, processTimeout);
-    Parameter[] parameters = {modelFile, dockerImage, dockerParameters, batchSize, zAxisCond};
+    BooleanParameter hitl = new BooleanParameter("Human-in-the-loop", false).setHint("If true, predictions are performed by the model currently trained in a human-in-the-loop session (started from the training tab), in the training container. Model, Docker image and Docker parameters are then ignored");
+    Parameter[] parameters = {modelFile, dockerImage, dockerParameters, batchSize, zAxisCond, hitl};
     static final int loopFreqMs = 100;
 
     // stateful attributes
@@ -94,8 +95,55 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
         } else return gpus;
     }
 
+    public boolean isHumanInTheLoop() {
+        return hitl.getSelected();
+    }
+
+    public DockerEngine setHumanInTheLoop(boolean hitl) {
+        this.hitl.setSelected(hitl);
+        return this;
+    }
+
+    /**
+     * Human-in-the-loop mode: prediction requests are written in the exchange directory of the active session, and processed by the training process
+     */
+    protected synchronized void initHITL() {
+        bacmman.hitl.HITLSession session = bacmman.hitl.HITLSession.getActive();
+        if (session == null || !session.isRunning()) throw new RuntimeException("No active human-in-the-loop session: start it from the training tab");
+        dataDir = session.getExchangeDir();
+        Path model_specs = dataDir.resolve("model_specs.json");
+        Path model_specs_lock = dataDir.resolve("model_specs.lock");
+        int nIterMax = (int)Math.ceil(1000 * initTimeout.getDoubleValue() / (double)loopFreqMs);
+        for (int i = 0; i<nIterMax; ++i) {
+            if (Files.exists(model_specs) && !Files.exists(model_specs_lock)) {
+                List<String> lines = FileIO.readFromFile(model_specs.toString(), s->s, null);
+                if (!lines.isEmpty()) {
+                    try {
+                        JSONObject o = JSONUtils.parse(lines.get(0));
+                        this.inputNames = ((Stream<String>) ((JSONArray)o.get("inputs")).stream()).toArray(String[]::new);
+                        this.outputNames = ((Stream<String>) ((JSONArray)o.get("outputs")).stream()).toArray(String[]::new);
+                        return; // model specs are not deleted: shared by all engines
+                    } catch (ParseException e) {
+                        logger.debug("could not parse model specs", e);
+                    }
+                }
+            }
+            if (i == 0) Core.userLog("Waiting for the human-in-the-loop model (training must have started)...");
+            try {
+                Thread.sleep(loopFreqMs);
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+        }
+        throw new RuntimeException("Timeout: human-in-the-loop model not available. Training starts when there are enough annotations");
+    }
+
     @Override
     public synchronized void init() {
+        if (hitl.getSelected()) {
+            if (inputNames == null) initHITL();
+            return;
+        }
         if (containerID != null) return;
         containerID = getContainer();
         if (containerID == null) throw new RuntimeException("Container could not be initialized");
@@ -149,10 +197,17 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public synchronized Image[][][] process(ProgressCallback.SubProgress progress, double steps, Image[][]... inputNC) {
-        if (containerID == null) throw new RuntimeException("Engine not initialized (no container)");
-        if (!dockerGateway.isContainerRunning(containerID)) { // restart container
-            containerID = null;
-            init();
+        if (hitl.getSelected()) {
+            if (inputNames == null || bacmman.hitl.HITLSession.getActive() == null || !bacmman.hitl.HITLSession.getActive().getExchangeDir().equals(dataDir)) {
+                inputNames = null;
+                initHITL();
+            }
+        } else {
+            if (containerID == null) throw new RuntimeException("Engine not initialized (no container)");
+            if (!dockerGateway.isContainerRunning(containerID)) { // restart container
+                containerID = null;
+                init();
+            }
         }
 
         if (inputNames == null || outputNames == null) throw new RuntimeException("Engine not initialized (model not loaded properly)");
@@ -389,6 +444,12 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public void close() {
+        if (hitl.getSelected()) { // container and exchange directory are managed by the human-in-the-loop session
+            this.dataDir = null;
+            this.inputNames = null;
+            this.outputNames = null;
+            return;
+        }
         if (containerID != null && dockerGateway != null) {
             try {
                 dockerGateway.stopContainer(containerID);
