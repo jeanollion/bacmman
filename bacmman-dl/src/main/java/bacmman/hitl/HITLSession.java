@@ -50,7 +50,6 @@ public class HITLSession implements SelectionTracker.Listener {
     final int[] channels;
     final String[] channelNames;
     final int tileX, tileY;
-    Selection fgSel, bckSel;
     final Map<String, Pending> pending = new HashMap<>();
     final Map<String, String> manifest = new TreeMap<>(); // sample name -> file name
     int manifestVersion = 0;
@@ -119,7 +118,7 @@ public class HITLSession implements SelectionTracker.Listener {
             cropManager.initFromJSON(new JSONObject());
             manifest.clear();
             clearSampleDir();
-            for (Selection s : new Selection[]{fgSel, bckSel}) {
+            for (Selection s : new Selection[]{getFgSelection(), getBckSelection()}) {
                 for (String pos : s.getAllPositions()) {
                     List<SegmentedObject> objects = s.getElements(pos);
                     if (objects != null) addPending(objects.stream().filter(Objects::nonNull).collect(Collectors.toList()), false);
@@ -152,11 +151,22 @@ public class HITLSession implements SelectionTracker.Listener {
 
     protected void initSelections() {
         SelectionDAO dao = mDAO.getSelectionDAO();
-        fgSel = getOrCreate(dao, params.getFgSelectionName(), fgOC, 0, "Green");
-        bckSel = getOrCreate(dao, params.getBckSelectionName(), bckOC, 1, "Magenta");
         for (Selection s : dao.getSelections()) { // only HITL selections are active in groups 0 & 1
-            if (s != fgSel && s.isActive(0) || s != bckSel && s.isActive(1)) s.setActive(-1);
+            if (!s.getName().equals(params.getFgSelectionName()) && s.isActive(0) || !s.getName().equals(params.getBckSelectionName()) && s.isActive(1)) s.setActive(-1);
         }
+        getOrCreate(dao, params.getFgSelectionName(), fgOC, 0, "Green");
+        getOrCreate(dao, params.getBckSelectionName(), bckOC, 1, "Magenta");
+    }
+
+    /**
+     * Selection instances must not be kept: the selection DAO may re-load them (e.g. when the selection list is refreshed). This returns the current instance
+     */
+    protected Selection getFgSelection() {
+        return mDAO.getSelectionDAO().getOrCreate(params.getFgSelectionName(), false);
+    }
+
+    protected Selection getBckSelection() {
+        return mDAO.getSelectionDAO().getOrCreate(params.getBckSelectionName(), false);
     }
 
     protected static Selection getOrCreate(SelectionDAO dao, String name, int objectClass, int activeGroup, String color) {
@@ -177,7 +187,7 @@ public class HITLSession implements SelectionTracker.Listener {
      * @return number of background and foreground annotations
      */
     public int[] countAnnotations() {
-        return new int[]{bckSel == null ? 0 : bckSel.count(), fgSel == null ? 0 : fgSel.count()};
+        return new int[]{getBckSelection().count(), getFgSelection().count()};
     }
 
     public boolean enoughAnnotations() {
@@ -250,8 +260,8 @@ public class HITLSession implements SelectionTracker.Listener {
         for (Map.Entry<String, Pending> e : toProcess.entrySet()) {
             try {
                 SegmentedObject parent = e.getValue().parent;
-                List<SegmentedObject> fg = getAnnotations(fgSel, parent);
-                List<SegmentedObject> bck = getAnnotations(bckSel, parent);
+                List<SegmentedObject> fg = getAnnotations(getFgSelection(), parent);
+                List<SegmentedObject> bck = getAnnotations(getBckSelection(), parent);
                 List<CropManager.Box> all = new ArrayList<>();
                 for (SegmentedObject o : fg) all.add(getRelativeBox(o, parent));
                 for (SegmentedObject o : bck) all.add(getRelativeBox(o, parent));
