@@ -810,7 +810,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
             currentContainer = null;
         }
         if (hitlSession != null) {
-            hitlSession.stop();
+            stopHITLSession(hitlSession);
             hitlSession = null;
         }
         updateTrainingDisplay();
@@ -852,6 +852,8 @@ public class DockerTrainingWindow implements ProgressDisplay {
             return;
         }
         hitlSession = session;
+        GUI.getInstance().populateSelections(); // HITL selections may have been created
+        session.setSelectionState(GUI.getInstance().getSelections());
         GUI.getInstance().updateSelectionListUI();
         GUI.updateRoiDisplayForSelections();
         currentProgressBar = trainingProgressBar;
@@ -868,11 +870,26 @@ public class DockerTrainingWindow implements ProgressDisplay {
                 // stopped
             } finally {
                 currentContainer = null;
-                session.stop();
+                stopHITLSession(session);
                 if (hitlSession == session) hitlSession = null;
                 if (exchange.startsWith("/dev/shm")) Utils.deleteDirectory(exchange.toFile());
             }
         });
+    }
+
+    /**
+     * Stops the session and restores the state of selections (active groups, display)
+     */
+    protected void stopHITLSession(bacmman.hitl.HITLSession session) {
+        session.stop();
+        Runnable restore = () -> {
+            if (!GUI.hasInstance()) return;
+            session.restoreSelectionState(GUI.getInstance().getSelections());
+            GUI.getInstance().updateSelectionListUI();
+            GUI.updateRoiDisplayForSelections();
+        };
+        if (SwingUtilities.isEventDispatchThread()) restore.run();
+        else SwingUtilities.invokeLater(restore);
     }
 
     protected void parseHITLProgress(String message) {

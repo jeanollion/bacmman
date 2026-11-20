@@ -151,11 +151,52 @@ public class HITLSession implements SelectionTracker.Listener {
 
     protected void initSelections() {
         SelectionDAO dao = mDAO.getSelectionDAO();
-        for (Selection s : dao.getSelections()) { // only HITL selections are active in groups 0 & 1
-            if (!s.getName().equals(params.getFgSelectionName()) && s.isActive(0) || !s.getName().equals(params.getBckSelectionName()) && s.isActive(1)) s.setActive(-1);
+        getOrCreate(dao, params.getFgSelectionName(), fgOC, "Green");
+        getOrCreate(dao, params.getBckSelectionName(), bckOC, "Magenta");
+    }
+
+    Map<String, int[]> savedSelectionState; // selection name -> [active group, displaying objects]
+
+    protected static int getActiveGroup(Selection s) {
+        return s.isActive(0) ? 0 : (s.isActive(1) ? 1 : -1);
+    }
+
+    /**
+     * Saves the state (active group, display) of {@code selections}, then sets the foreground selection active in group 0 (shift + Z), the background selection active in group 1 (shift + E), displays them, and de-activates other selections of groups 0 and 1.
+     * State is restored by {@link #restoreSelectionState(Collection)}.
+     * @param selections selection instances used by the interface (e.g. selection list of the GUI), that must include the HITL selections
+     */
+    public synchronized void setSelectionState(Collection<Selection> selections) {
+        if (savedSelectionState == null) { // do not overwrite the state saved before the session
+            savedSelectionState = new HashMap<>();
+            for (Selection s : selections) savedSelectionState.put(s.getName(), new int[]{getActiveGroup(s), s.isDisplayingObjects() ? 1 : 0});
         }
-        getOrCreate(dao, params.getFgSelectionName(), fgOC, 0, "Green");
-        getOrCreate(dao, params.getBckSelectionName(), bckOC, 1, "Magenta");
+        for (Selection s : selections) {
+            if (s.getName().equals(params.getFgSelectionName())) {
+                s.setActive(0);
+                s.setIsDisplayingObjects(true);
+            } else if (s.getName().equals(params.getBckSelectionName())) {
+                s.setActive(1);
+                s.setIsDisplayingObjects(true);
+            } else if (s.isActive(0) || s.isActive(1)) s.setActive(-1);
+        }
+    }
+
+    /**
+     * Restores the state saved by {@link #setSelectionState(Collection)}. Selections created by the session are de-activated
+     */
+    public synchronized void restoreSelectionState(Collection<Selection> selections) {
+        if (savedSelectionState == null) return;
+        for (Selection s : selections) {
+            int[] state = savedSelectionState.get(s.getName());
+            if (state == null) {
+                if (s.getName().equals(params.getFgSelectionName()) || s.getName().equals(params.getBckSelectionName())) s.setActive(-1);
+            } else {
+                s.setActive(state[0]);
+                s.setIsDisplayingObjects(state[1] == 1);
+            }
+        }
+        savedSelectionState = null;
     }
 
     /**
@@ -169,7 +210,7 @@ public class HITLSession implements SelectionTracker.Listener {
         return mDAO.getSelectionDAO().getOrCreate(params.getBckSelectionName(), false);
     }
 
-    protected static Selection getOrCreate(SelectionDAO dao, String name, int objectClass, int activeGroup, String color) {
+    protected static Selection getOrCreate(SelectionDAO dao, String name, int objectClass, String color) {
         Selection s = dao.getOrCreate(name, false);
         if (s.getObjectClassIdx() == -2 || s.isEmpty()) s.setObjectClassIdx(objectClass);
         else if (s.getObjectClassIdx() != objectClass) throw new IllegalArgumentException("Selection: " + name + " contains objects of class " + s.getObjectClassIdx() + " instead of " + objectClass);
@@ -177,8 +218,6 @@ public class HITLSession implements SelectionTracker.Listener {
             s.setTracked(true);
             s.setColor(color);
         }
-        s.setActive(activeGroup);
-        s.setIsDisplayingObjects(true);
         dao.store(s);
         return s;
     }
