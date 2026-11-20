@@ -163,6 +163,13 @@ Results: random problems (~95 objects): 10–256 ms instead of 4–60+ s; one fr
 
 Curated tracks: mean length ≈ 10 frames (sd 4.5), no spot split. Column generation: ~60 tiny components per parent track; base solution from the LP presolve and integral linear masters (348 / 349 components) remove most CP-SAT calls. The ILP models are still below LAP in accuracy (more missing gap links): costs need calibration (parameter learning). Normalizing gap links by the gap distance made it worse (TRA 0.972). With a Gaussian length cost and object selection, curated spots were discarded (TRA 0.915): object selection must be off when objects are curated.
 
+## Cost learning on curated spots (`ILPCostLearner`, `LinkingTrainingSet`, `CompassSearch`)
+
+Both long datasets (curated_bacteria), parent tracks split in halves (train / test), CTC-weighted AOGM on the test half (8,530 spots, 7,550 links).
+- With the tracker's limits (0.4 µm FTF, 0.75 µm gap closing): ~9 % of curated links are not candidates (1,191 beyond the max distance, median 1.15× the limit; curated FTF links: q99 0.56–0.60 µm, max 0.75–1.08 µm). LAP 1392, compact default 1807.5 → learned 1400, column generation + length default 1724.5 → learned 1412.5: all methods capped by candidates.
+- Limits estimated from curated distances (0.7 / 1.1 µm, max gap 3; 115 curated links not candidates): LAP 641 (TRA 0.9934); compact default 666 → learned **590.5** (TRA 0.9939, learned in 10 s: start 2.19, end 0.78, gap 0.41); column generation + length default 764.5 → learned 604.5 (better on the training half: 847.5 vs 900; 286 s).
+- Candidate limits matter most: they must be estimated from curated link distances with the tracker's own distance (estimable parameters).
+
 ## OR-Tools 9.9 vs 9.14 (protobuf 3.25 vs 4.31.1, same machine, back to back)
 
 Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on NucActin 75 px (11 s). CP-SAT alone is slightly better with 9.14 (dense 797, 60 s: −866.05 vs −865.54, optimum −866.26, neither proven; compact with track length, 10 s: −129.8 vs −120.1, optimum −140.7). Column generation 0–17 % faster. No decisive gain: 9.9 is kept (compatible with protobuf 3.25 used by Fiji / tensorflow-java ≤ 1.1; tensorflow-java 1.2 and OR-Tools 9.14 both use protobuf 4.31.1).
