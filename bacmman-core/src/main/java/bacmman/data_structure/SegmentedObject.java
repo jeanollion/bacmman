@@ -427,12 +427,14 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
 
     void relabelChildren(int structureIdx) {relabelChildren(structureIdx, null);}
     void relabelChildren(int structureIdx, Collection<SegmentedObject> modifiedObjects) {
+        Map<SegmentedObject, String> oldIndices = SelectionTracker.isTracking(structureIdx) ? new HashMap<>() : null; // tracked selections store index paths that must be updated
         synchronized (childrenSM) {
             List<SegmentedObject> children = getDirectChildren(structureIdx);
             if (children!=null) {
                 int i = 0;
                 for (SegmentedObject c : children) {
                     if (c.idx!=i) {
+                        if (oldIndices!=null) oldIndices.put(c, Selection.indicesString(c));
                         c.setIdx(i);
                         if (modifiedObjects!=null) modifiedObjects.add(c);
                     }
@@ -440,6 +442,7 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
                 }
             }
         }
+        if (oldIndices!=null && !oldIndices.isEmpty()) SelectionTracker.relabeled(this, structureIdx, oldIndices);
     }
     void setIdx(int idx) {
         if (this.region !=null) region.setLabel(idx+1);
