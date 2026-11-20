@@ -166,7 +166,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         double c = nodeCost[v] + appearCost(v) + disappearCost(v) + trackLengthCost(1, border);
         boolean violates = hardRules() && (
                 (costs.minTrackLength > 1 && !border)
-                || (costs.minHighQualityObjects > 0 && !problem.isHighQuality(o))
+                || costs.minHighQualityObjects > (problem.isHighQuality(o) ? 1 : 0)
                 || (!Double.isNaN(costs.minMeanQuality) && problem.hasQuality() && problem.getQuality(o) < costs.minMeanQuality));
         boolean keep = !costs.selectObjects || (c < 0 && !violates);
         selectedNodes[v] = keep;
