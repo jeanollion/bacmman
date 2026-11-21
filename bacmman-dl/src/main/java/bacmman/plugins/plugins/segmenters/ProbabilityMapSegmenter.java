@@ -309,6 +309,11 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
         return dlEngine.instantiatePlugin();
     }
 
+    public ProbabilityMapSegmenter setEngine(DLEngine engine) {
+        dlEngine.setPlugin(engine);
+        return this;
+    }
+
     /**
      * Prediction is performed in the minimal area containing the seeds extended by a margin (see {@link DLResizeAndScale#getOptimalPredictionBoundingBox(BoundingBox, BoundingBox)}), then watershed is performed from the seeds
      */

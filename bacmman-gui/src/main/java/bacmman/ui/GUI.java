@@ -246,6 +246,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         logger.info("Creating GUI instance...");
         this.INSTANCE=this;
         initComponents();
+        // tracked selections can be modified by object edition (e.g. deleted objects are removed): refresh displayed counts
+        bacmman.data_structure.SelectionTracker.addListener((sel, change, position, objects) -> {
+            if (change == bacmman.data_structure.SelectionTracker.CHANGE.MODIFIED || change == bacmman.data_structure.SelectionTracker.CHANGE.READDED) return;
+            SwingUtilities.invokeLater(() -> {if (selectionList != null) selectionList.repaint();});
+        });
         dsTree = new DatasetTree(datasetTree);
 
         this.testStepJCBItemStateChanged(null);
@@ -1688,6 +1693,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         setObjectClassJCB(interactiveStructure, true);
         populateTestObjectClassJCB();
         if (configurationLibrary!=null) configurationLibrary.setDB(db);
+        if (dockerTraining != null) dockerTraining.datasetOpened(db); // resume human-in-the-loop session
         // in case Output path is modified in configuration -> need some reload
         FileChooser outputPath = (FileChooser)db.getExperiment().getChildren().stream().filter(p->p.getName().equals("Output Path")).findAny().get();
         outputPath.addListener((FileChooser source) -> {
@@ -1776,6 +1782,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     }
 
     public void closeDataset(boolean silently) {
+        if (dockerTraining != null && db != null) dockerTraining.datasetClosing(db); // human-in-the-loop session: restore manual segmenter
         if (!silently) promptSaveUnsavedChanges();
         ImageWindowManagerFactory.getImageManager().stopAllRunningWorkers();
         Core.clearDiskBackedImageManagers();
@@ -5687,6 +5694,27 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         if (!this.checkConnection()) return;
         List<Selection> selList = this.getAddObjectsSelection(selNumber);
         if (selList.isEmpty()) return;
+        if (selList.size() == 1 && selList.get(0).getObjectClassIdx() >= 0) { // objects of another class: offer to change their class (e.g. background object drawn in the foreground class)
+            Selection target = selList.get(0);
+            List<SegmentedObject> currentObjects = ImageWindowManagerFactory.getImageManager().getSelectedLabileObjectsOrTracks(null);
+            List<SegmentedObject> otherClass = currentObjects.stream().filter(o -> o.getStructureIdx() != target.getObjectClassIdx() && o.getStructureIdx() >= 0).distinct().collect(Collectors.toList());
+            if (!otherClass.isEmpty() && !db.isConfigurationReadOnly()) {
+                String classes = otherClass.stream().map(o -> db.getExperiment().getStructure(o.getStructureIdx()).getName()).distinct().collect(Collectors.joining(", "));
+                String targetClass = db.getExperiment().getStructure(target.getObjectClassIdx()).getName();
+                if (Utils.promptBoolean(otherClass.size() + " selected object(s) of class " + classes + " cannot be added to selection " + target.getName() + " (class " + targetClass + "). Change their object class to " + targetClass + " ? (they are deleted from " + classes + ", created in " + targetClass + " and added to the selection)", this)) {
+                    List<SegmentedObject> created = ManualEdition.changeObjectClass(db, otherClass, target.getObjectClassIdx(), getManualEditionRelabel());
+                    if (!created.isEmpty()) {
+                        target.addElements(created);
+                        db.getSelectionDAO().store(target);
+                        ManualEdition.updateDisplayAndSelectObjects(created, true);
+                    }
+                    selectionList.repaint();
+                    GUI.updateRoiDisplayForSelections();
+                    resetSelectionHighlight();
+                    return;
+                }
+            }
+        }
         SelectionUtils.addCurrentObjectsToSelections(selList, db.getSelectionDAO());
         selectionList.updateUI();
         GUI.updateRoiDisplayForSelections();

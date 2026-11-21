@@ -152,7 +152,12 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
 
     @Override
     public ManualSegmenter getHITLManualSegmenter(ManualSegmenter current, int margin) {
-        ProbabilityMapSegmenter res = isHITLManualSegmenter(current) ? (ProbabilityMapSegmenter)current : new ProbabilityMapSegmenter().configure(new DockerEngine().setHumanInTheLoop(true), null, 1, margin); // output channel 1: foreground probability
+        ProbabilityMapSegmenter res = isHITLManualSegmenter(current) ? (ProbabilityMapSegmenter)current : new ProbabilityMapSegmenter().configure(new DockerEngine().setHumanInTheLoop(true).setZAxis(DLEngine.Z_AXIS.BATCH), null, 1, margin); // output channel 1: foreground probability
+        DockerEngine engine = (DockerEngine)res.getEngine();
+        if (DLEngine.Z_AXIS.Z.equals(engine.getZAxis())) { // 2D model: Z planes are processed as a batch
+            engine.setZAxis(DLEngine.Z_AXIS.BATCH);
+            res.setEngine(engine);
+        }
         return res.setInputChannels(getHITLChannels());
     }
 

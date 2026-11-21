@@ -17,6 +17,8 @@ import java.util.stream.Collectors;
  *     <li>Listeners are notified when objects are added to (or re-added: object was already in the selection) or removed from a tracked selection, and when objects of a tracked selection are stored (MODIFIED: e.g. after edition)</li>
  *     <li>When an object of a tracked selection is split, the new objects are added to the selection</li>
  * </ul>
+ * Selection DAOs may create several instances of the same selection (e.g. each time the selection list is reloaded) that can be referenced by the user interface: modifications are applied to all live instances, so that they remain consistent. The most recently modified instance is stored.
+ * Hooks called by object edition methods / DAOs never throw: errors are logged.
  * Used e.g. by human-in-the-loop training, where selections define annotations.
  */
 public class SelectionTracker {
@@ -33,7 +35,8 @@ public class SelectionTracker {
         void selectionChanged(Selection selection, CHANGE change, String position, List<SegmentedObject> objects);
     }
 
-    private static final Map<String, Selection> TRACKED = new ConcurrentHashMap<>();
+    private static final Map<String, Selection> TRACKED = new ConcurrentHashMap<>(); // name -> one instance (last registered)
+    private static final Map<String, List<java.lang.ref.WeakReference<Selection>>> INSTANCES = new HashMap<>(); // name -> all registered instances
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
 
     public static void addListener(Listener l) {
@@ -45,12 +48,52 @@ public class SelectionTracker {
     }
 
     static void register(Selection s) {
+        if (s.getName() == null) return;
+        synchronized (INSTANCES) {
+            List<java.lang.ref.WeakReference<Selection>> refs = INSTANCES.computeIfAbsent(s.getName(), n -> new ArrayList<>());
+            refs.removeIf(r -> r.get() == null || r.get() == s);
+            if (s.isTracked()) refs.add(new java.lang.ref.WeakReference<>(s));
+            if (refs.isEmpty()) INSTANCES.remove(s.getName());
+        }
         if (s.isTracked()) TRACKED.put(s.getName(), s);
         else TRACKED.remove(s.getName(), s);
     }
 
     public static void unregisterAll(MasterDAO mDAO) {
         TRACKED.values().removeIf(s -> s.getMasterDAO() == null || s.getMasterDAO() == mDAO);
+        synchronized (INSTANCES) {
+            INSTANCES.values().forEach(refs -> refs.removeIf(r -> r.get() == null || r.get().getMasterDAO() == null || r.get().getMasterDAO() == mDAO));
+            INSTANCES.values().removeIf(List::isEmpty);
+        }
+    }
+
+    /**
+     * @param s instance of a tracked selection
+     * @return the most recently modified live instance of this selection (e.g. the instance modified by the user interface, that may differ from the instance cached by the selection DAO)
+     */
+    public static Selection getMostRecentInstance(Selection s) {
+        if (s == null || !s.isTracked()) return s;
+        return getInstances(s).get(0);
+    }
+
+    /**
+     * @return all live tracked instances of the selection named as {@code s} and that belong to the same dataset, most recently modified first
+     */
+    static List<Selection> getInstances(Selection s) {
+        List<Selection> res = new ArrayList<>();
+        synchronized (INSTANCES) {
+            List<java.lang.ref.WeakReference<Selection>> refs = INSTANCES.get(s.getName());
+            if (refs != null) {
+                refs.removeIf(r -> r.get() == null);
+                for (java.lang.ref.WeakReference<Selection> r : refs) {
+                    Selection i = r.get();
+                    if (i != null && i.isTracked() && (i.getMasterDAO() == null || s.getMasterDAO() == null || i.getMasterDAO() == s.getMasterDAO())) res.add(i);
+                }
+            }
+        }
+        if (!res.contains(s)) res.add(s);
+        res.sort(Comparator.comparingLong((Selection i) -> i.stamp).reversed());
+        return res;
     }
 
     public static Collection<Selection> getTrackedSelections() {
@@ -90,16 +133,28 @@ public class SelectionTracker {
      */
     public static void objectsDeleted(Collection<SegmentedObject> deletedObjects) {
         if (TRACKED.isEmpty() || deletedObjects == null || deletedObjects.isEmpty()) return;
-        Map<Selection, List<SegmentedObject>> toRemove = new HashMap<>();
-        for (SegmentedObject o : deletedObjects) {
-            for (Selection s : getTracked(o)) {
-                if (s.contains(o)) toRemove.computeIfAbsent(s, ss -> new ArrayList<>()).add(o);
+        try {
+            Map<Selection, List<SegmentedObject>> candidates = new HashMap<>();
+            for (SegmentedObject o : deletedObjects) {
+                for (Selection s : getTracked(o)) candidates.computeIfAbsent(s, ss -> new ArrayList<>()).add(o);
             }
+            candidates.forEach((s, objects) -> {
+                List<Selection> instances = getInstances(s);
+                Map<String, List<SegmentedObject>> byPos = SegmentedObjectUtils.splitByPosition(objects);
+                boolean modified = false;
+                for (Map.Entry<String, List<SegmentedObject>> e : byPos.entrySet()) {
+                    Set<SegmentedObject> removed = new LinkedHashSet<>();
+                    for (Selection i : instances) removed.addAll(i.removeElementsQuietly(e.getKey(), e.getValue()));
+                    if (!removed.isEmpty()) {
+                        modified = true;
+                        fire(instances.get(0), CHANGE.REMOVED, e.getKey(), new ArrayList<>(removed));
+                    }
+                }
+                if (modified) store(getInstances(s).get(0));
+            });
+        } catch (Exception e) {
+            logger.error("Error while removing deleted objects from tracked selections", e);
         }
-        toRemove.forEach((s, objects) -> {
-            s.removeElements(objects); // fires REMOVED
-            store(s);
-        });
     }
 
     /**
@@ -109,13 +164,25 @@ public class SelectionTracker {
      */
     public static void objectsStored(Collection<SegmentedObject> storedObjects) {
         if (TRACKED.isEmpty() || LISTENERS.isEmpty() || storedObjects == null || storedObjects.isEmpty()) return;
+        try {
+            objectsStoredImpl(storedObjects);
+        } catch (Exception e) {
+            logger.error("Error while notifying modification of objects of tracked selections", e);
+        }
+    }
+
+    private static void objectsStoredImpl(Collection<SegmentedObject> storedObjects) {
         Map<Selection, Map<String, Set<String>>> elementCache = new HashMap<>();
         Map<Selection, Map<String, List<SegmentedObject>>> modified = new HashMap<>();
         for (SegmentedObject o : storedObjects) {
             if (o == null || o.isRoot() || !isTracking(o.getStructureIdx())) continue;
             String position = o.getPositionName();
             for (Selection s : getTracked(o)) {
-                Set<String> elements = elementCache.computeIfAbsent(s, ss -> new HashMap<>()).computeIfAbsent(position, s::getElementStrings);
+                Set<String> elements = elementCache.computeIfAbsent(s, ss -> new HashMap<>()).computeIfAbsent(position, pos -> { // union over all instances: objects may have been added through another instance
+                    Set<String> res = new HashSet<>();
+                    for (Selection i : getInstances(s)) res.addAll(i.getElementStrings(pos));
+                    return res;
+                });
                 if (elements.contains(Selection.indicesString(o))) modified.computeIfAbsent(s, ss -> new HashMap<>()).computeIfAbsent(position, p -> new ArrayList<>()).add(o);
             }
         }
@@ -134,12 +201,20 @@ public class SelectionTracker {
      */
     static void objectsSplit(SegmentedObject original, List<SegmentedObject> newObjects) {
         if (TRACKED.isEmpty() || newObjects.isEmpty()) return;
-        for (Selection s : getTracked(original)) {
-            if (s.contains(original)) {
-                s.addElements(newObjects); // fires ADDED
-                fire(s, CHANGE.MODIFIED, original.getPositionName(), Collections.singletonList(original));
-                store(s);
+        try {
+            String position = original.getPositionName();
+            String idx = Selection.indicesString(original);
+            for (Selection s : getTracked(original)) {
+                List<Selection> instances = getInstances(s);
+                if (instances.stream().noneMatch(i -> i.getElementStrings(position).contains(idx))) continue;
+                Set<SegmentedObject> added = new LinkedHashSet<>();
+                for (Selection i : instances) added.addAll(i.addElementsQuietly(position, newObjects));
+                fire(instances.get(0), CHANGE.ADDED, position, new ArrayList<>(added));
+                fire(instances.get(0), CHANGE.MODIFIED, position, Collections.singletonList(original));
+                store(getInstances(s).get(0));
             }
+        } catch (Exception e) {
+            logger.error("Error while adding split objects to tracked selections", e);
         }
     }
 
@@ -151,23 +226,31 @@ public class SelectionTracker {
      */
     static void relabeled(SegmentedObject parent, int objectClassIdx, Map<SegmentedObject, String> oldIndices) {
         if (oldIndices.isEmpty()) return;
-        SegmentedObject ref = oldIndices.keySet().iterator().next();
-        String position = parent.getPositionName();
-        for (Selection s : getTracked(ref)) {
-            Set<String> current = s.getElementStrings(position);
-            if (current.isEmpty()) continue;
-            List<String> toRemove = new ArrayList<>();
-            List<String> toAdd = new ArrayList<>();
-            for (Map.Entry<SegmentedObject, String> e : oldIndices.entrySet()) {
-                if (current.contains(e.getValue())) {
-                    toRemove.add(e.getValue());
-                    toAdd.add(Selection.indicesString(e.getKey()));
+        try {
+            SegmentedObject ref = oldIndices.keySet().iterator().next();
+            String position = parent.getPositionName();
+            for (Selection s : getTracked(ref)) {
+                boolean modified = false;
+                for (Selection i : getInstances(s)) {
+                    Set<String> current = i.getElementStrings(position);
+                    if (current.isEmpty()) continue;
+                    List<String> toRemove = new ArrayList<>();
+                    List<String> toAdd = new ArrayList<>();
+                    for (Map.Entry<SegmentedObject, String> e : oldIndices.entrySet()) {
+                        if (current.contains(e.getValue())) {
+                            toRemove.add(e.getValue());
+                            toAdd.add(Selection.indicesString(e.getKey()));
+                        }
+                    }
+                    if (toRemove.isEmpty()) continue;
+                    // remove all then add all: handles permutations of indices
+                    i.remapElementStrings(position, toRemove, toAdd);
+                    modified = true;
                 }
+                if (modified) store(getInstances(s).get(0));
             }
-            if (toRemove.isEmpty()) continue;
-            // remove all then add all: handles permutations of indices
-            s.remapElementStrings(position, toRemove, toAdd);
-            store(s);
+        } catch (Exception e) {
+            logger.error("Error while updating tracked selections after relabel", e);
         }
     }
 

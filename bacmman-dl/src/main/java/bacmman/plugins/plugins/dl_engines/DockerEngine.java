@@ -68,6 +68,8 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     Path dataDir;
 
     public DockerEngine() {
+        modelFile.setIgnored(hitl::getSelected); // human-in-the-loop: the model is served by the training process
+        dockerImage.setIgnored(hitl::getSelected);
         dockerGateway = Core.getCore().getDockerGateway();
         if (dockerGateway == null) throw new RuntimeException("Docker Gateway could not be initialized. Is bacmman-docker installed ? ");
         DockerComplient dc = ParameterUtils.getFirstParameterFromParents(DockerComplient.class, dockerImage, false);
@@ -97,6 +99,15 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     public boolean isHumanInTheLoop() {
         return hitl.getSelected();
+    }
+
+    public Z_AXIS getZAxis() {
+        return zAxisCond.getActionValue();
+    }
+
+    public DockerEngine setZAxis(Z_AXIS zAxis) {
+        zAxisCond.setActionValue(zAxis);
+        return this;
     }
 
     public DockerEngine setHumanInTheLoop(boolean hitl) {

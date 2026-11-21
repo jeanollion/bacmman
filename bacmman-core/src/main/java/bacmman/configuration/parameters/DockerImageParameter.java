@@ -15,6 +15,21 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
     String imageName, versionPrefix;
     Predicate<DockerGateway.DockerImage> imageFilter;
     final List<String> dockerImageFileNames;
+    java.util.function.BooleanSupplier ignored = () -> false;
+    /**
+     * @param ignored when it returns true, the image is not used: the parameter is considered valid
+     */
+    public DockerImageParameter setIgnored(java.util.function.BooleanSupplier ignored) {
+        this.ignored = ignored == null ? () -> false : ignored;
+        return this;
+    }
+
+    @Override
+    public boolean isValid() {
+        if (ignored.getAsBoolean()) return true;
+        return super.isValid();
+    }
+
     public DockerImageParameter(String name) {
         super(name, null, null, DockerGateway.DockerImage::toString, false);
         setMapper(s->{

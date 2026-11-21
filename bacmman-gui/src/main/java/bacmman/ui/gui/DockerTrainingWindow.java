@@ -845,6 +845,10 @@ public class DockerTrainingWindow implements ProgressDisplay {
         bacmman.hitl.HITLSession session;
         try {
             session = new bacmman.hitl.HITLSession(mDAO, trainer, wd, exchange, trainer.getConfiguration().getGlobalDatasetParameters().getInputShape());
+            session.setConfigurationUpdater(r -> SwingUtilities.invokeLater(() -> { // manual segmenter is replaced when the model is available
+                r.run();
+                if (GUI.hasInstance()) GUI.getInstance().updateConfigurationTree();
+            }));
             session.start();
         } catch (Exception e) {
             setMessage("Could not start human-in-the-loop session: " + e.getMessage());
@@ -879,12 +883,36 @@ public class DockerTrainingWindow implements ProgressDisplay {
     }
 
     /**
+     * Called before the dataset is closed: the human-in-the-loop session (if any) restores the manual segmenter and stops tracking annotations, training continues
+     */
+    public void datasetClosing(MasterDAO mDAO) {
+        bacmman.hitl.HITLSession session = hitlSession;
+        if (session == null || session.getMasterDAO() != mDAO) return;
+        if (GUI.hasInstance()) session.restoreSelectionState(GUI.getInstance().getSelections());
+        session.detach();
+    }
+
+    /**
+     * Called when a dataset is opened: if a human-in-the-loop session is running on this dataset, annotation tracking is resumed
+     */
+    public void datasetOpened(MasterDAO mDAO) {
+        bacmman.hitl.HITLSession session = hitlSession;
+        if (session == null || mDAO == null || !session.attach(mDAO)) return;
+        if (!GUI.hasInstance()) return;
+        GUI.getInstance().populateSelections();
+        session.setSelectionState(GUI.getInstance().getSelections());
+        GUI.getInstance().updateConfigurationTree();
+        GUI.getInstance().updateSelectionListUI();
+        GUI.updateRoiDisplayForSelections();
+    }
+
+    /**
      * Stops the session and restores the state of selections (active groups, display)
      */
     protected void stopHITLSession(bacmman.hitl.HITLSession session) {
         session.stop();
         Runnable restore = () -> {
-            if (!GUI.hasInstance()) return;
+            if (!GUI.hasInstance() || GUI.getDBConnection() == null || GUI.getDBConnection() != session.getMasterDAO() && session.getMasterDAO() != null) return;
             session.restoreSelectionState(GUI.getInstance().getSelections());
             GUI.getInstance().updateConfigurationTree(); // manual segmenter has been restored
             GUI.getInstance().updateSelectionListUI();

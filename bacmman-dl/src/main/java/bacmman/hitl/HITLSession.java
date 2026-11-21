@@ -42,7 +42,8 @@ public class HITLSession implements SelectionTracker.Listener {
         return active;
     }
 
-    final MasterDAO<?, ?> mDAO;
+    volatile MasterDAO<?, ?> mDAO; // null when the dataset is closed (training continues, see detach / attach)
+    final Path datasetDir;
     final HumanInTheLoopTrainer trainer;
     final HITLParameters params;
     final Path hitlDir, samplesDir, exchangeDir;
@@ -59,11 +60,35 @@ public class HITLSession implements SelectionTracker.Listener {
     ScheduledFuture<?> scheduledSync;
     Consumer<String> logger_ = Core::userLog;
     volatile boolean running;
+    ScheduledFuture<?> modelWatcher;
+    long modelSpecsStamp = -1;
+    volatile boolean modelAvailable;
+    Consumer<Runnable> configurationUpdater = Runnable::run;
+    public static final String MODEL_SPECS = "model_specs.json";
 
     static class Exported {
-        final String signature;
+        final String signature, position, parent; // parent: index path of the sample parent
         final CropManager.Box box;
-        Exported(String signature, CropManager.Box box) {this.signature = signature; this.box = box;}
+        Exported(String signature, CropManager.Box box, String position, String parent) {this.signature = signature; this.box = box; this.position = position; this.parent = parent;}
+        JSONObject toJSON() {
+            JSONObject o = new JSONObject();
+            o.put("signature", signature);
+            o.put("box", box.toJSON());
+            o.put("position", position);
+            o.put("parent", parent);
+            return o;
+        }
+        static Exported fromJSON(JSONObject o) {
+            return new Exported((String)o.get("signature"), CropManager.Box.fromJSON((org.json.simple.JSONArray)o.get("box")), (String)o.get("position"), (String)o.get("parent"));
+        }
+    }
+    public static final String EXPORTED = "exported.json";
+
+    /**
+     * @return key of exported objects: object ids are unique only within a position and object class
+     */
+    protected static String exportKey(SegmentedObject o) {
+        return o.getPositionName() + "/" + o.getStructureIdx() + "/" + o.getId();
     }
 
     protected static String getSignature(SegmentedObject o) {
@@ -73,7 +98,7 @@ public class HITLSession implements SelectionTracker.Listener {
     protected synchronized void recordExported(Collection<SegmentedObject> objects) {
         for (SegmentedObject o : objects) {
             SegmentedObject parent = getSampleParent(o);
-            if (parent != null) exported.put(o.getId().toString(), new Exported(getSignature(o), getRelativeBox(o, parent)));
+            if (parent != null) exported.put(exportKey(o), new Exported(getSignature(o), getRelativeBox(o, parent), o.getPositionName(), Selection.indicesString(parent)));
         }
     }
 
@@ -90,6 +115,7 @@ public class HITLSession implements SelectionTracker.Listener {
      */
     public HITLSession(MasterDAO<?, ?> mDAO, HumanInTheLoopTrainer trainer, Path workingDir, Path exchangeDir, int[] tileYX) {
         this.mDAO = mDAO;
+        this.datasetDir = mDAO.getDatasetDir();
         this.trainer = trainer;
         this.params = trainer.getHITLParameters();
         this.hitlDir = workingDir.resolve(HITL_DIR);
@@ -111,35 +137,57 @@ public class HITLSession implements SelectionTracker.Listener {
     public Path getExchangeDir() {return exchangeDir;}
     public MasterDAO<?, ?> getMasterDAO() {return mDAO;}
     public boolean isRunning() {return running;}
+    public boolean isModelAvailable() {return modelAvailable;}
 
-    public synchronized void start() throws IOException {
+    /**
+     * @param updater executes modifications of the configuration (e.g. replacement of the manual segmenter when the model becomes available), e.g. in the GUI thread, followed by a refresh of the configuration display. Default: runs directly.
+     */
+    public HITLSession setConfigurationUpdater(Consumer<Runnable> updater) {
+        this.configurationUpdater = updater == null ? Runnable::run : updater;
+        return this;
+    }
+
+    final Object lifecycle = new Object();
+    public void start() throws IOException {
         if (active != null && active != this) active.stop();
+        synchronized (lifecycle) {
         Files.createDirectories(samplesDir);
         Files.createDirectories(exchangeDir);
+        deleteSilently(exchangeDir.resolve(MODEL_SPECS)); // stale specs of a previous training process: the manual segmenter is set when the model of this session is available
         loadState();
-        initSelections();
-        ensureManualSegmenter();
         writeConfiguration();
         executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "HITL-sync");
             t.setDaemon(true);
             return t;
         });
-        SelectionTracker.addListener(this);
         running = true;
         active = this;
+        attachDataset();
+        modelWatcher = executor.scheduleWithFixedDelay(this::checkModel, 1, 1, TimeUnit.SECONDS);
+        logger_.accept("Human-in-the-loop session started: " + countAnnotations()[1] + " foreground and " + countAnnotations()[0] + " background objects. Annotate with shift+Z (foreground) / shift+E (background). The manual segmenter will use the model as soon as it is available");
+        }
+    }
+
+    /**
+     * Initializes annotation tracking on the current dataset: selections, listener, initial synchronization; the manual segmenter is set if the model is available
+     */
+    protected void attachDataset() {
+        initSelections();
+        recoverManualSegmenter();
+        SelectionTracker.addListener(this);
         // initial synchronization: all current annotations
-        boolean fullSync = manifest.isEmpty();
+        Map<String, Exported> previouslyExported = loadExported();
+        boolean fullSync = manifest.isEmpty() || previouslyExported == null;
         if (!fullSync) { // check that sample files exist
             fullSync = manifest.values().stream().anyMatch(f -> !Files.exists(samplesDir.resolve(f)));
         }
-        if (!fullSync) { // shapes of current annotations are considered exported
-            for (Selection s : new Selection[]{getFgSelection(), getBckSelection()}) {
-                for (String pos : s.getAllPositions()) {
-                    List<SegmentedObject> objects = s.getElements(pos);
-                    if (objects != null) recordExported(objects.stream().filter(Objects::nonNull).collect(Collectors.toList()));
-                }
-            }
+        if (!fullSync) { // annotations modified while they were not tracked (dataset closed, session stopped) are exported
+            int[] diff = diffWithExported(previouslyExported);
+            if (diff[0] + diff[1] + diff[2] > 0) {
+                logger_.accept("Human-in-the-loop: annotations modified since last export: " + diff[0] + " added, " + diff[1] + " modified, " + diff[2] + " removed");
+                executor.submit(this::sync);
+            } else refreshManifestCounts();
         }
         if (fullSync) {
             cropManager.initFromJSON(new JSONObject());
@@ -153,16 +201,106 @@ public class HITLSession implements SelectionTracker.Listener {
             }
             executor.submit(this::sync);
         }
-        logger_.accept("Human-in-the-loop session started: " + countAnnotations()[1] + " foreground and " + countAnnotations()[0] + " background objects. Annotate with shift+Z (foreground) / shift+E (background)");
+        if (modelAvailable) onModelExported();
     }
 
-    public synchronized void stop() {
-        if (!running) return;
-        running = false;
+    /**
+     * Called when the dataset is closed while the session is running: pending annotations are exported, the manual segmenter is restored, and annotations are no longer tracked. Training continues on the exported annotations. Call {@link #attach(MasterDAO)} when the dataset is re-opened.
+     */
+    public void detach() { // not synchronized on this: waits for the sync task, that synchronizes on this
+        synchronized (lifecycle) {
+        if (!running || mDAO == null) return;
         SelectionTracker.removeListener(this);
         if (scheduledSync != null) scheduledSync.cancel(false);
+        flushSync();
+        writeExported();
+        restoreManualSegmenter();
+        synchronized (this) {
+            pending.clear();
+            exported.clear();
+        }
+        mDAO = null;
+        logger_.accept("Human-in-the-loop: dataset closed, training continues on exported annotations. Re-open the dataset to resume annotation");
+        }
+    }
+
+    /**
+     * Resumes annotation tracking after the dataset was re-opened (see {@link #detach()})
+     * @param mDAO re-opened dataset
+     * @return true if the session was attached to {@code mDAO}; false if the session is not running, is already attached, or {@code mDAO} is another dataset
+     */
+    public boolean attach(MasterDAO<?, ?> mDAO) {
+        synchronized (lifecycle) {
+        if (!running || this.mDAO != null || mDAO == null) return false;
+        if (!datasetDir.equals(mDAO.getDatasetDir())) return false;
+        this.mDAO = mDAO;
+        for (Parameter p : trainer.getDatasetExtractionParameters()) p.setParent(mDAO.getExperiment());
+        attachDataset();
+        logger_.accept("Human-in-the-loop: dataset re-opened, annotation resumed (" + countAnnotations()[1] + " foreground and " + countAnnotations()[0] + " background objects)");
+        return true;
+        }
+    }
+
+    public boolean isAttached() {return mDAO != null;}
+
+    protected void flushSync() {
+        if (executor == null || executor.isShutdown()) return;
+        try {
+            executor.submit(this::sync).get(60, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            logger.error("Error while exporting pending annotations", e);
+        }
+    }
+
+    /**
+     * Watches the model specification written by the training process: each time the model is (re-)exported, the manual segmenter is set to use it
+     */
+    protected void checkModel() {
+        try {
+            Path specs = exchangeDir.resolve(MODEL_SPECS);
+            if (Files.exists(specs) && !Files.exists(exchangeDir.resolve("model_specs.lock"))) {
+                long stamp = Files.getLastModifiedTime(specs).toMillis();
+                if (stamp != modelSpecsStamp) {
+                    modelSpecsStamp = stamp;
+                    modelAvailable = true;
+                    onModelExported();
+                }
+            } else if (!Files.exists(specs) && modelAvailable) {
+                modelAvailable = false;
+                modelSpecsStamp = -1;
+            }
+        } catch (Exception e) {
+            logger.debug("error checking model", e);
+        }
+    }
+
+    /**
+     * The model is available: the manual segmenter of the foreground class is set to use it (or re-configured if it already does)
+     */
+    protected void onModelExported() {
+        MasterDAO<?, ?> db = mDAO;
+        if (db == null || !running) return;
+        configurationUpdater.accept(() -> {
+            if (!running || mDAO != db) return;
+            try {
+                ensureManualSegmenter();
+            } catch (Exception e) {
+                logger.error("Could not set the human-in-the-loop manual segmenter", e);
+                logger_.accept("Human-in-the-loop: could not set the manual segmenter: " + e.getMessage());
+            }
+        });
+    }
+
+    public void stop() { // not synchronized on this: waits for the sync task, that synchronizes on this
+        synchronized (lifecycle) {
+        if (!running) return;
+        SelectionTracker.removeListener(this);
+        if (scheduledSync != null) scheduledSync.cancel(false);
+        if (modelWatcher != null) modelWatcher.cancel(false);
         if (executor != null) {
-            executor.submit(this::sync); // flush pending modifications
+            if (mDAO != null) executor.submit(this::sync); // flush pending modifications
             executor.shutdown();
             try {
                 executor.awaitTermination(60, TimeUnit.SECONDS);
@@ -170,9 +308,14 @@ public class HITLSession implements SelectionTracker.Listener {
                 Thread.currentThread().interrupt();
             }
         }
-        restoreManualSegmenter();
+        running = false;
+        if (mDAO != null) {
+            writeExported();
+            restoreManualSegmenter();
+        }
         if (active == this) active = null;
         logger_.accept("Human-in-the-loop session stopped");
+        }
     }
 
     // -- annotations --
@@ -228,14 +371,14 @@ public class HITLSession implements SelectionTracker.Listener {
     }
 
     /**
-     * Selection instances must not be kept: the selection DAO may re-load them (e.g. when the selection list is refreshed). This returns the current instance
+     * Selection instances must not be kept: the selection DAO may re-load them (e.g. when the selection list is refreshed), and the user interface may modify another instance. This returns the most recently modified instance
      */
     protected Selection getFgSelection() {
-        return mDAO.getSelectionDAO().getOrCreate(params.getFgSelectionName(), false);
+        return SelectionTracker.getMostRecentInstance(mDAO.getSelectionDAO().getOrCreate(params.getFgSelectionName(), false));
     }
 
     protected Selection getBckSelection() {
-        return mDAO.getSelectionDAO().getOrCreate(params.getBckSelectionName(), false);
+        return SelectionTracker.getMostRecentInstance(mDAO.getSelectionDAO().getOrCreate(params.getBckSelectionName(), false));
     }
 
     protected static Selection getOrCreate(SelectionDAO dao, String name, int objectClass, String color) {
@@ -269,13 +412,13 @@ public class HITLSession implements SelectionTracker.Listener {
         switch (change) {
             case REMOVED:
                 addPending(objects, true);
-                synchronized (this) {for (SegmentedObject o : objects) exported.remove(o.getId().toString());}
+                synchronized (this) {for (SegmentedObject o : objects) exported.remove(exportKey(o));}
                 break;
             case MODIFIED: { // object stored: re-export only if its shape changed since last export. Previous area is also re-exported
                 List<SegmentedObject> changed = new ArrayList<>();
                 synchronized (this) {
                     for (SegmentedObject o : objects) {
-                        Exported e = exported.get(o.getId().toString());
+                        Exported e = exported.get(exportKey(o));
                         if (e != null && e.signature.equals(getSignature(o))) continue;
                         changed.add(o);
                         if (e != null) {
@@ -340,6 +483,7 @@ public class HITLSession implements SelectionTracker.Listener {
     }
 
     protected void sync() {
+        if (mDAO == null) return;
         Map<String, Pending> toProcess;
         synchronized (this) {
             if (pending.isEmpty()) return;
@@ -447,6 +591,23 @@ public class HITLSession implements SelectionTracker.Listener {
     }
 
     /**
+     * If the previous session was not stopped properly (e.g. crash), the manual segmenter that uses the model is still set: the one set before is restored, until the model is available.
+     */
+    protected void recoverManualSegmenter() {
+        try {
+            Path prevFile = hitlDir.resolve(PREVIOUS_MANUAL_SEGMENTER);
+            JSONObject prev = readJSON(prevFile);
+            if (prev == null) return;
+            PluginParameter<ManualSegmenter> msParam = getManualSegmenterParameter();
+            if (!trainer.isHITLManualSegmenter(msParam.instantiatePlugin())) return;
+            previousManualSegmenter = prev;
+            restoreManualSegmenter();
+        } catch (Exception e) {
+            logger.error("Could not recover manual segmenter", e);
+        }
+    }
+
+    /**
      * Replaces the manual segmenter of the foreground object class by the one that uses the model trained in the loop (see {@link HumanInTheLoopTrainer#getHITLManualSegmenter(ManualSegmenter, int)}).
      * The previous segmenter is saved (also in a file, in case the session is not stopped properly) and restored by {@link #restoreManualSegmenter()}.
      * The configuration of the HITL segmenter (e.g. thresholds tuned by the user) is saved at stop and re-used at next start.
@@ -530,6 +691,88 @@ public class HITLSession implements SelectionTracker.Listener {
         m.put("enough_annotations", enoughAnnotations());
         writeJSON(samplesDir.resolve(MANIFEST), m);
         writeJSON(hitlDir.resolve(CROPS), cropManager.toJSON());
+        writeExported();
+    }
+
+    /**
+     * Annotation counts (and thus whether training can start) are read by the training process from the manifest, that is re-loaded when its version changes: the manifest is re-written with a new version if its counts are outdated (e.g. selections modified while the session was not running)
+     */
+    /**
+     * Compares current annotations with annotations at last export: added / modified objects and removed objects are set as pending
+     * @return number of added, modified and removed objects
+     */
+    protected synchronized int[] diffWithExported(Map<String, Exported> previous) {
+        exported.clear();
+        int added = 0, modified = 0, removed = 0;
+        Set<String> currentIds = new HashSet<>();
+        for (Selection s : new Selection[]{getFgSelection(), getBckSelection()}) {
+            for (String pos : s.getAllPositions()) {
+                List<SegmentedObject> objects = s.getElements(pos);
+                if (objects == null) continue;
+                for (SegmentedObject o : objects) {
+                    if (o == null) continue;
+                    String id = exportKey(o);
+                    currentIds.add(id);
+                    Exported e = previous.get(id);
+                    if (e != null && e.signature.equals(getSignature(o))) {
+                        exported.put(id, e);
+                        continue;
+                    }
+                    if (e == null) ++added;
+                    else {
+                        ++modified;
+                        addPendingRemoved(e);
+                    }
+                    addPending(Collections.singletonList(o), false);
+                }
+            }
+        }
+        for (Map.Entry<String, Exported> e : previous.entrySet()) {
+            if (currentIds.contains(e.getKey())) continue;
+            ++removed;
+            addPendingRemoved(e.getValue());
+        }
+        return new int[]{added, modified, removed};
+    }
+
+    protected void addPendingRemoved(Exported e) {
+        SegmentedObject parent = getParentObject(e.position, e.parent);
+        if (parent != null) pending.computeIfAbsent(getParentKey(parent), k -> new Pending(parent)).removed.add(e.box);
+    }
+
+    protected SegmentedObject getParentObject(String position, String indices) {
+        try {
+            Selection tmp = new Selection("tmp", parentOC, mDAO);
+            tmp.addElementString(position, indices);
+            List<SegmentedObject> l = tmp.getElements(position);
+            return l == null || l.isEmpty() ? null : l.get(0);
+        } catch (Exception ex) {
+            logger.debug("parent not found: {} {}", position, indices);
+            return null;
+        }
+    }
+
+    protected Map<String, Exported> loadExported() {
+        JSONObject o = readJSON(hitlDir.resolve(EXPORTED));
+        if (o == null) return null;
+        Map<String, Exported> res = new HashMap<>();
+        o.forEach((k, v) -> res.put((String)k, Exported.fromJSON((JSONObject)v)));
+        return res;
+    }
+
+    protected synchronized void writeExported() {
+        JSONObject o = new JSONObject();
+        exported.forEach((k, v) -> o.put(k, v.toJSON()));
+        writeJSON(hitlDir.resolve(EXPORTED), o);
+    }
+
+    protected synchronized void refreshManifestCounts() {
+        JSONObject m = readJSON(samplesDir.resolve(MANIFEST));
+        int[] count = countAnnotations();
+        boolean upToDate = m != null && ((Number)m.getOrDefault("n_background", -1)).intValue() == count[0] && ((Number)m.getOrDefault("n_foreground", -1)).intValue() == count[1] && Boolean.valueOf(enoughAnnotations()).equals(m.get("enough_annotations"));
+        if (upToDate) return;
+        ++manifestVersion;
+        writeState();
     }
 
     protected void loadState() {

@@ -934,6 +934,51 @@ public class ManualEdition {
         if (GUI.getInstance().trackTreeController!=null) GUI.getInstance().trackTreeController.updateTrackTree();
     }
 
+    /**
+     * Changes the object class of {@code objects}: for each object, an object with the same region is created in {@code targetObjectClassIdx} (within the parent of the target class that contains it), and the original object is deleted. Links are not kept.
+     * @return created objects
+     */
+    public static List<SegmentedObject> changeObjectClass(MasterDAO db, Collection<SegmentedObject> objects, int targetObjectClassIdx, boolean relabel) {
+        if (objects.isEmpty() || !canEdit(objects.stream(), db)) return Collections.emptyList();
+        int targetParentOC = db.getExperiment().getStructure(targetObjectClassIdx).getParentStructure();
+        List<SegmentedObject> toConvert = new ArrayList<>();
+        Map<SegmentedObject, List<Region>> regionsByParent = new LinkedHashMap<>();
+        for (SegmentedObject o : objects) {
+            if (o.getStructureIdx() == targetObjectClassIdx) continue;
+            SegmentedObject parent = targetParentOC < 0 ? o.getRoot() : o.getParent(targetParentOC);
+            if (parent == null) {
+                logger.warn("Object: {} has no parent of class {}: its object class cannot be changed", o, targetParentOC);
+                continue;
+            }
+            Region r = o.getRegion().duplicate();
+            if (!r.isAbsoluteLandMark()) r.translate(o.getParent().getBounds()).setIsAbsoluteLandmark(true);
+            regionsByParent.computeIfAbsent(parent, p -> new ArrayList<>()).add(r);
+            toConvert.add(o);
+        }
+        if (toConvert.isEmpty()) return Collections.emptyList();
+        deleteObjects(db, toConvert, ALWAYS_MERGE(), relabel, true);
+        SegmentedObjectFactory factory = getFactory(targetObjectClassIdx);
+        List<SegmentedObject> created = new ArrayList<>();
+        for (Map.Entry<SegmentedObject, List<Region>> e : regionsByParent.entrySet()) {
+            SegmentedObject parent = e.getKey();
+            List<SegmentedObject> newChildren = e.getValue().stream().map(r -> new SegmentedObject(parent.getFrame(), targetObjectClassIdx, 0, r, parent)).collect(Collectors.toList());
+            List<SegmentedObject> children = parent.getChildren(targetObjectClassIdx).collect(Collectors.toList());
+            factory.reassignDuplicateIndices(newChildren);
+            children.addAll(newChildren);
+            Collections.sort(children);
+            factory.setChildren(parent, children);
+            List<SegmentedObject> modified = new ArrayList<>(newChildren);
+            if (relabel) {
+                factory.relabelChildren(parent, modified);
+                Utils.removeDuplicates(modified, false);
+            }
+            db.getDao(parent.getPositionName()).store(modified);
+            created.addAll(newChildren);
+        }
+        ImageWindowManagerFactory.getImageManager().resetObjects(null, targetObjectClassIdx);
+        return created;
+    }
+
     public static void deleteObjects(MasterDAO db, Collection<SegmentedObject> objects, BiPredicate<SegmentedObject, SegmentedObject> mergeTracks, boolean relabel, boolean updateDisplay) {
         if (!canEdit(objects.stream(), db)) return;
         Map<Integer, List<SegmentedObject>> objectsByStructureIdx = SegmentedObjectUtils.splitByStructureIdx(objects, true);
