@@ -243,6 +243,13 @@ public class HITLSession implements SelectionTracker.Listener {
 
     public boolean isAttached() {return mDAO != null;}
 
+    /**
+     * @return true if {@code mDAO} is the dataset of this session
+     */
+    public boolean isSameDataset(MasterDAO<?, ?> mDAO) {
+        return mDAO != null && datasetDir.equals(mDAO.getDatasetDir());
+    }
+
     protected void flushSync() {
         if (executor == null || executor.isShutdown()) return;
         try {

@@ -313,20 +313,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         });
         stopTrainingButton.addActionListener(ae -> {
             if (hitlSession != null && currentContainer != null) { // graceful stop: weights are saved by the training process
-                bacmman.hitl.HITLSession session = hitlSession;
-                String container = currentContainer;
-                session.sendCommand("stop");
-                setMessage("Stopping human-in-the-loop training...");
-                stopTrainingButton.setEnabled(false);
-                Thread t = new Thread(() -> {
-                    long t0 = System.currentTimeMillis();
-                    while (System.currentTimeMillis() - t0 < 60000 && currentContainer != null && dockerGateway.isContainerRunning(container)) {
-                        try {Thread.sleep(500);} catch (InterruptedException e) {break;}
-                    }
-                    SwingUtilities.invokeLater(this::stopRunner);
-                });
-                t.setDaemon(true);
-                t.start();
+                stopHITLTraining();
                 return;
             }
             stopRunner();
@@ -897,13 +884,46 @@ public class DockerTrainingWindow implements ProgressDisplay {
      */
     public void datasetOpened(MasterDAO mDAO) {
         bacmman.hitl.HITLSession session = hitlSession;
-        if (session == null || mDAO == null || !session.attach(mDAO)) return;
+        if (session == null || mDAO == null || !session.isRunning()) return;
+        if (!session.isAttached() && !session.isSameDataset(mDAO)) { // another dataset: annotations cannot be resumed
+            String message = "Human-in-the-loop training stopped: another dataset (" + mDAO.getDBName() + ") has been opened";
+            Core.userLog(message);
+            stopHITLTraining();
+            setMessage(message);
+            return;
+        }
+        if (!session.attach(mDAO)) return;
         if (!GUI.hasInstance()) return;
         GUI.getInstance().populateSelections();
         session.setSelectionState(GUI.getInstance().getSelections());
         GUI.getInstance().updateConfigurationTree();
         GUI.getInstance().updateSelectionListUI();
         GUI.updateRoiDisplayForSelections();
+    }
+
+    /**
+     * Graceful stop of human-in-the-loop training: the training process is asked to stop (weights are saved), the container is stopped after at most 60s
+     */
+    protected void stopHITLTraining() {
+        bacmman.hitl.HITLSession session = hitlSession;
+        String container = currentContainer;
+        if (session == null) return;
+        if (container == null) {
+            stopRunner();
+            return;
+        }
+        session.sendCommand("stop");
+        setMessage("Stopping human-in-the-loop training...");
+        stopTrainingButton.setEnabled(false);
+        Thread t = new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            while (System.currentTimeMillis() - t0 < 60000 && currentContainer != null && dockerGateway.isContainerRunning(container)) {
+                try {Thread.sleep(500);} catch (InterruptedException e) {break;}
+            }
+            SwingUtilities.invokeLater(this::stopRunner);
+        });
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
