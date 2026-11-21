@@ -39,6 +39,18 @@ public class ProcessingOptimizationBenchmark {
         return null;
     }
 
+    static AbstractChoiceParameter<?, ?> findChoice(Parameter root, String name) {
+        if (root instanceof AbstractChoiceParameter && root.getName().equals(name)) return (AbstractChoiceParameter<?, ?>) root;
+        if (root instanceof ConditionalParameterAbstract && ((ConditionalParameterAbstract<?, ?>) root).getActionableParameter() instanceof AbstractChoiceParameter && root.getName().equals(name)) return (AbstractChoiceParameter<?, ?>) ((ConditionalParameterAbstract<?, ?>) root).getActionableParameter();
+        if (root instanceof ContainerParameter) {
+            for (Object c : ((ContainerParameter<?, ?>) root).getChildren()) {
+                AbstractChoiceParameter<?, ?> r = findChoice((Parameter) c, name);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
     static ParameterSpec spec(PluginParameter<ProcessingPipeline> root, String name, double min, double max, boolean log) {
         NumberParameter<?> p = ParameterSpec.find(root, name);
         if (p == null) throw new IllegalArgumentException("Parameter not found: " + name);
@@ -144,22 +156,51 @@ public class ProcessingOptimizationBenchmark {
 
                 // stage 2: linking, for each linker on the same segmentation, same budget and same linking limits
                 for (String linkerName : linkers) {
-                    boolean ilp = linkerName.equals("ILP");
+                    // ILP: all costs optimized; ILPQ: quality threshold optimized (start / end costs and selection reward fixed: the threshold is the quality above which an isolated object is kept), ILPQH: ILPQ + at least one high-quality object per track
+                    // calibrated object rewards: quality calibrated on the training candidates (logistic regression), missed / false object cost ratio of the objective, only the reward weight is optimized. ILPL: LOG_ODDS; ILPE: PROBABILITY (expected error); suffix H: at least one high-quality object per track
+                    boolean ilp = linkerName.startsWith("ILP"), ilpQ = linkerName.startsWith("ILPQ"), ilpP = linkerName.startsWith("ILPL") || linkerName.startsWith("ILPE"), ilpHQ = ilp && linkerName.endsWith("H");
                     ProcessingOptimizer optL = new ProcessingOptimizer(pp, oc, train).setMaxEvaluations(maxEval).setLogger(m -> log(name + " " + linkerName, m));
                     PluginParameter<ProcessingPipeline> ppL = optL.getPipeline();
                     PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(ppL, "Linking Algorithm");
+                    NumberParameter<?> lapQT = ParameterSpec.find(ppL, "Spot Quality Threshold");
+                    double configuredQT = lapQT == null ? 2 : lapQT.getDoubleValue();
                     if (ilp) linkerParam.setPlugin(new ILPLinker());
                     log(name, linkerName + " linker: " + linkerParam.getPluginName());
                     setLimits(ppL);
                     set(ppL, "Min. Spot Quality", 1);
+                    if (ilpQ) {
+                        set(ppL, "Quality Threshold", configuredQT);
+                        log(name, linkerName + " initial quality threshold (configured LAP): " + configuredQT);
+                    }
+                    if (ilpP) {
+                        ((AbstractChoiceParameter<?, ?>) findChoice(ppL, "Object Reward")).setSelectedItem(linkerName.startsWith("ILPL") ? "LOG_ODDS" : "PROBABILITY");
+                        bacmman.processing.optimization.QualityCalibration cal = optL.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) optL.getTrackingObjective()).getMatcher());
+                        log(name, linkerName + " " + cal);
+                    }
+                    if (ilpHQ) {
+                        set(ppL, "Min. High-Quality Objects", 1);
+                        findChoice(ppL, "Method").setSelectedItem("COLUMN_GENERATION");
+                    }
                     ObjectiveScore segOnly = new ProcessingOptimizer(ppL, oc, test).evaluatePipeline(test);
                     log(name, linkerName + " test optimized segmentation, initial linking: " + segOnly);
                     add(totSeg.get(linkerName), segOnly);
                     ParameterSpec minQ = spec(ppL, "Min. Spot Quality", 0, 3, false);
                     List<ParameterSpec> linkSpecs = new ArrayList<>();
                     linkSpecs.add(minQ);
-                    linkSpecs.add(spec(ppL, "Gap Distance Penalty", 0.01, 1, true)); // tracker distance, used by both linkers
-                    if (ilp) {
+                    linkSpecs.add(spec(ppL, "Gap Distance Penalty", 0.01, 4, true)); // tracker distance, used by both linkers
+                    if (ilpP) {
+                        linkSpecs.add(spec(ppL, "Object Reward Weight", 0.05, 20, true));
+                        linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));
+                        if (linkerName.endsWith("S")) { // track start cost optimized, end cost equal to it
+                            ParameterSpec start = spec(ppL, "Track Start Cost", 0.05, 5, true);
+                            linkSpecs.add(start);
+                            linkSpecs.add(ParameterSpec.of(ppL, ParameterSpec.find(ppL, "Track End Cost")).setRelativeTo(start, 1));
+                        }
+                    } else if (ilpQ) {
+                        linkSpecs.add(spec(ppL, "Quality Threshold", 0.5, 10, false));
+                        linkSpecs.add(spec(ppL, "Quality Weight", 0.01, 10, true));
+                        linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));
+                    } else if (ilp) {
                         linkSpecs.add(spec(ppL, "Track Start Cost", 0.02, 5, true));
                         linkSpecs.add(spec(ppL, "Track End Cost", 0.02, 5, true));
                         linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));

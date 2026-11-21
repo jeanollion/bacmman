@@ -204,6 +204,54 @@ public class ProcessingOptimizer {
         });
     }
 
+    /**
+     * @return candidate objects given to the linking step (segmentation with the current segmentation parameters, see {@link #setResegment}) and curated objects of {@param tracks}
+     */
+    public List<CuratedSample> candidateSamples(List<CuratedTracks.Track> tracks) {
+        ensureCandidates(tracks);
+        return tracks.stream().map(t -> {
+            synchronized (t) {
+                ProcessingSteps.restore(candidates.get(t), objectClassIdx);
+                return t.sample(objectClassIdx);
+            }
+        }).collect(Collectors.toList());
+    }
+
+    /**
+     * Estimates the calibration of object qualities on the candidate objects of the tracks of this optimizer (see {@link QualityCalibration}) and sets it to the plugins of the pipeline that use it ({@link bacmman.plugins.QualityCalibrated}, e.g. a linker)
+     * @param matcher matching between curated and candidate objects
+     * @return the calibration (null if it could not be estimated)
+     */
+    public QualityCalibration calibrateQuality(bacmman.processing.tracking_evaluation.ObjectMatcher matcher) {
+        QualityCalibration c = QualityCalibration.fit(candidateSamples(tracks), matcher);
+        if (c == null || !Double.isFinite(c.q50) || !(c.slope > 0)) {
+            logger.accept("quality calibration could not be estimated: " + c);
+            return null;
+        }
+        double ratio = Double.NaN;
+        if (getTrackingObjective() instanceof AOGMObjective) {
+            bacmman.processing.tracking_evaluation.TrackGraphComparison.Weights w = ((AOGMObjective) getTrackingObjective()).getWeights();
+            double fn = w.weights.get(bacmman.processing.tracking_evaluation.TrackGraphComparison.ERROR.FN), fp = w.weights.get(bacmman.processing.tracking_evaluation.TrackGraphComparison.ERROR.FP);
+            if (fp > 0) ratio = fn / fp;
+        }
+        logger.accept(c + (Double.isNaN(ratio) ? "" : ", missed / false object cost ratio of the objective: " + ratio));
+        setQualityCalibration(pipeline, c, ratio);
+        return c;
+    }
+
+    static void setQualityCalibration(bacmman.configuration.parameters.Parameter p, QualityCalibration c, double missedObjectCostRatio) {
+        if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet() && bacmman.plugins.QualityCalibrated.class.isAssignableFrom(((PluginParameter<?>) p).getSelectedPluginClass())) {
+            PluginParameter pp = (PluginParameter) p;
+            bacmman.plugins.Plugin instance = pp.instantiatePlugin();
+            ((bacmman.plugins.QualityCalibrated) instance).setQualityCalibration(c.q50, c.slope);
+            if (Double.isFinite(missedObjectCostRatio)) ((bacmman.plugins.QualityCalibrated) instance).setMissedObjectCostRatio(missedObjectCostRatio);
+            pp.setPlugin(instance);
+        }
+        if (p instanceof bacmman.configuration.parameters.ContainerParameter) {
+            for (Object child : ((bacmman.configuration.parameters.ContainerParameter<?, ?>) p).getChildren()) setQualityCalibration((bacmman.configuration.parameters.Parameter) child, c, missedObjectCostRatio);
+        }
+    }
+
     ObjectiveScore score(List<CuratedTracks.Track> tracks, Consumer<CuratedTracks.Track> process) {
         List<CuratedSample> samples = tracks.parallelStream().map(t -> {
             synchronized (t) {
@@ -290,6 +338,7 @@ public class ProcessingOptimizer {
             });
             history.addAll(h);
             score = h.get(h.size() - 1).score; // compass search sets the best values
+            warnings(params, h).forEach(w -> logger.accept(prefix + ": warning: " + w));
         }
         if (score < bestScore[0]) {
             bestScore[0] = score;
@@ -297,6 +346,41 @@ public class ProcessingOptimizer {
             best.putAll(choices);
             for (ParameterSpec s : numeric) best.put(s, s.resolve(pipeline).getDoubleValue());
         }
+    }
+
+    /**
+     * @return diagnostics of a compass search: best values at a bound of their range (the range may be too narrow), and parameters that never changed the score (no effect in this configuration, e.g. a parameter that depends on another one)
+     */
+    static List<String> warnings(List<TunableParameter> params, List<CompassSearch.Evaluation> history) {
+        List<String> res = new ArrayList<>();
+        if (history.isEmpty()) return res;
+        CompassSearch.Evaluation best = history.get(history.size() - 1);
+        for (int i = 0; i < params.size(); ++i) {
+            TunableParameter p = params.get(i);
+            double u = p.toUnit(best.values[i]);
+            if (u <= 1e-3 || u >= 1 - 1e-3) res.add(p.name + ": best value " + best.values[i] + " is at a bound of its range [" + p.min + "; " + p.max + "]");
+            // pairs of evaluations that differ only by this parameter
+            int pairs = 0;
+            boolean effect = false;
+            for (int a = 0; a < history.size() && !effect; ++a) {
+                for (int b = a + 1; b < history.size(); ++b) {
+                    if (!differOnlyBy(history.get(a).values, history.get(b).values, i)) continue;
+                    ++pairs;
+                    if (Math.abs(history.get(a).score - history.get(b).score) > 1e-9 * Math.max(1, Math.abs(history.get(a).score))) {
+                        effect = true;
+                        break;
+                    }
+                }
+            }
+            if (!effect && pairs >= 2) res.add(p.name + ": no effect on the score (" + pairs + " evaluations differing only by this parameter)");
+        }
+        return res;
+    }
+
+    static boolean differOnlyBy(double[] a, double[] b, int i) {
+        if (a.length != b.length || a[i] == b[i]) return false;
+        for (int j = 0; j < a.length; ++j) if (j != i && a[j] != b[j]) return false;
+        return true;
     }
 
     static String describe(Map<ParameterSpec, ?> values) {

@@ -247,3 +247,36 @@ Optimized segmentation of the previous run fixed, linking limits 0.7 / 1.1 µm, 
 | ILP, optimized | 13,258 | 0.865 | 852 | 1,379 | 935 | 1,616 |
 
 Tuned LAP is slightly better (−1.9 %): the ILP makes 25 % fewer wrong links but keeps 46 % more false spots. LAP's low-quality rule (a low-quality spot is kept only if linked to a high-quality one) is a strong selection; the ILP equivalent (Min. High-Quality Objects = 1 with the Quality Threshold) was not enabled, and selection reward / quality weight were never moved by the search (7 parameters, 40 evaluations). Gap Distance Penalty hit its upper bound (1.0) on fluo160428 for both linkers. Most of the improvement over the configured pipeline (27,445) comes from segmentation and quality settings, not from the linker.
+
+### Spot selection in the ILP (calibrated object rewards)
+
+Why the ILP above did not select spots: its Quality Threshold stayed at the ILPLinker default 0 (the benchmark replaces the linker), so every spot of quality ≥ 1 got a reward ≥ 1.2 + 1 × quality, more than the start + end costs of an isolated spot (1.1): all candidates were kept, and Selection Reward / Quality Weight had no effect on the score (identical object counts in all evaluations). Compass search moves one parameter at a time, so it never reached a combination where a spot is dropped.
+
+Quality calibration (`QualityCalibrationDiagnostic`, optimized segmentation, all spots, center matching 3 px): P(spot matches a curated spot | quality) is close to a logistic in quality: P = 0.5 at quality 2.51 (fluo151127, slope 4.1 per unit) and 3.04 (fluo160428, slope 2.0); a logistic on log(quality) is only marginally better. These are close to the Spot Quality Thresholds found by tuning LAP (2.56, 2.75). With CTC weights a missed spot costs 10 false spots, so the cost-optimal cut for an isolated spot is P(true) > 1 / 11, not 0.5.
+
+New in `ILPLinker` (Select Objects → Object Reward; `QualityCalibrated` plugin interface, `QualityCalibration` logistic fit, `ProcessingOptimizer.calibrateQuality` fits on the candidates of the training tracks and sets q50 = Quality Threshold, slope, and the missed / false object cost ratio of the objective):
+- QUALITY (previous): Selection Reward + Quality Weight × (quality − Quality Threshold).
+- LOG_ODDS: weight × (slope × (quality − q50) + log(Missed Object Cost Ratio)), clipped to ± Max. Log-Odds.
+- PROBABILITY (expected error): weight × ((1 + ratio) × P(true) − 1): expected decrease of AOGM-like errors when the spot is kept; bounded.
+Only the Object Reward Weight is left to tune (link-cost units); q50 and slope are estimated, the ratio comes from the objective (intuitive: how much worse a missed spot is than a false one).
+
+Same fixed segmentation, test half; the "initial" rows use default costs, calibration only (no search):
+| linker | AOGM fluo151127 | AOGM both | FP (both) | ED (both) |
+|---|---|---|---|---|
+| LAP, optimized | 10,233 | 13,011 | 947 | 1,242 |
+| ILP QUALITY, threshold 0 (above) | 10,480.5 | 13,258 | 1,379 | 935 |
+| ILP QUALITY, Quality Threshold + Quality Weight optimized (ILPQ) | 10,103.5 | **12,863.5** | 867 | 1,206 |
+| ILP LOG_ODDS calibrated, no search | 10,077 | | 959 (fluo151127) | 1,012 (fluo151127) |
+| ILP PROBABILITY calibrated, no search | 10,128.5 | | 1,091 (fluo151127) | 1,030 (fluo151127) |
+
+The ILPQ search shows why calibration matters: the score is very sharp in Quality Threshold and Quality Weight (±1.2 on the threshold or ×2.4 on the weight costs 15–160 %), so a wide range with compass steps wastes most of the budget; calibration removes both parameters.
+
+Upper bound given the segmentation (`OracleBound`: candidates matching a curated spot kept with the curated links, i.e. perfect selection and linking), test half:
+| segmentation | candidates | curated spots without candidate | best AOGM | best TRA |
+|---|---|---|---|---|
+| optimized (×1) | 8,937 | 766 | 9,242 | 0.906 |
+| seed thresholds × 0.85 | 11,343 | 401 | 4,864 | 0.950 |
+| seed thresholds × 0.7 | 17,643 | 188 | 2,287 | 0.977 |
+About 72 % of the remaining error of the best pipeline (12,863.5) comes from spots never segmented; the minimal spot quality does not change the bound. A more permissive segmentation lowers the bound a lot, but the recovered spots are faint (≈ 5 % of the new candidates are curated on fluo151127), so they can only be kept through track context.
+
+Curated tracks (`CuratedLinkStats`): no splits or merges; 11 % of curated links cross gaps (mostly 1 frame: the annotator skipped frames where the spot is not visible); about 8 spots per track.

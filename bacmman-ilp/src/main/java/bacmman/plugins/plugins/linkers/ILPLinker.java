@@ -22,7 +22,7 @@ import java.util.Set;
 /**
  * {@link Linker} that selects links and objects of the whole graph at once, by minimizing a global cost with integer linear programming (OR-Tools CP-SAT).
  */
-public class ILPLinker implements Linker, Hint, MultiThreaded {
+public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.QualityCalibrated {
     public final static Logger logger = LoggerFactory.getLogger(ILPLinker.class);
     static final String UNIT = "<br />Unit: cost of a link between successive frames at the maximal distance";
 
@@ -34,7 +34,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
     BooleanParameter allowSplitting = new BooleanParameter("Allow splitting", false).setHint("If set, an object can be linked to several objects of the next frame (see <em>Split Cost</em> and <em>Max. Children</em>)");
     BooleanParameter allowMerging = new BooleanParameter("Allow merging", false).setHint("If set, several objects can be linked to the same object of the next frame (see <em>Merge Cost</em>)");
     BoundedNumberParameter splitMergeDistance = new BoundedNumberParameter("Split / Merge Distance", 3, 0, 0, null).setHint("Largest distance of split / merge links (e.g. between a mother cell and its daughters), when it is larger than the maximal linking distance. 0: same as the maximal linking distance" + DUNIT);
-    BoundedNumberParameter qualityThreshold = new BoundedNumberParameter("Quality Threshold", 3, 0, null, null).setEmphasized(true).setHint("Only used when the tracker provides object qualities (e.g. NestedSpotTracker when segmentation and tracking are run together). Objects with quality at least equal to this value are high-quality objects: <em>Selection Reward</em> is the reward of an object at this quality, and track quality rules count high-quality objects");
+    BoundedNumberParameter qualityThreshold = new BoundedNumberParameter("Quality Threshold", 3, 0, null, null).setEmphasized(true).setHint("Only used when the tracker provides object qualities (e.g. NestedSpotTracker when segmentation and tracking are run together). Objects with quality at least equal to this value are high-quality objects: track quality rules count high-quality objects. With the QUALITY object reward, <em>Selection Reward</em> is the reward of an object at this quality; with the PROBABILITY object reward, it is the quality at which an object is as likely true as false");
     GroupParameter linkingParameters = new GroupParameter("Linking", maxDistance, maxGap, maxDistanceGap, allowSplitting, allowMerging, splitMergeDistance, qualityThreshold).setEmphasized(true).setHint("Which objects can be linked, and quality reference");
 
     @Override
@@ -58,7 +58,20 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
     BooleanParameter selectObjects = new BooleanParameter("Select Objects", true).setEmphasized(true).setHint("If set, objects can be discarded: an object is kept if it lowers the global cost. Combined with a permissive segmentation, this improves specificity: isolated low-quality objects are removed, while low-quality objects that connect tracks are kept.<br />If not set, all objects are kept");
     BoundedNumberParameter selectionReward = new BoundedNumberParameter("Selection Reward", 3, 1.2, 0, null).setHint("Reward for keeping an object whose quality equals the quality threshold of the tracker. An isolated object (track of one object) is kept if its reward is larger than the sum of the track start and end costs: with the default values, isolated objects are kept if their quality is at least the quality threshold" + UNIT);
     BoundedNumberParameter qualityWeight = new BoundedNumberParameter("Quality Weight", 3, 1, 0, null).setHint("Additional reward per unit of quality above the quality threshold (penalty below the threshold)" + UNIT + " per unit of quality");
-    ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, selectionReward, qualityWeight);
+    EnumChoiceParameter<ILPCosts.ObjectReward> objectReward = new EnumChoiceParameter<>("Object Reward", ILPCosts.ObjectReward.values(), ILPCosts.ObjectReward.QUALITY).setHint("How the reward of keeping an object depends on its quality (only when the tracker provides object qualities)<ul>" +
+            "<li>QUALITY: <em>Selection Reward</em> + <em>Quality Weight</em> × (quality - <em>Quality Threshold</em>)</li>" +
+            "<li>LOG_ODDS: <em>Object Reward Weight</em> × (log-odds that the object is a true object + log(<em>Missed Object Cost Ratio</em>)). The objects of a track are kept if the sum of their rewards outweighs the costs of the track</li>" +
+            "<li>PROBABILITY: <em>Object Reward Weight</em> × ((1 + <em>Missed Object Cost Ratio</em>) × P(true) - 1): the expected decrease of the number of errors when the object is kept (a kept false object costs 1, a missed true object costs the ratio). Bounded: very bright or very faint objects do not dominate their tracks</li></ul>" +
+            "For LOG_ODDS and PROBABILITY, the probability that an object is true is logistic in its quality: log-odds = <em>Quality Slope</em> × (quality - <em>Quality Threshold</em>), the quality threshold being the quality at which an object is as likely true as false. Quality threshold and slope can be estimated on curated data (logistic regression, see the processing optimization)");
+    BoundedNumberParameter qualitySlope = new BoundedNumberParameter("Quality Slope", 4, 2, 0, null).setHint("Increase of the log-odds that an object is a true object per unit of quality (calibration of the quality, can be estimated on curated data). E.g. with a slope of 2, an object whose quality is 1 above the quality threshold is e² ≈ 7 times more likely true than false");
+    BoundedNumberParameter missedObjectCostRatio = new BoundedNumberParameter("Missed Object Cost Ratio", 3, 1, 0.001, null).setHint("Cost of missing a true object relative to the cost of keeping a false object. An isolated object is kept if P(true) &gt; 1 / (1 + ratio), e.g. 0.5 for a ratio of 1, 0.09 for a ratio of 10 (Cell Tracking Challenge weights)");
+    BoundedNumberParameter logOddsWeight = new BoundedNumberParameter("Object Reward Weight", 3, 1, 0, null).setHint("Weight of the object rewards relative to the costs of links and tracks" + UNIT);
+    BoundedNumberParameter maxLogOdds = new BoundedNumberParameter("Max. Log-Odds", 3, 5, 0, null).setHint("Rewards are clipped to ± this value × <em>Object Reward Weight</em> (e.g. 5: probabilities between 0.007 and 0.993), so that very bright or very faint objects do not dominate the costs of their tracks");
+    ConditionalParameter<ILPCosts.ObjectReward> objectRewardCond = new ConditionalParameter<>(objectReward)
+            .setActionParameters(ILPCosts.ObjectReward.QUALITY, selectionReward, qualityWeight)
+            .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, logOddsWeight, maxLogOdds)
+            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, logOddsWeight);
+    ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, objectRewardCond);
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
     // track length
     static final String TRACK_DEF = "<br />A track is a sequence of linked objects without split or merge (gaps allowed); its length is counted in frames, gaps included. A track ends at a split or merge, and a new one starts after it";
@@ -109,6 +122,11 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         selectObjects.setSelected(c.selectObjects);
         selectionReward.setValue(c.selectionReward);
         qualityWeight.setValue(c.qualityWeight);
+        objectReward.setSelectedEnum(c.objectReward);
+        missedObjectCostRatio.setValue(c.missedObjectCostRatio);
+        qualitySlope.setValue(c.qualitySlope);
+        logOddsWeight.setValue(c.objectProbabilityWeight);
+        maxLogOdds.setValue(c.maxLogOdds);
         probabilityWeight.setValue(c.probabilityWeight);
         minTrackLength.setValue(c.minTrackLength);
         maxTrackLength.setValue(c.maxTrackLength);
@@ -164,6 +182,11 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         c.selectObjects = selectObjects.getSelected();
         c.selectionReward = selectionReward.getDoubleValue();
         c.qualityWeight = qualityWeight.getDoubleValue();
+        c.objectReward = objectReward.getSelectedEnum();
+        c.missedObjectCostRatio = missedObjectCostRatio.getDoubleValue();
+        c.qualitySlope = qualitySlope.getDoubleValue();
+        c.objectProbabilityWeight = logOddsWeight.getDoubleValue();
+        c.maxLogOdds = maxLogOdds.getDoubleValue();
         c.probabilityWeight = probabilityWeight.getDoubleValue();
         c.minTrackLength = minTrackLength.getIntValue();
         c.maxTrackLength = maxTrackLength.getIntValue();
@@ -174,6 +197,26 @@ public class ILPLinker implements Linker, Hint, MultiThreaded {
         c.minMeanQuality = useMinMeanQuality.getSelected() ? minMeanQuality.getDoubleValue() : Double.NaN;
         c.forbidLowQualityGapExtremities = forbidLQGapExtremities.getSelected();
         return c;
+    }
+
+    /**
+     * Sets a calibration of the quality estimated on curated data; the object reward is set to LOG_ODDS if it was QUALITY
+     */
+    @Override
+    public void setQualityCalibration(double q50, double slope) {
+        if (ILPCosts.ObjectReward.QUALITY.equals(objectReward.getSelectedEnum())) objectReward.setSelectedEnum(ILPCosts.ObjectReward.LOG_ODDS);
+        qualityThreshold.setValue(q50);
+        qualitySlope.setValue(slope);
+    }
+
+    @Override
+    public void setMissedObjectCostRatio(double ratio) {
+        missedObjectCostRatio.setValue(ratio);
+    }
+
+    public ILPLinker setObjectReward(ILPCosts.ObjectReward reward) {
+        objectReward.setSelectedEnum(reward);
+        return this;
     }
 
     @Override

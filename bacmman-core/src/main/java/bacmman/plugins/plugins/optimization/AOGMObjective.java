@@ -36,6 +36,10 @@ public class AOGMObjective implements TrackingObjective, Hint {
         return this;
     }
 
+    public ObjectMatcher getMatcher() {
+        return matcher.getMatcher();
+    }
+
     public TrackGraphComparison.Weights getWeights() {
         TrackGraphComparison.Weights w = TrackGraphComparison.Weights.ctc();
         w.weights.put(TrackGraphComparison.ERROR.NS, wNS.getDoubleValue());

@@ -89,6 +89,16 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
 
     double nodeCost(int v) {
         if (!costs.selectObjects) return 0;
+        if (!ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward)) {
+            double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.qualitySlope * (problem.getQuality(graph.nodes.get(v)) - problem.getQualityThreshold());
+            if (ILPCosts.ObjectReward.LOG_ODDS.equals(costs.objectReward)) {
+                double l = logOdds + Math.log(costs.missedObjectCostRatio);
+                return -costs.objectProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, l));
+            } else {
+                double p = 1 / (1 + Math.exp(-logOdds));
+                return -costs.objectProbabilityWeight * ((1 + costs.missedObjectCostRatio) * p - 1);
+            }
+        }
         double c = -costs.selectionReward;
         if (problem.hasQuality() && Double.isFinite(problem.getQualityThreshold())) {
             c += costs.qualityWeight * (problem.getQualityThreshold() - problem.getQuality(graph.nodes.get(v)));

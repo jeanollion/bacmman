@@ -68,4 +68,18 @@ public class OptimizationObjectiveTest {
         assertEquals(4. / 6, s.get("AUC"), 1e-9);
         assertEquals(0.25 + 0.25 + 2. / 3, s.value, 1e-9);
     }
+
+    @Test
+    public void qualityCalibration() {
+        Random r = new Random(1);
+        List<double[]> data = new ArrayList<>();
+        for (int i = 0; i < 20000; ++i) {
+            double q = r.nextDouble() * 8;
+            double p = 1 / (1 + Math.exp(-2 * (q - 3)));
+            data.add(new double[]{q, r.nextDouble() < p ? 1 : 0});
+        }
+        bacmman.processing.optimization.QualityCalibration c = bacmman.processing.optimization.QualityCalibration.fit(data);
+        assertEquals(3, c.q50, 0.05);
+        assertEquals(2, c.slope, 0.1);
+    }
 }

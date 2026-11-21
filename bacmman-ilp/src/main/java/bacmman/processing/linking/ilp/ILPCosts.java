@@ -27,6 +27,24 @@ public class ILPCosts {
     public double selectionReward = 1.2;
     /** additional reward per unit of quality above the quality threshold (penalty below) */
     public double qualityWeight = 1;
+    public enum ObjectReward {
+        /** selectionReward + qualityWeight × (quality - quality threshold) */
+        QUALITY,
+        /** objectProbabilityWeight × (log-odds that the object is true + log(missedObjectCostRatio)), clipped to ± objectProbabilityWeight × maxLogOdds */
+        LOG_ODDS,
+        /** objectProbabilityWeight × ((1 + missedObjectCostRatio) × P(true) - 1): the expected decrease of errors when the object is kept, with a cost of 1 for a false object and missedObjectCostRatio for a missed object */
+        PROBABILITY
+    }
+    /** how the reward of an object depends on its quality. For LOG_ODDS and PROBABILITY, the probability that an object is true is logistic in its quality: log-odds = qualitySlope × (quality - quality threshold), the quality threshold being the quality at which an object is as likely true as false */
+    public ObjectReward objectReward = ObjectReward.QUALITY;
+    /** cost of a missed true object relative to the cost of a kept false object (LOG_ODDS, PROBABILITY): objects are kept alone if P(true) &gt; 1 / (1 + ratio), before track costs */
+    public double missedObjectCostRatio = 1;
+    /** log-odds per unit of quality (calibration) */
+    public double qualitySlope = 1;
+    /** cost of one unit of log-odds */
+    public double objectProbabilityWeight = 1;
+    /** log-odds are clipped to ± this value */
+    public double maxLogOdds = 5;
     /** weight of the cost -log(p) of link events, when the problem provides probabilities */
     public double probabilityWeight = 1;
     /** probabilities are clipped to this minimal value before taking the logarithm */
@@ -69,6 +87,11 @@ public class ILPCosts {
         c.selectObjects = selectObjects;
         c.selectionReward = selectionReward;
         c.qualityWeight = qualityWeight;
+        c.objectReward = objectReward;
+        c.missedObjectCostRatio = missedObjectCostRatio;
+        c.qualitySlope = qualitySlope;
+        c.objectProbabilityWeight = objectProbabilityWeight;
+        c.maxLogOdds = maxLogOdds;
         c.probabilityWeight = probabilityWeight;
         c.minProbability = minProbability;
         c.minTrackLength = minTrackLength;

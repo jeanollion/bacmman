@@ -102,6 +102,44 @@ public class ILPLinkerTest {
     }
 
     /**
+     * PROBABILITY object reward (quality at P = 0.5: 1 = quality threshold of the problem): an isolated object is kept if its log-odds outweigh the start and end costs; an object less likely true than false is kept if it bridges two tracks
+     */
+    @Test
+    public void probabilityReward() {
+        Pt bridge = new Pt(2, 0, 0.9);
+        Pt isolated = new Pt(2, 50, 1);
+        Pt isolatedHQ = new Pt(2, 100, 1.5);
+        List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0, 2), new Pt(1, 0, 2), bridge, new Pt(3, 0, 2), new Pt(4, 0, 2), isolated, isolatedHQ));
+        ILPCosts c = new ILPCosts();
+        c.objectReward = ILPCosts.ObjectReward.LOG_ODDS;
+        c.qualitySlope = 4;
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 0), c);
+        assertTrue(res.isSelected(bridge));
+        assertFalse(res.isSelected(isolated));
+        assertTrue(res.isSelected(isolatedHQ));
+        assertEquals(4, res.graph.edgeCount());
+    }
+
+    /**
+     * PROBABILITY object reward (expected error) with a missed / false object cost ratio of 10: an isolated object less likely true than false is kept if its expected error decrease outweighs the start and end costs
+     */
+    @Test
+    public void expectedErrorReward() {
+        Pt likely = new Pt(2, 50, 0.7); // log-odds -1.2, P = 0.23: reward 11 × 0.23 - 1 = 1.5 > 1.1
+        Pt unlikely = new Pt(2, 100, 0); // P = 0.018: reward < 0
+        List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0, 2), new Pt(1, 0, 2), likely, unlikely));
+        ILPCosts c = new ILPCosts();
+        c.objectReward = ILPCosts.ObjectReward.PROBABILITY;
+        c.qualitySlope = 4;
+        c.missedObjectCostRatio = 10;
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 0), c);
+        assertTrue(res.isSelected(likely));
+        assertFalse(res.isSelected(unlikely));
+        c.missedObjectCostRatio = 1;
+        assertFalse(run(problem(pts, 1, 0), c).isSelected(likely));
+    }
+
+    /**
      * A low-quality false positive between two frames of a track: with gaps allowed, the global solution skips it if it is far, links through it if close
      */
     @Test
