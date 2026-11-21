@@ -149,6 +149,44 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         return new int[]{integral + multi.size(), integral, multi.size()};
     }
 
+    /**
+     * MIP solver of OR-Tools (e.g. SCIP, bundled with ortools-java) tried first on parts whose relaxation is fractional, before CP-SAT + branch-and-bound on the relaxation. null: not used.
+     * On DiSTNet2D parent tracks (one component of several thousand objects, a few fractional regions), the relaxation-based branch-and-bound re-solves the whole relaxation at each node (seconds) and did not finish within 30 s, and CP-SAT left gaps; the MIP solver closes them (its own presolve, cuts and warm-started dual simplex)
+     */
+    static String mipSolver = System.getProperty("bacmman.ilp.mipSolver", "SCIP").isEmpty() ? null : System.getProperty("bacmman.ilp.mipSolver", "SCIP");
+
+    /**
+     * Solves a part (compact model without track-level terms, costs rounded as in CP-SAT) with the MIP solver {@link #mipSolver}. The solution, if any, is recorded in selectedNodes / selectedEdges
+     * @return true if it is optimal
+     */
+    boolean solveWithMIP(int[] nodes, boolean[] allowed, double timeLimitSeconds) {
+        List<Integer> edgeIdx = new ArrayList<>();
+        for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
+        long t0 = System.currentTimeMillis();
+        LPModel model = buildLP(nodes, edgeIdx, allowed, mipSolver);
+        if (model == null) {
+            logger.warn("MIP solver {} not available", mipSolver);
+            mipSolver = null;
+            return false;
+        }
+        try {
+            for (com.google.ortools.linearsolver.MPVariable v : model.branchable()) v.setInteger(true);
+            if (timeLimitSeconds > 0) model.lp.setTimeLimit((long) (timeLimitSeconds * 1000));
+            com.google.ortools.linearsolver.MPSolverParameters params = new com.google.ortools.linearsolver.MPSolverParameters();
+            params.setDoubleParam(com.google.ortools.linearsolver.MPSolverParameters.DoubleParam.RELATIVE_MIP_GAP, Math.max(relativeGapLimit, 1e-9));
+            com.google.ortools.linearsolver.MPSolver.ResultStatus status = model.lp.solve(params);
+            boolean optimal = com.google.ortools.linearsolver.MPSolver.ResultStatus.OPTIMAL.equals(status);
+            if (optimal || com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status)) {
+                for (int v : nodes) selectedNodes[v] = model.x.get(v).solutionValue() > 0.5;
+                for (int e : edgeIdx) selectedEdges[e] = model.xe.get(e).solutionValue() > 0.5;
+            }
+            if (verbose || logger.isDebugEnabled()) logger.info("{}: {} objects, {} links: {}, objective {} ({}ms)", mipSolver, nodes.length, edgeIdx.size(), status, optimal || com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status) ? model.lp.objective().value() : Double.NaN, System.currentTimeMillis() - t0);
+            return optimal;
+        } finally {
+            model.delete();
+        }
+    }
+
     /** time limit (s) of the CP-SAT search that provides the first solution of a part whose relaxation is fractional */
     double incumbentTimeLimit = 2;
     long maxBranchAndBoundNodes = 100000;
@@ -158,6 +196,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      */
     void solveFractionalPart(int[] part, int workers, boolean[] allowed, double lowerBound) {
         double tl = timeLimit;
+        if (mipSolver != null && solveWithMIP(part, allowed, tl)) return; // optimal
         double incumbent;
         incumbent = solveRestrictedWithTimeLimit(part, workers, allowed, lowerBound, incumbentTimeLimit);
         if (incumbent <= lowerBound + 0.5 / SCALE) return; // optimal
@@ -252,8 +291,17 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * Linear relaxation of the compact model without track-level terms (costs rounded as in CP-SAT), restricted to the allowed links. The caller must call {@link LPModel#delete()}
      */
     LPModel buildLP(int[] nodes, List<Integer> edgeIdx, boolean[] allowed) {
+        return buildLP(nodes, edgeIdx, allowed, "GLOP");
+    }
+
+    /**
+     * @param solverId OR-Tools linear solver (GLOP: linear relaxation; a MIP solver such as SCIP: variables are continuous, see {@link LPModel#branchable()} to make them integral)
+     * @return model, null if the solver is not available
+     */
+    LPModel buildLP(int[] nodes, List<Integer> edgeIdx, boolean[] allowed, String solverId) {
         LPModel model = new LPModel();
-        com.google.ortools.linearsolver.MPSolver lp = com.google.ortools.linearsolver.MPSolver.createSolver("GLOP");
+        com.google.ortools.linearsolver.MPSolver lp = com.google.ortools.linearsolver.MPSolver.createSolver(solverId);
+        if (lp == null) return null;
         model.lp = lp;
         {
             com.google.ortools.linearsolver.MPObjective o = lp.objective();
