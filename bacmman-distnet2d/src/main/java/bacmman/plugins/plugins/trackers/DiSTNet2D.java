@@ -55,7 +55,7 @@ import java.util.stream.Stream;
 import static bacmman.plugins.plugins.trackers.DiSTNet2D.LINK_MULTIPLICITY.*;
 import static bacmman.processing.track_post_processing.Track.getTrack;
 
-public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
+public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
     public final static Logger logger = LoggerFactory.getLogger(DiSTNet2D.class);
     // prediction
     public enum FRAME_AWARE_MODE {NORMAL, SUCCESSIVE, ZERO}
@@ -168,9 +168,12 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
 
     // misc
     BoundedNumberParameter manualCurationMargin = new BoundedNumberParameter("Margin for manual curation", 0, 50, 0,  null).setHint("Semi-automatic Segmentation / Split requires prediction of EDM, which is performed in a minimal area. This parameter allows to add the margin (in pixel) around the minimal area in other to avoid side effects at prediction.");
-    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
+    FileChooser predictionCache = new FileChooser("Prediction Cache", FileChooser.FileChooserOption.DIRECTORIES_ONLY, true).setHint("Optional directory where the predicted maps are stored (one folder per parent object), and re-opened instead of running the network again when the prediction parameters (this group and <em>Gap Closing</em>) are unchanged: useful to test or optimize segmentation and tracking parameters. Track pre-filters are not checked: empty the directory when they change.");
+    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode, predictionCache).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
     GroupParameter segmentation = new GroupParameter("Segmentation", edmThreshold, minMaxEDM, objectThickness, minObjectSize, centerParameters, mergeCriterion, useGDCMGradientCriterionCond, manualCurationMargin).setEmphasized(true).setHint("Segmentation parameters");
-    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
+    PluginParameter<Linker> linker = new PluginParameter<>("Linking Algorithm", Linker.class, true).setEmphasized(true).setHint("Optional global linking algorithm (e.g. ILPLinker) used instead of the greedy frame-by-frame matching. The links of the whole parent track are chosen at once, using the predictions: <ul><li>link distance: the distance of the greedy matching (0 when the center of an object translated by its predicted displacement falls into the other object, otherwise the distance to its contour), forward and backward combined according to <em>Link Distance</em> (default MIN: a link is possible when one of the objects points to the other, as in the greedy matching; the forward displacement of a dividing cell does not point into both daughters). Distances of the linking algorithm are in pixels: the maximal linking distance plays the role of <em>Link Distance Tolerance</em></li><li>event probabilities: predicted link multiplicity (no link: track start / end; one link; several links: division / merge)</li><li>object quality: maximal predicted EDM value of the object</li></ul>Splits (cell divisions) and merges are allowed as set in the linking algorithm. The maximal gap is limited by <em>Gap Closing</em>. Post-processing is then applied on the whole parent track.<br/>No selection: greedy matching");
+    EnumChoiceParameter<DiSTNet2DLinking.DISTANCE> linkDistance = new EnumChoiceParameter<>("Link Distance", DiSTNet2DLinking.DISTANCE.values(), DiSTNet2DLinking.DISTANCE.MIN).setHint("Only used with a <em>Linking Algorithm</em>: combination of the forward distance (center of the previous object translated by its forward displacement, to the next object) and the backward distance (center of the next object translated by its backward displacement, to the previous object) of a link. When only one is predicted (first / last frame) it is used");
+    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange, linker, linkDistance).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
     Parameter[] parameters = new Parameter[]{prediction, segmentation, tracking};
 
     // for test display
@@ -185,12 +188,80 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
 
     @Override
     public void segmentAndTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
-        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor);
+        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor, true, true);
     }
 
     @Override
     public void track(int objectClassIdx, List<SegmentedObject> parentTrack, TrackLinkEditor editor) {
-        segmentTrack(objectClassIdx, parentTrack, null, null, null, editor);
+        segmentTrack(objectClassIdx, parentTrack, null, null, null, editor, false, true);
+    }
+
+    /**
+     * Segmentation step (predictions + segmentation, no links). With a <em>Prediction Cache</em>, predictions are stored for the tracking step
+     */
+    @Override
+    public void segment(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor, true, false);
+    }
+
+    /**
+     * Tracking step (linking + post-processing) of objects segmented by {@link #segment}. Predictions are re-opened from the <em>Prediction Cache</em> if set, otherwise computed again (without track pre-filters)
+     */
+    @Override
+    public void trackSegmented(int objectClassIdx, List<SegmentedObject> parentTrack, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        segmentTrack(objectClassIdx, parentTrack, null, null, factory, editor, false, true);
+    }
+
+    public DiSTNet2D setLinker(Linker linker) {
+        this.linker.setPlugin(linker);
+        return this;
+    }
+
+    DiSTNet2DPredictionCache getPredictionCache(List<SegmentedObject> parentTrack, DiskBackedImageManager dbim) {
+        String dir = predictionCache.getFirstSelectedFilePath();
+        if (dir == null || dir.isEmpty() || dbim == null) return null;
+        java.nio.file.Path root = java.nio.file.Paths.get(dir);
+        StringBuilder key = new StringBuilder();
+        for (Parameter p : prediction.getChildren()) if (p != predictionCache) key.append(p.getName()).append('=').append(p.toJSONEntry()).append(';');
+        key.append("Gap Closing=").append(nGaps.getIntValue());
+        return new DiSTNet2DPredictionCache(root, DiSTNet2DPredictionCache.key(key.toString()), nGaps.getIntValue(), dbim);
+    }
+
+    /**
+     * Global linking of the objects of the parent track with {@param linker} (see {@link DiSTNet2DLinking}). Objects discarded by the linker are removed
+     * @param linkMultiplicityMapContainer receives the predicted link multiplicity, forward and backward
+     * @return links that could not be set in the objects (complex links)
+     */
+    protected Set<UnaryPair<SegmentedObject>> linkGlobally(int objectClassIdx, List<SegmentedObject> parentTrack, PredictionResults prediction, Linker linker, SegmentedObjectFactory factory, TrackLinkEditor editor, Map<SegmentedObject, LinkMultiplicity>[] linkMultiplicityMapContainer) {
+        long t0 = System.currentTimeMillis();
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
+        bacmman.processing.linking.LinkingProblem<SegmentedObject> problem = linking.problem(linker, objectClassIdx, parentTrack);
+        Linker.LinkingResult<SegmentedObject> res = linker.link(problem);
+        int removed = 0;
+        for (SegmentedObject p : parentTrack) {
+            List<SegmentedObject> toRemove = p.getChildren(objectClassIdx).filter(o -> !res.isSelected(o)).collect(Collectors.toList());
+            if (!toRemove.isEmpty()) {
+                factory.removeFromParent(toRemove.toArray(new SegmentedObject[0]));
+                factory.relabelChildren(p);
+                removed += toRemove.size();
+            }
+        }
+        Map<Integer, List<SegmentedObject>> objectsF = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        Set<UnaryPair<SegmentedObject>> addLinks = res.graph.setTrackLinks(objectsF, editor, true, true, true);
+        Map<SegmentedObject, LinkMultiplicity> lmFW = new HashMap<>(), lmBW = new HashMap<>();
+        Function<double[], LinkMultiplicity> toLM = p -> {
+            if (p == null) return new LinkMultiplicity(NULL, 1);
+            if (p[0] >= p[1] && p[0] >= p[2]) return new LinkMultiplicity(SINGLE, p[0]);
+            return p[2] >= p[1] ? new LinkMultiplicity(NULL, p[2]) : new LinkMultiplicity(MULTIPLE, p[1]);
+        };
+        objectsF.values().forEach(l -> l.forEach(o -> {
+            lmFW.put(o, toLM.apply(linking.linkMultiplicity(o, true)));
+            lmBW.put(o, toLM.apply(linking.linkMultiplicity(o, false)));
+        }));
+        linkMultiplicityMapContainer[0] = lmFW;
+        linkMultiplicityMapContainer[1] = lmBW;
+        logger.debug("DiSTNet2D global linking ({}): {} objects, {} removed, {} links, {}ms", linker.getClass().getSimpleName(), problem.getMapper().graphObjects().size(), removed, res.graph.edgeCount(), System.currentTimeMillis() - t0);
+        return addLinks;
     }
     public static class InputImages {
         Map<Integer, Image> mainChannel;
@@ -350,7 +421,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         return additionalInputLabels.getActivatedChildren().stream().mapToInt(IndexChoiceParameter::getSelectedIndex).toArray();
     }
 
-    public void segmentTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+    public void segmentTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor, boolean doSegment, boolean doTrack) {
         if (parentTrack.isEmpty()) return;
         DiskBackedImageManager imageManager = Core.getDiskBackedManager(parentTrack.get(0));
         Consumer<Image> detach = im -> {
@@ -361,8 +432,10 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         };
         boolean testMode = stores != null;
         if (testMode) dlResizeAndScale.setScaleLogger( Core::userLog );
-        boolean segment = factory != null;
+        boolean segment = doSegment && factory != null;
         if (factory==null) factory = getFactory(objectClassIdx); // in case called from track only method -> for post-processing
+        Linker globalLinker = doTrack && linker.isOnePluginSet() ? linker.instantiatePlugin() : null;
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, imageManager);
         PredictionResults predictions = null;
         TRACK_POST_PROCESSING_WINDOW_MODE ppMode = trackPPRange.getSelectedEnum();
         // progress in frames: track pre-filters, prediction + segmentation + tracking of each frame, + post-processing of the whole track
@@ -402,7 +475,17 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             int windowSize = maxIdx - i;
             progress.setMessage("DiSTNet2D: preparing inputs for " + windowFrames);
             inputImages.ensureSubTrack(parentTrack.subList(i, effectiveMaxIdxIncl+1)); // computes all needed EDM / GCDM input maps in parallel if any
-            predictions = predict(inputImages, sortedFrames, subParentTrack, predictions, null, progress); // actually appends to prevPrediction
+            if (cache != null && cache.contains(subParentTrack)) {
+                try {
+                    predictions = cache.load(subParentTrack, predictions);
+                } catch (IOException e) {
+                    throw new RuntimeException("Error reading DiSTNet2D prediction cache", e);
+                }
+                progress.increment(windowSize);
+            } else {
+                predictions = predict(inputImages, sortedFrames, subParentTrack, predictions, null, progress); // actually appends to prevPrediction
+                if (cache != null) cache.save(predictions, subParentTrack);
+            }
             assigner.setPrediction(predictions);
             if (segment) {
                 progress.setMessage("DiSTNet2D: segmenting " + windowFrames);
@@ -413,16 +496,18 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             progress.setMessage("DiSTNet2D: tracking " + windowFrames);
             int nGaps = this.nGaps.getIntValue();
             if (i>0) subParentTrack = parentTrack.subList(i-1, maxIdx); // add last frame of previous window for tracking (in order to have overlap)
-            logger.debug("Tracking window: [{}; {}]", subParentTrack.get(0).getFrame(), subParentTrack.get(subParentTrack.size()-1).getFrame());
-            Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null);
-            if (lwFW==null) lwFW = linkMultiplicityMapContainer[0];
-            else lwFW.putAll(linkMultiplicityMapContainer[0]);
-            if (lmBW==null) lmBW = linkMultiplicityMapContainer[1];
-            else lmBW.putAll(linkMultiplicityMapContainer[1]);
-            logger.debug("additional links detected: {}", additionalLinks);
-            allAdditionalLinks.addAll(additionalLinks);
-            for (int gap = 1; gap<=nGaps; ++gap) {
-                track(objectClassIdx, subParentTrack, predictions, gap, editor, linkMultiplicityMapContainer, additionalLinks);
+            if (doTrack && globalLinker == null) { // greedy matching per window. Global linking is done on the whole parent track after the loop
+                logger.debug("Tracking window: [{}; {}]", subParentTrack.get(0).getFrame(), subParentTrack.get(subParentTrack.size() - 1).getFrame());
+                Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null);
+                if (lwFW == null) lwFW = linkMultiplicityMapContainer[0];
+                else lwFW.putAll(linkMultiplicityMapContainer[0]);
+                if (lmBW == null) lmBW = linkMultiplicityMapContainer[1];
+                else lmBW.putAll(linkMultiplicityMapContainer[1]);
+                logger.debug("additional links detected: {}", additionalLinks);
+                allAdditionalLinks.addAll(additionalLinks);
+                for (int gap = 1; gap <= nGaps; ++gap) {
+                    track(objectClassIdx, subParentTrack, predictions, gap, editor, linkMultiplicityMapContainer, additionalLinks);
+                }
             }
             progress.increment(windowSize);
             // clear images / voxels / masks to free-memory and leave the last item for next prediction
@@ -440,7 +525,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                 if (last || p.getFrame()<nextMinFrame) p.flushImages(true, trackPreFilters==null || trackPreFilters.isEmpty());
             }
             System.gc();
-            switch (ppMode) {
+            if (doTrack && globalLinker == null) switch (ppMode) {
                 case PER_SEGMENT: {
                     progress.setMessage("DiSTNet2D: post-processing tracks of " + windowFrames);
                     postFilterTracking(objectClassIdx, subParentTrack, false, allAdditionalLinks, predictions, lwFW, lmBW, assigner, editor, factory);
@@ -469,7 +554,13 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                 }
             }
         }
-        if (TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode)) {
+        if (globalLinker != null && predictions != null) {
+            progress.setMessage("DiSTNet2D: global linking");
+            allAdditionalLinks.addAll(linkGlobally(objectClassIdx, parentTrack, predictions, globalLinker, factory, editor, linkMultiplicityMapContainer));
+            lwFW = linkMultiplicityMapContainer[0];
+            lmBW = linkMultiplicityMapContainer[1];
+        }
+        if (doTrack && (globalLinker != null || TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode))) {
             progress.setMessage("DiSTNet2D: post-processing tracks");
             postFilterTracking(objectClassIdx, parentTrack, true, allAdditionalLinks, predictions, lwFW, lmBW, assigner, editor, factory);
             progress.increment(nFrames);
@@ -493,10 +584,10 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             }
         }
         progress.setMessage("DiSTNet2D: finalizing links");
-        fixLinks(objectClassIdx, parentTrack, editor);
+        if (doTrack) fixLinks(objectClassIdx, parentTrack, editor);
         if (!testMode) parentTrack.forEach(factory::relabelChildren);
-        setTrackingAttributes(objectClassIdx, parentTrack, lwFW, lmBW);
-        if (!testMode) imageManager.clear(true);
+        if (doTrack) setTrackingAttributes(objectClassIdx, parentTrack, lwFW, lmBW);
+        if (!testMode && cache == null) imageManager.clear(true); // with a cache, predictions were detached above; the manager may be used by other parent tracks processed concurrently
     }
 
 
@@ -642,6 +733,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         if (postFilters != null) postFilters.filter(pop, objectClassIdx, parent);
         pop.getRegions().forEach(r -> { // set centers & save memory // absolute offset
             r.setCenter(Medoid.computeMedoid(r));
+            r.setQuality(BasicMeasurements.getMaxValue(r, edmI)); // quality: maximal EDM value (see Min Max EDM Threshold), used by global linking
             r.freeMemory();
         });
         return pop;
@@ -2547,7 +2639,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         }
     }
 
-    private static class PredictionResults {
+    static class PredictionResults {
         Map<SegmentedObject, Image> edm, gcdm;
         Map<SegmentedObject, Image[]> cat;
         Map<SegmentedObject, Image> lastCat;

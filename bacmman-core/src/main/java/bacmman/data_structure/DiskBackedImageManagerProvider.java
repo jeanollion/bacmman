@@ -75,8 +75,12 @@ public class DiskBackedImageManagerProvider {
         }
     }
 
+    /** system property: directory of temporary files, instead of a "tmp" folder inside the dataset (e.g. datasets opened read-only by benchmarks) */
+    public static final String TMP_DIR_PROPERTY = "bacmman.tmpDir";
+
     public static String getTempDirectory(Path parent, boolean createIfNotExisting) {
-        Path tmp = parent.resolve("tmp");
+        String root = System.getProperty(TMP_DIR_PROPERTY);
+        Path tmp = root == null || root.isEmpty() ? parent.resolve("tmp") : Paths.get(root).resolve(parent.toAbsolutePath().normalize().toString().replaceAll("[^A-Za-z0-9._-]", "_")).resolve("tmp");
         if (!Files.exists(tmp)) {
             if (createIfNotExisting) {
                 try {

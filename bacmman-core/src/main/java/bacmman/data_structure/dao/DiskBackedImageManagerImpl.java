@@ -3,6 +3,7 @@ package bacmman.data_structure.dao;
 import bacmman.image.DiskBackedImage;
 import bacmman.image.Image;
 import bacmman.image.PrimitiveType;
+import bacmman.image.SimpleDiskBackedImage;
 import bacmman.image.TiledDiskBackedImage;
 import bacmman.utils.Utils;
 import org.slf4j.Logger;
@@ -34,6 +35,8 @@ public class DiskBackedImageManagerImpl implements DiskBackedImageManager {
     final AtomicBoolean freeing = new AtomicBoolean(false);
     final String directory;
     final Thread shutdownHook;
+    /** files of persistent images: never deleted by this manager (see {@link #createPersistentDiskBackedImage}) */
+    final Set<File> persistentFiles = ConcurrentHashMap.newKeySet();
 
     public DiskBackedImageManagerImpl(String directory) {
         this.directory = directory;
@@ -219,6 +222,69 @@ public class DiskBackedImageManagerImpl implements DiskBackedImageManager {
         return res;
     }
 
+    @Override
+    public <I extends Image<I>> DiskBackedImage<I> createPersistentDiskBackedImage(I image, File file) throws IOException {
+        if (image instanceof DiskBackedImage) image = ((DiskBackedImage<I>) image).getImage();
+        if (image == null) throw new IllegalArgumentException("Null image");
+        File header = headerFile(file);
+        if (!file.exists() || !header.exists()) {
+            File dir = file.getAbsoluteFile().getParentFile();
+            if (dir != null) Files.createDirectories(dir.toPath());
+            File tmp = new File(file.getPath() + ".tmp");
+            write(tmp, image);
+            Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.write(header.toPath(), header(image).getBytes(java.nio.charset.StandardCharsets.UTF_8)); // header last: its presence means the image is complete
+        }
+        return registerPersistent(new SimpleDiskBackedImage<>(image, this, false), file);
+    }
+
+    @Override
+    public DiskBackedImage openPersistentDiskBackedImage(File file) throws IOException {
+        File header = headerFile(file);
+        if (!file.exists() || !header.exists()) return null;
+        Image image = fromHeader(new String(Files.readAllBytes(header.toPath()), java.nio.charset.StandardCharsets.UTF_8).trim());
+        return registerPersistent(new SimpleDiskBackedImage<>(image, this, false), file); // content read on first access
+    }
+
+    <I extends Image<I>> DiskBackedImage<I> registerPersistent(SimpleDiskBackedImage<I> res, File file) throws IOException {
+        persistentFiles.add(file);
+        files.put(res, file);
+        res.setModified(false);
+        synchronized (queue) {
+            if (clearRequested) throw new IllegalStateException("Manager is being cleared");
+            queue.add(res);
+        }
+        res.freeMemory(false);
+        return res;
+    }
+
+    static File headerFile(File file) {
+        return new File(file.getPath() + ".hdr");
+    }
+
+    /**
+     * @return type, scale of scaled types, bounds and calibration of {@param image}: one line, space-separated
+     */
+    static String header(Image image) {
+        double scale = image instanceof bacmman.image.ImageFloat8Scale ? ((bacmman.image.ImageFloat8Scale) image).getScale() : (image instanceof bacmman.image.ImageFloatU8Scale ? ((bacmman.image.ImageFloatU8Scale) image).getScale() : Double.NaN);
+        return String.join(" ", image.getClass().getName(), String.valueOf(scale), String.valueOf(image.xMin()), String.valueOf(image.xMax()), String.valueOf(image.yMin()), String.valueOf(image.yMax()), String.valueOf(image.zMin()), String.valueOf(image.zMax()), String.valueOf(image.getScaleXY()), String.valueOf(image.getScaleZ()), image.getName().replace(' ', '_'));
+    }
+
+    static Image fromHeader(String header) throws IOException {
+        String[] h = header.split(" ");
+        bacmman.image.SimpleImageProperties props = new bacmman.image.SimpleImageProperties(h.length > 10 ? h[10] : "", new bacmman.image.SimpleBoundingBox(Integer.parseInt(h[2]), Integer.parseInt(h[3]), Integer.parseInt(h[4]), Integer.parseInt(h[5]), Integer.parseInt(h[6]), Integer.parseInt(h[7])), Double.parseDouble(h[8]), Double.parseDouble(h[9]));
+        String name = props.getName();
+        double scale = Double.parseDouble(h[1]);
+        try {
+            Class<?> c = Class.forName(h[0]);
+            if (c.equals(bacmman.image.ImageFloat8Scale.class)) return new bacmman.image.ImageFloat8Scale(name, props, scale);
+            if (c.equals(bacmman.image.ImageFloatU8Scale.class)) return new bacmman.image.ImageFloatU8Scale(name, props, scale);
+            return (Image) c.getConstructor(String.class, bacmman.image.ImageProperties.class).newInstance(name, props);
+        } catch (ReflectiveOperationException e) {
+            throw new IOException("Cannot create image of type " + h[0], e);
+        }
+    }
+
     public static File getDefaultTempDir() throws IOException {
         File dummyFile = File.createTempFile("tmp", ".bmimage");
         File tempDir = dummyFile.getParentFile();
@@ -247,7 +313,7 @@ public class DiskBackedImageManagerImpl implements DiskBackedImageManager {
         }
         image.detach();
         if (freeMemory) try {image.freeMemory(false);} catch (IOException ignored) { } // image not stored so no IOException should be thrown here
-        if (toRemove != null) toRemove.forEach(File::delete);
+        if (toRemove != null) toRemove.stream().filter(f -> !persistentFiles.contains(f)).forEach(File::delete);
         return rem;
     }
 
@@ -273,7 +339,7 @@ public class DiskBackedImageManagerImpl implements DiskBackedImageManager {
             }
             for (DiskBackedImage im : copy) {
                 File f = files.remove(im);
-                if (f != null) f.delete();
+                if (f != null && !persistentFiles.contains(f)) f.delete();
                 im.detach();
             }
         } finally {

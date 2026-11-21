@@ -280,3 +280,22 @@ Upper bound given the segmentation (`OracleBound`: candidates matching a curated
 About 72 % of the remaining error of the best pipeline (12,863.5) comes from spots never segmented; the minimal spot quality does not change the bound. A more permissive segmentation lowers the bound a lot, but the recovered spots are faint (≈ 5 % of the new candidates are curated on fluo151127), so they can only be kept through track context.
 
 Curated tracks (`CuratedLinkStats`): no splits or merges; 11 % of curated links cross gaps (mostly 1 frame: the annotator skipped frames where the spot is not visible); about 8 spots per track.
+
+## DiSTNet2D: global linking from the network predictions (bacteria, mother machine)
+
+### Method
+
+DiSTNet2D predicts, per pixel and for each frame pair (and gap): EDM / GCDM (segmentation), backward and forward displacement, and link multiplicity (no link / one link / several links), backward and forward. Its tracking is greedy, frame by frame (`assignV2`): objects whose translated centers point to each other are linked first, then one-way links in a fixed order of link-multiplicity cases, then optional greedy post-processing (`SOLVE_SPLIT_MERGE`: removes split / merge events by merging or splitting objects).
+
+Global linking (`DiSTNet2D` → *Linking Algorithm*, any `Linker` plugin, e.g. `ILPLinker`; no selection = greedy) builds one `LinkingProblem` for the whole parent track from the same predictions (`DiSTNet2DLinking`):
+- **Link distance = the greedy matching criterion**, made continuous: the center of an object translated by its predicted displacement (median over the object, parent offsets as in `assignV2`) gives distance 0 if it falls into the other object, otherwise its distance to the contour of the other object (the *Link Distance Tolerance* test of the greedy matching). Computed forward (source → target) and backward (target → source), combined by *Link Distance* (MEAN / MIN / MAX; one direction only at the first / last frame). The linker's maximal linking distance plays the role of the tolerance (pixels).
+- **Event probabilities** (`EventProbabilityProvider`): predicted link multiplicity (median over the object, as in DiSTNet2D): no link backward / forward → track start / end, one link at gap g → continuation, several links forward → division (split), backward → merge. Costs `−w·log p` (*Event Probability Weight*).
+- **Object quality** = maximal predicted EDM value of the object (the segmentation criterion of *Min Max EDM Threshold*), calibrated on curated candidates as for spots (`QualityCalibration`, ObjectReward PROBABILITY with the missed / false cost ratio of the AOGM weights).
+- Splits / merges as set in the linker (*Allow splitting* for dividing cells), maximal gap limited by the predicted gaps (*Gap Closing*); objects discarded by the linker are removed; post-processing (if configured) runs on the whole parent track after global linking.
+
+Infrastructure:
+- `DiSTNet2D` implements `TrackerSegmenterSteps` (segmentation and tracking as separate steps, for `ProcessingOptimizer`).
+- *Prediction Cache* (DiSTNet2D, Prediction group): predicted maps stored once per parent object as persistent disk-backed images (`DiskBackedImageManager.createPersistentDiskBackedImage` / `openPersistentDiskBackedImage`: written once, never deleted by detach / clear), keyed by a hash of the prediction parameters and *Gap Closing*; later runs re-open them instead of running the network (segmentation / tracking tests and optimizations). Track pre-filters are not part of the key.
+- `CuratedTracks.fromSelections`: curated objects of one class (bacteria in microchannels) evaluated against another processed class whose parent class differs (bacteria in the extended microchannel crops the network was trained on), compared in absolute coordinates.
+- `bacmman.tmpDir` system property: temporary disk-backed files outside the dataset (datasets opened read-only).
+- Benchmark: `DiSTNet2DLinkingBenchmark` (bacmman-ilp tests).

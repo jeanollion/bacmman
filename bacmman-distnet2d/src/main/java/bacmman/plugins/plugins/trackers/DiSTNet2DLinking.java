@@ -1,0 +1,194 @@
+package bacmman.plugins.plugins.trackers;
+
+import bacmman.data_structure.SegmentedObject;
+import bacmman.data_structure.SegmentedObjectUtils;
+import bacmman.data_structure.Voxel;
+import bacmman.image.BoundingBox;
+import bacmman.image.Image;
+import bacmman.image.ImageFormula;
+import bacmman.image.Offset;
+import bacmman.measurement.BasicMeasurements;
+import bacmman.plugins.Linker;
+import bacmman.processing.linking.EventProbabilityProvider;
+import bacmman.processing.linking.LinkingProblem;
+import bacmman.processing.matching.GraphObjectMapper;
+import bacmman.utils.geom.Point;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Global linking of the objects of a parent track by a {@link Linker} (e.g. ILPLinker), from the maps predicted by {@link DiSTNet2D}:
+ * <ul>
+ *     <li>link distance: the distance used by the greedy matching of DiSTNet2D. The center of an object translated by its predicted displacement (median over the object) falls into the linked object: distance 0, otherwise distance to the contour of the linked object. It is computed in both directions (the source translated by its forward displacement, the target translated by its backward displacement) and combined (see {@link DISTANCE})</li>
+ *     <li>event probabilities: predicted link multiplicity (median over the object) before and after each object: no link (track start / end), one link (at each gap), several links (division / merge)</li>
+ *     <li>quality: maximal predicted EDM value in the object (the segmentation criterion of <em>Min Max EDM Threshold</em>)</li>
+ * </ul>
+ */
+class DiSTNet2DLinking {
+    /** how the forward and backward distances of a link are combined. When only one direction is predicted (first / last frame), it is used */
+    enum DISTANCE {MEAN, MIN, MAX}
+    final DiSTNet2D.PredictionResults pred;
+    final int nGaps;
+    final DISTANCE mode;
+    final Map<SegmentedObject, double[]> displacement = new ConcurrentHashMap<>(); // per gap: dxBW, dyBW, dzBW, dxFW, dyFW, dzFW
+    final Map<SegmentedObject, double[]> probabilities = new ConcurrentHashMap<>(); // per gap: single BW, multiple BW, null BW, single FW, multiple FW, null FW
+    final Map<SegmentedObject, Set<Voxel>> contour = new ConcurrentHashMap<>();
+    double maxDistance = Double.POSITIVE_INFINITY;
+
+    DiSTNet2DLinking(DiSTNet2D.PredictionResults pred, int nGaps, DISTANCE mode) {
+        this.pred = pred;
+        this.nGaps = nGaps;
+        this.mode = mode;
+    }
+
+    static double median(SegmentedObject o, Map<SegmentedObject, Image>[] maps, int gap) {
+        if (maps == null || maps[gap] == null) return Double.NaN;
+        Image im = maps[gap].get(o.getParent());
+        if (im == null) return Double.NaN;
+        return BasicMeasurements.getQuantileValue(o.getRegion(), im, 0.5)[0];
+    }
+
+    double[] displacement(SegmentedObject o) {
+        return displacement.computeIfAbsent(o, oo -> {
+            double[] res = new double[6 * (nGaps + 1)];
+            for (int g = 0; g <= nGaps; ++g) {
+                res[6 * g] = median(oo, pred.dxBW, g);
+                res[6 * g + 1] = median(oo, pred.dyBW, g);
+                res[6 * g + 2] = pred.is3D ? median(oo, pred.dzBW, g) : Double.NaN;
+                res[6 * g + 3] = median(oo, pred.dxFW, g);
+                res[6 * g + 4] = median(oo, pred.dyFW, g);
+                res[6 * g + 5] = pred.is3D ? median(oo, pred.dzFW, g) : Double.NaN;
+            }
+            return res;
+        });
+    }
+
+    /**
+     * Link-multiplicity probabilities, computed as in {@link DiSTNet2D} (medians of the single = 1 - multiple - null, multiple and null maps)
+     */
+    double[] probabilities(SegmentedObject o) {
+        return probabilities.computeIfAbsent(o, oo -> {
+            double[] res = new double[6 * (nGaps + 1)];
+            Arrays.fill(res, Double.NaN);
+            SegmentedObject p = oo.getParent();
+            for (int g = 0; g <= nGaps; ++g) {
+                for (int dir = 0; dir < 2; ++dir) {
+                    Map<SegmentedObject, Image>[] mul = dir == 0 ? pred.multipleLinkBW : pred.multipleLinkFW;
+                    Map<SegmentedObject, Image>[] nul = dir == 0 ? pred.noLinkBW : pred.noLinkFW;
+                    if (mul[g] == null || nul[g] == null) continue;
+                    Image m = mul[g].get(p), n = nul[g].get(p);
+                    if (m == null || n == null) continue;
+                    Image single = new ImageFormula(values -> 1 - values[0] - values[1], m, n);
+                    res[6 * g + 3 * dir] = BasicMeasurements.getQuantileValue(oo.getRegion(), single, 0.5)[0];
+                    res[6 * g + 3 * dir + 1] = BasicMeasurements.getQuantileValue(oo.getRegion(), m, 0.5)[0];
+                    res[6 * g + 3 * dir + 2] = BasicMeasurements.getQuantileValue(oo.getRegion(), n, 0.5)[0];
+                }
+            }
+            return res;
+        });
+    }
+
+    /**
+     * @return probabilities [single, multiple, null] of links of {@param o} at gap 0 in the given direction, null if not predicted
+     */
+    double[] linkMultiplicity(SegmentedObject o, boolean forward) {
+        double[] p = probabilities(o);
+        int off = forward ? 3 : 0;
+        if (Double.isNaN(p[off])) return null;
+        return new double[]{p[off], p[off + 1], p[off + 2]};
+    }
+
+    /**
+     * Distance used by the greedy matching of {@link DiSTNet2D}: 0 if {@param center} falls into {@param target}, otherwise distance to the contour of {@param target}. +∞ if it is farther than the maximal distance
+     */
+    double pointingDistance(Point center, SegmentedObject target) {
+        if (center == null) return Double.NaN;
+        boolean is3D = center.numDimensions() > 2 && !Double.isNaN(center.get(2));
+        BoundingBox bds = target.getBounds();
+        if (DiSTNet2D.isIncluded(center, bds, is3D) && target.getRegion().contains(center)) return 0;
+        int tol = Double.isFinite(maxDistance) ? (int) Math.ceil(maxDistance) : Integer.MAX_VALUE / 4;
+        if (!DiSTNet2D.isIncludedWithTolerance(center, bds, tol, is3D)) return Double.POSITIVE_INFINITY;
+        double min = Double.POSITIVE_INFINITY;
+        for (Voxel v : contour.computeIfAbsent(target, t -> t.getRegion().getContour())) {
+            double d2 = center.distSq((Offset) v);
+            if (d2 < min) min = d2;
+        }
+        return Math.sqrt(min);
+    }
+
+    /**
+     * @return square distance of a link from {@param source} to a later object {@param target} (combination of the forward and backward distances), +∞ if no displacement is predicted at this frame difference
+     */
+    double squareDistance(SegmentedObject source, SegmentedObject target) {
+        int gap = target.getFrame() - source.getFrame() - 1;
+        if (gap < 0 || gap > nGaps) return Double.POSITIVE_INFINITY;
+        double[] ds = displacement(source), dt = displacement(target);
+        Offset transFW = target.getParent().getBounds().duplicate().translate(source.getParent().getBounds().duplicate().reverseOffset());
+        Offset transBW = source.getParent().getBounds().duplicate().translate(target.getParent().getBounds().duplicate().reverseOffset());
+        Point cFW = DiSTNet2D.getTranslatedCenter(source, ds[6 * gap + 3], ds[6 * gap + 4], ds[6 * gap + 5], transFW);
+        Point cBW = DiSTNet2D.getTranslatedCenter(target, dt[6 * gap], dt[6 * gap + 1], dt[6 * gap + 2], transBW);
+        double dFW = pointingDistance(cFW, target), dBW = pointingDistance(cBW, source);
+        double d;
+        if (Double.isNaN(dFW) && Double.isNaN(dBW)) return Double.POSITIVE_INFINITY;
+        else if (Double.isNaN(dFW)) d = dBW;
+        else if (Double.isNaN(dBW)) d = dFW;
+        else {
+            switch (mode) {
+                case MIN: d = Math.min(dFW, dBW); break;
+                case MAX: d = Math.max(dFW, dBW); break;
+                case MEAN:
+                default: d = (dFW + dBW) / 2;
+            }
+        }
+        return d * d;
+    }
+
+    EventProbabilityProvider<SegmentedObject> eventProbabilities() {
+        return new EventProbabilityProvider<SegmentedObject>() {
+            @Override
+            public double probability(SegmentedObject object, boolean forward, EVENT event, int frameDiff) {
+                double[] p = probabilities(object);
+                int off = forward ? 3 : 0;
+                switch (event) {
+                    case NONE: return p[off + 2];
+                    case MULTIPLE: return p[off + 1];
+                    case SINGLE:
+                    default:
+                        int gap = frameDiff - 1;
+                        if (gap < 0 || gap > nGaps) return Double.NaN;
+                        return p[6 * gap + off];
+                }
+            }
+
+            @Override
+            public int maxFrameDiff() {
+                return nGaps + 1;
+            }
+        };
+    }
+
+    double quality(SegmentedObject o) {
+        double rq = o.getRegion().getQuality();
+        if (Double.isFinite(rq)) return rq; // set at segmentation
+        Image edm = pred.edm == null ? null : pred.edm.get(o.getParent());
+        if (edm == null) return 0;
+        double q = BasicMeasurements.getMaxValue(o.getRegion(), edm);
+        return Double.isNaN(q) ? 0 : q;
+    }
+
+    /**
+     * @return linking problem of the objects of {@param parentTrack}, configured by {@param linker} (distances in pixels, splits / merges, maximal gap limited by the predicted gaps)
+     */
+    LinkingProblem<SegmentedObject> problem(Linker linker, int objectClassIdx, List<SegmentedObject> parentTrack) {
+        GraphObjectMapper.SegmentedObjectMapper mapper = new GraphObjectMapper.SegmentedObjectMapper();
+        SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), objectClassIdx).forEach(o -> mapper.add(o.getRegion(), o));
+        LinkingProblem<SegmentedObject> problem = new LinkingProblem<>(mapper, this::squareDistance).setDistanceUnit(1);
+        linker.configure(problem);
+        if (problem.getMaxGap() > nGaps) problem.setGaps(nGaps, problem.getMaxDistanceGap());
+        maxDistance = Math.max(problem.getMaxDistance(), Math.max(problem.getMaxDistanceGap(), problem.getSplitMergeDistance()));
+        problem.setEventProbabilities(eventProbabilities());
+        problem.setQuality(this::quality, Double.NEGATIVE_INFINITY, problem.getQualityThreshold());
+        return problem;
+    }
+}
