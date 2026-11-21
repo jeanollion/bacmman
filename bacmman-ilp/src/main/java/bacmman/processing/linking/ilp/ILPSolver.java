@@ -157,9 +157,9 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
 
     /**
      * Solves a part (compact model without track-level terms, costs rounded as in CP-SAT) with the MIP solver {@link #mipSolver}. The solution, if any, is recorded in selectedNodes / selectedEdges
-     * @return true if it is optimal
+     * @return 2 if the recorded solution is optimal, 1 if a (non-proven) solution is recorded, 0 if none
      */
-    boolean solveWithMIP(int[] nodes, boolean[] allowed, double timeLimitSeconds) {
+    int solveWithMIP(int[] nodes, boolean[] allowed, double timeLimitSeconds) {
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
         long t0 = System.currentTimeMillis();
@@ -167,7 +167,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         if (model == null) {
             logger.warn("MIP solver {} not available", mipSolver);
             mipSolver = null;
-            return false;
+            return 0;
         }
         try {
             for (com.google.ortools.linearsolver.MPVariable v : model.branchable()) v.setInteger(true);
@@ -181,7 +181,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 for (int e : edgeIdx) selectedEdges[e] = model.xe.get(e).solutionValue() > 0.5;
             }
             if (verbose || logger.isDebugEnabled()) logger.info("{}: {} objects, {} links: {}, objective {} ({}ms)", mipSolver, nodes.length, edgeIdx.size(), status, optimal || com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status) ? model.lp.objective().value() : Double.NaN, System.currentTimeMillis() - t0);
-            return optimal;
+            return optimal ? 2 : (com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status) ? 1 : 0);
         } finally {
             model.delete();
         }
@@ -196,15 +196,51 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      */
     void solveFractionalPart(int[] part, int workers, boolean[] allowed, double lowerBound) {
         double tl = timeLimit;
-        if (mipSolver != null && solveWithMIP(part, allowed, tl)) return; // optimal
-        double incumbent;
-        incumbent = solveRestrictedWithTimeLimit(part, workers, allowed, lowerBound, incumbentTimeLimit);
-        if (incumbent <= lowerBound + 0.5 / SCALE) return; // optimal
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : part) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
-        double incEval = Double.isNaN(incumbent) ? Double.POSITIVE_INFINITY : evaluate(part, edgeIdx);
-        boolean complete = branchAndBound(part, allowed, incEval, maxBranchAndBoundNodes, tl);
-        if (!complete) solveRestricted(part, workers, allowed, lowerBound); // fall back on CP-SAT
+        int mip = mipSolver == null ? 0 : solveWithMIP(part, allowed, tl);
+        if (mip == 2) return; // optimal
+        // best solution found so far (a later step that fails or finds a worse solution does not replace it)
+        boolean[][] best = mip == 1 ? saveSelection(part, edgeIdx) : null;
+        double bestValue = mip == 1 ? evaluate(part, edgeIdx) : Double.POSITIVE_INFINITY;
+        double incumbent = solveRestrictedWithTimeLimit(part, workers, allowed, lowerBound, incumbentTimeLimit);
+        if (!Double.isNaN(incumbent)) {
+            double v = evaluate(part, edgeIdx);
+            if (v <= lowerBound + 0.5 / SCALE) return; // optimal
+            if (v < bestValue) {
+                bestValue = v;
+                best = saveSelection(part, edgeIdx);
+            }
+        }
+        if (best != null) restoreSelection(part, edgeIdx, best);
+        boolean complete = branchAndBound(part, allowed, bestValue, maxBranchAndBoundNodes, tl); // records only better solutions
+        if (complete) return;
+        if (best != null) {
+            bestValue = evaluate(part, edgeIdx);
+            best = saveSelection(part, edgeIdx);
+        }
+        try {
+            solveRestricted(part, workers, allowed, lowerBound); // fall back on CP-SAT
+            if (best != null && evaluate(part, edgeIdx) > bestValue) restoreSelection(part, edgeIdx, best);
+        } catch (RuntimeException e) {
+            if (best == null) throw e;
+            restoreSelection(part, edgeIdx, best);
+            logger.warn("component of {} objects: CP-SAT found no solution within the time limit, best solution of the MIP solver / branch-and-bound kept (cost {}, lower bound {})", part.length, bestValue, lowerBound);
+        }
+    }
+
+    boolean[][] saveSelection(int[] nodes, List<Integer> edgeIdx) {
+        boolean[][] res = new boolean[2][];
+        res[0] = new boolean[nodes.length];
+        for (int i = 0; i < nodes.length; ++i) res[0][i] = selectedNodes[nodes[i]];
+        res[1] = new boolean[edgeIdx.size()];
+        for (int i = 0; i < edgeIdx.size(); ++i) res[1][i] = selectedEdges[edgeIdx.get(i)];
+        return res;
+    }
+
+    void restoreSelection(int[] nodes, List<Integer> edgeIdx, boolean[][] sel) {
+        for (int i = 0; i < nodes.length; ++i) selectedNodes[nodes[i]] = sel[0][i];
+        for (int i = 0; i < edgeIdx.size(); ++i) selectedEdges[edgeIdx.get(i)] = sel[1][i];
     }
 
     /**

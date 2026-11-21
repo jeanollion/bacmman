@@ -299,3 +299,75 @@ Infrastructure:
 - `CuratedTracks.fromSelections`: curated objects of one class (bacteria in microchannels) evaluated against another processed class whose parent class differs (bacteria in the extended microchannel crops the network was trained on), compared in absolute coordinates.
 - `bacmman.tmpDir` system property: temporary disk-backed files outside the dataset (datasets opened read-only).
 - Benchmark: `DiSTNet2DLinkingBenchmark` (bacmman-ilp tests).
+
+### Results: curated nuclei (`Silberzan/CuratedNuclei_ILP`, positions #1 and #2)
+
+Setup: class 0 *Nuclei*, its own DiSTNet2D configuration (model `dn_nuc_2cat_tema_fw5d4f192`, input window 5 + next, 2 additional input channels, link distance tolerance 10 px, no gap, post-processing SOLVE_SPLIT_MERGE with max track length 10). *DefaultEngine* replaced by TF2engine with the same parameters (it needs the user properties); batch size 4 (GPU memory; same predictions). Inference once on the A6000 (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2`: without PCI_BUS_ID, index 2 is another card), 6 min for both positions; then everything on CPU from the Prediction Cache (an evaluation of one position: ~20 s). Both positions curated entirely (`CuratedTracks.fromPositions`): `…cropx32y256f300` (129 frames, 5,446 nuclei, 17 divisions) and `New-04_sub10_00` (73 frames, 8,176 nuclei, no division). With two positions, train / test = one position each, and the swapped split. ILP: ILPLinker with the maximal linking distance = the greedy tolerance (10 px), link distance MIN, no gap, *Allow splitting*, time limit 30 s per component, object rewards PROBABILITY calibrated on the training position (missed / false cost ratio 10 from the AOGM weights); tuned = compass search (60 evaluations) over maximal distance, track start / end costs, split cost, event probability weight, object reward weight. Oracle = curated objects matched by a candidate, with their curated links (best AOGM given the segmentation).
+
+AOGM (CTC weights) and unweighted error counts on the test position:
+
+Test `New-04_sub10_00` (trained on `…cropx32y256f300`):
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy, configured (+ post-processing) | 5,127.5 | 0.9453 | 408 | 126 | 11 | 166 | 453 | 21 |
+| greedy, no post-processing | 5,141.5 | 0.9452 | 408 | 127 | 12 | 168 | 453 | 27 |
+| greedy, tuned (tolerance → 0) | 5,128 | 0.9453 | 408 | 126 | 14 | 158 | 448 | 22 |
+| ILP, no object selection | 5,114.5 | 0.9455 | 408 | 127 | 12 | 157 | 459 | 2 |
+| ILP, calibrated rewards, untuned | **5,104** | **0.9456** | 408 | 121 | 12 | 154 | 458 | 2 |
+| ILP, tuned | 5,163.5 | 0.9449 | 414 | 117 | 12 | 153 | 461 | 2 |
+| ILP, tuned + post-processing | 5,166 | 0.9449 | 414 | 117 | 12 | 154 | 462 | 2 |
+| oracle (perfect selection + linking) | 4,743 | 0.9494 | 408 | 0 | 0 | 0 | 442 | 0 |
+
+Test `…cropx32y256f300` (trained on `New-04_sub10_00`):
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy, configured (+ post-processing) | 1,019 | 0.9837 | 82 | 19 | 1 | 23 | 98 | 5 |
+| greedy, no post-processing | 1,019 | 0.9837 | 82 | 19 | 1 | 23 | 98 | 5 |
+| greedy, tuned (tolerance → 3) | **1,016.5** | **0.9837** | 82 | 19 | 1 | 22 | 97 | 5 |
+| ILP, no object selection | 1,021.5 | 0.9836 | 82 | 19 | 1 | 23 | 99 | 6 |
+| ILP, calibrated rewards, untuned | 1,019.5 | 0.9837 | 82 | 18 | 1 | 22 | 99 | 6 |
+| ILP, tuned | 1,053 | 0.9831 | 82 | 19 | 1 | 23 | 112 | 18 |
+| ILP, tuned + post-processing | 1,053 | 0.9831 | 82 | 19 | 1 | 23 | 112 | 18 |
+| oracle (perfect selection + linking) | 956.5 | 0.9847 | 82 | 0 | 0 | 0 | 91 | 0 |
+
+Divisions on `…cropx32y256f300` (17 curated): greedy 14, ILP untuned 14, ILP tuned on `New-04` (no division) 0.
+
+### Conclusions (DiSTNet2D)
+
+- **The ILP does not beat DiSTNet2D's greedy matching + post-processing in a meaningful way.** Untuned with calibrated rewards it is marginally better on one test position (−0.5 % AOGM: 5 fewer false nuclei, 12 fewer wrong links) and equal on the other (1,019.5 vs 1,019; tuned greedy 1,016.5). Without object selection it reproduces the greedy result (nuclei and bacteria). The greedy matching is already near the optimum of the linking model built from the same predictions: when the displacement predictions are good, a mutual "translated center falls into the object" test leaves few ambiguities, and the post-processing changes almost nothing (≤ 14 AOGM).
+- **The segmentation limits the score, not the linking**: the oracle is 7.5 % (New-04) / 6 % (crop) below greedy, i.e. a linker could at most save 385 / 62.5 AOGM; 408 / 82 curated nuclei are never segmented (FN × 10 = 80 % / 80 % of the AOGM), and most EA are links of these nuclei. Linking-only errors that are reachable: ED ≈ 150–170 and part of the EA on New-04, ≈ 25 on the crop.
+- **Tuning on one position does not transfer**: with a single training position, tuned ILP parameters overfit (New-04 test: 5,164 vs 5,104 untuned; the crop position test: split cost raised to 3.65 on New-04, which has no division, so no division is made on the crop position: EA +13, EC +12). Defaults + calibration are more robust here. The training set must contain the events (divisions) of the test data; with two curated movies, a frame-based split of each movie would be more representative than a movie-based split.
+- **What the predictions give the ILP**: displacement (link distance), link multiplicity (event probabilities) and EDM (quality). All three are used; the event probability weight and the start / end costs were the parameters that moved in tuning, the maximal linking distance had no effect (with MIN, links are 0 px or far).
+- **Engineering lessons**: the link distance must be MIN (one-way pointing, as the greedy matching) for divisions; whole movies are single connected components (thousands of objects) whose relaxation is fractional in a few places: the bundled MIP solver (SCIP) solves them (0.5–23 s), the relaxation branch-and-bound alone does not; a fallback must keep the best solution when CP-SAT finds none within the time limit (fixed: one 7,867-object component).
+
+### Comparison with spots (mutation foci)
+
+| | spots (NestedSpotTracker) | DiSTNet2D (cells / nuclei) |
+|---|---|---|
+| link cost | hand-made spine distance, ambiguous (many candidates, gaps) | learned displacement: 0 px when the prediction is right, few candidates (~1.2 per object) |
+| objects | permissive segmentation, quality discriminates (P = 0.5 at quality 2.5–3, 72 % of the remaining error is unsegmented spots) | segmentation by the network, 98–99 % of candidates are true (P = 0.5 at max EDM 3.9–6.3) |
+| events | no split / merge | divisions (needs MIN distance, split cost, link-multiplicity probabilities) |
+| ILP vs heuristic | calibrated ILP (ILPES) beats the tuned LAP | ILP ≈ greedy; no gain beyond noise |
+| where the gain is | object selection with track context (keeping faint true spots) | none from linking; gains need better segmentation (FN), e.g. segmentation alternatives generated on demand (design section "Segmentation alternatives") or a more sensitive segmentation + ILP selection |
+
+Shared lessons: calibrated object rewards (PROBABILITY, missed / false ratio from the AOGM weights) are a safe default; compass search on few curated tracks overfits; the oracle given the segmentation tells whether a linker can help at all and should be computed first.
+
+Next steps for DiSTNet2D: more permissive segmentation (lower *Min Max EDM Threshold* / *EDM Threshold*) with ILP object selection to recover the never-segmented nuclei (the spot case suggests this is where an ILP helps), and segmentation alternatives (split / merge hypotheses from the EDM) in the ILP instead of the SOLVE_SPLIT_MERGE post-processing.
+
+### Preliminary: mother machine, phase contrast (stopped; the user chose the nuclei dataset)
+
+Setup: `Muse/DatasetMotherMachinePhaseConstrast/*_DN` (phase contrast, mother machine, curated class 1 *Bacteria*, splits allowed): held-out selection `ds_noError_eval` (`ds_noError_test` contains the same tracks; the network was trained on `ds_noError(_ext)`), 13 microchannel tracks with curated bacteria in 5 datasets (MutH_150120_DN: its eval track has no curated bacteria, skipped). Model `distnet2d_mm_phase_D3ASA16_der2` with the DiSTNet2D configuration of MutH_140115_DN class 7 (input window 5 + next, link distance tolerance 10 px, no gap, no post-processing), applied in memory to class 3 in every dataset (parent: extended microchannel crops, selection `ds_noError_eval_ext`). CPU only (TensorFlow without GPU): ~1 s / frame on the loaded machine, i.e. ~14 min per 1,000-frame track, once (Prediction Cache); re-segmenting a track from the cache takes ~20 s. AOGM with CTC weights, overlap matching.
+
+Observations on MutH_140115_DN (1 test track of 991 frames, 4,085 curated bacteria, 403 divisions):
+
+| linker | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy (configured) | 484.5 | 0.9897 | 3 | 58 | 29 | 70 | 17 | 156 |
+| ILP, link distance MEAN (forward + backward) / 2 | 1,183 | 0.9748 | 10 | 38 | 29 | 29 | 338 | 364 |
+| ILP, link distance MIN, calibrated object rewards | 525 | 0.9888 | 9 | 42 | 29 | 56 | 24 | 156 |
+| ILP, MIN, no object selection | 484 | 0.9897 | 3 | 58 | 29 | 69 | 18 | 155 |
+
+- **Link distance**: with MEAN, the ILP missed most divisions (EA ≈ EC ≈ 340): the forward displacement of a dividing cell (median over the mother) points into one daughter only, so the link to the other daughter is far in the forward direction. MIN (a link is possible when one of the two objects points into the other) is what the greedy matching does (one-way links), and gives the right number of divisions (419 vs 403 curated): it is the default.
+- **Without object selection, the ILP reproduces the greedy result** (AOGM 484 vs 484.5): with these predictions the greedy matching is already near the optimum of the linking model; remaining errors come from the segmentation. Of the greedy AOGM, ~233 come from objects (FN × 10 + FP + NS × 5) and ~250 from links, of which EC (156, identical for all linkers) are link-type changes caused by segmentation errors around divisions (under-segmented daughters, division one frame off). Only ED + EA (~90) can be changed by the linker.
+- **Object selection** (calibrated PROBABILITY reward, quality = max EDM; calibration: P = 0.5 at max EDM 6.3, slope 3.0, 99 % of candidates are true) removes 16 false objects but also 6 true ones; with CTC weights (FN = 10 FP) this is a loss on the test track, a gain on the training tracks (659 vs 706).
+- **Solver**: a microchannel track is one connected component (up to ~7,000 objects, ~1.2 candidate links per object with MIN). The LP relaxation is integral except in a few places, but the fractional part is the whole component; the relaxation-based branch-and-bound re-solved the whole LP at each node (~2 s) and did not finish (> 1 h without time limit, incomplete at 30 s, CP-SAT fallback gap up to 17.6). The MIP solver bundled with OR-Tools 9.9 (SCIP, `ILPSolver.mipSolver`) now runs first on fractional parts: optimal in 0.5–23 s on these components (one reached the 30 s limit with a feasible solution). Same AOGM as the fallback here, but exact. No OR-Tools upgrade needed.

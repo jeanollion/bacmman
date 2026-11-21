@@ -24,7 +24,7 @@ import java.util.*;
  * DiSTNet2D tracking on curated bacteria (mother machine, phase contrast): greedy matching (+ post-processing) vs global linking (ILPLinker) from the same predictions, on the same segmentation.
  * The DiSTNet2D pipeline is read from one dataset ({@code -Ddn.pipeline=DIR:CLASS}) and applied, in memory, to the processed class of each dataset (parent: extended microchannels, as used to train the network). Curated objects: class {@code dn.curatedClass} in the selection {@code dn.scope}; processed parents: selection {@code dn.parents}. Tracks of all datasets are pooled and split alternately into train / test halves.
  * Predictions are cached on disk ({@code -Ddn.cache=DIR}, DiSTNet2D Prediction Cache): the network runs once per parent track.
- * Run with -Ddn.datasets=DIR1,DIR2 -Ddn.pipeline=DIR:7 -Ddn.cache=DIR [-Ddn.processedClass=3 -Ddn.curatedClass=1 -Ddn.scope=ds_noError_eval -Ddn.parents=ds_noError_eval_ext -Ddn.maxEvaluations=40 -Ddn.variants=G,GPP,GT,ILP,ILPN,ILPT,ILPTPP (G: greedy, PP: + SOLVE_SPLIT_MERGE post-processing, T: tuned on the train half, N: no object selection) -Ddn.ilp.set=Name=value;... -Ddn.tuneLinkDistance=false -Ddn.timeLimit=30] -Dbacmman.tmpDir=DIR
+ * Run with -Ddn.datasets=DIR1,DIR2 -Ddn.pipeline=DIR:7 -Ddn.cache=DIR [-Ddn.processedClass=3 -Ddn.curatedClass=1 -Ddn.scope=ds_noError_eval -Ddn.parents=ds_noError_eval_ext -Ddn.maxEvaluations=40 -Ddn.variants=G,GNP,GT,ILPN,ILP,ILPT,ILPTPP (G: greedy as configured, NP: without post-processing, PP: with post-processing (configured or default SOLVE_SPLIT_MERGE; ILP variants have none otherwise), T: tuned on the train half (ILPTPP: parameters of ILPT + post-processing), N: no object selection) [-Ddn.positions=1,2: whole positions curated, processed class = curated class] -Ddn.ilp.set=Name=value;... -Ddn.tuneLinkDistance=false -Ddn.timeLimit=30] -Dbacmman.tmpDir=DIR
  */
 public class DiSTNet2DLinkingBenchmark {
 
@@ -65,20 +65,26 @@ public class DiSTNet2DLinkingBenchmark {
         ((BooleanParameter) p).setSelected(value);
     }
 
-    /** adds the default SOLVE_SPLIT_MERGE post-processing */
-    static void addPostProcessing(PluginParameter<ProcessingPipeline> root) {
+    /**
+     * Sets the post-processing of DiSTNet2D: none, or the configured one ({@param configured}: JSON of the configured list), or the default SOLVE_SPLIT_MERGE if none is configured
+     */
+    static void setPostProcessing(PluginParameter<ProcessingPipeline> root, boolean on, Object configured) {
         SimpleListParameter pp = (SimpleListParameter) findByName(root, "Post-processing");
-        pp.insert(pp.createChildInstance());
+        pp.removeAllElements();
+        if (!on) return;
+        if (configured != null) pp.initFromJSONEntry(configured);
+        if (pp.getChildCount() == 0) pp.insert(pp.createChildInstance());
     }
 
     static PluginParameter<ProcessingPipeline> withILP(PluginParameter<ProcessingPipeline> base) {
         PluginParameter<ProcessingPipeline> pp = base.duplicate();
         ((PluginParameter<Linker>) findByName(pp, "Linking Algorithm")).setPlugin(new ILPLinker());
+        setPostProcessing(pp, false, null); // the ILP replaces greedy matching + post-processing; variants with suffix PP add it back
         double tol = ParameterSpec.find(pp, "Link Distance Tolerance").getDoubleValue();
         set(pp, "Maximum Linking Distance (FTF)", tol); // greedy equivalent: tolerance of the pointing distance
         set(pp, "Maximum Frame Gap", 0);
         set(pp, "Maximum Linking Distance", tol);
-        setBool(pp, "Allow splitting", true);
+        setBool(pp, "Allow splitting", Boolean.parseBoolean(System.getProperty("dn.ilp.split", "true"))); // false when the curated objects do not divide
         set(pp, "Time Limit", Double.parseDouble(System.getProperty("dn.timeLimit", "30"))); // per component: a parent track is one large component, its fractional parts can make branch-and-bound very long
         applyOverrides(pp, System.getProperty("dn.ilp.set", ""));
         return pp;
@@ -118,7 +124,7 @@ public class DiSTNet2DLinkingBenchmark {
         Core.getCore();
         int maxEval = Integer.getInteger("dn.maxEvaluations", 40);
         int processedOC = Integer.getInteger("dn.processedClass", 3), curatedOC = Integer.getInteger("dn.curatedClass", 1);
-        List<String> variants = Arrays.asList(System.getProperty("dn.variants", "G,GPP,GT,ILP,ILPN,ILPT,ILPTPP").split(","));
+        List<String> variants = Arrays.asList(System.getProperty("dn.variants", "G,GNP,GT,ILPN,ILP,ILPT,ILPTPP").split(","));
         String[] pipelineRef = System.getProperty("dn.pipeline").split(":");
         String cache = System.getProperty("dn.cache");
 
@@ -140,19 +146,39 @@ public class DiSTNet2DLinkingBenchmark {
             });
             for (int i = 0; i < dup.size(); ++i) dup.get(i).setSelectedFilePath(abs.get(i));
             log("pipeline files: " + abs);
+            // DefaultEngine needs the experiment and the user properties: replaced by TF2engine with the same parameters
+            PluginParameter<bacmman.plugins.DLEngine> dl = (PluginParameter<bacmman.plugins.DLEngine>) findByName(pipeline, "DLEngine");
+            if ("DefaultEngine".equals(dl.getPluginName())) {
+                bacmman.plugins.DLEngine tf = new bacmman.plugins.plugins.dl_engines.TF2engine();
+                ParameterUtils.setContent(Arrays.asList(tf.getParameters()), dl.getParameters());
+                dl.setPlugin(tf);
+                log("DefaultEngine replaced by TF2engine: " + dl.toJSONEntry());
+            }
             db.unlockConfiguration();
         }
         ((FileChooser) findByName(pipeline, "Prediction Cache")).setSelectedFilePath(cache);
+        applyOverrides(pipeline, System.getProperty("dn.set", "")); // e.g. Batch Size=4 (GPU memory)
         log("pipeline: " + pipeline.toJSONEntry());
 
+        Object configuredPP = findByName(pipeline, "Post-processing").toJSONEntry();
+        log("configured post-processing: " + configuredPP);
         // curated tracks of all datasets
         List<CuratedTracks.Track> all = new ArrayList<>();
         List<MasterDAO<?, ?>> dbs = new ArrayList<>();
+        String positions = System.getProperty("dn.positions");
         for (String dir : datasets.split(",")) {
             MasterDAO<?, ?> db = MasterDAOFactory.getDAO(Paths.get(dir));
             db.setConfigurationReadOnly(true);
             dbs.add(db);
             Experiment xp = db.getExperiment();
+            if (positions != null) { // whole positions curated (indices), processed class = curated class
+                List<String> names = new ArrayList<>();
+                for (String i : positions.split(",")) names.add(xp.getPositionsAsString()[Integer.parseInt(i.trim())]);
+                CuratedTracks ct = CuratedTracks.fromPositions(db, processedOC, names);
+                log(String.format("%s: positions %s, %d tracks, %d curated objects (class %s)", db.getDBName(), names, ct.getTracks().size(), ct.getTracks().stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), xp.getStructure(processedOC).getName()));
+                all.addAll(ct.getTracks());
+                continue;
+            }
             Selection scope = db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(System.getProperty("dn.scope", "ds_noError_eval"))).findAny().orElse(null);
             Selection parents = db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(System.getProperty("dn.parents", "ds_noError_eval_ext"))).findAny().orElse(null);
             if (scope == null || parents == null) {
@@ -165,6 +191,13 @@ public class DiSTNet2DLinkingBenchmark {
         }
         List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
         for (int i = 0; i < all.size(); ++i) (i % 2 == 0 ? train : test).add(all.get(i));
+        if (Boolean.getBoolean("dn.swap")) { // train on the test half and conversely
+            List<CuratedTracks.Track> tmp = new ArrayList<>(train);
+            train.clear();
+            train.addAll(test);
+            test.clear();
+            test.addAll(tmp);
+        }
         log("tracks: " + all.size() + " train: " + train + " test: " + test);
 
         // predictions computed once per track (sequentially), then cached
@@ -177,17 +210,40 @@ public class DiSTNet2DLinkingBenchmark {
         log(String.format("predictions + segmentation of all tracks: %ds", (System.currentTimeMillis() - t0) / 1000));
 
         Map<String, ObjectiveScore> results = new LinkedHashMap<>();
+        Map<String, PluginParameter<ProcessingPipeline>> tunedPipelines = new HashMap<>();
         for (String v : variants) {
             long t1 = System.currentTimeMillis();
+            if (v.equals("ORACLE")) { // bound given the segmentation: curated objects matched by a candidate, with their curated links (perfect selection and linking; over-segmentation ignored)
+                ProcessingOptimizer opt = new ProcessingOptimizer(pipeline, processedOC, test);
+                bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+                List<bacmman.processing.optimization.CuratedSample> oracle = new ArrayList<>();
+                for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(test)) {
+                    Map<Integer, List<bacmman.data_structure.SegmentedObject>> kept = new HashMap<>();
+                    for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                        List<bacmman.data_structure.SegmentedObject> res = cs.result.get(e.getKey()), k = new ArrayList<>();
+                        if (res != null) for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> match : m.match(e.getValue(), res, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) k.add(match.groundTruth);
+                        kept.put(e.getKey(), k);
+                    }
+                    oracle.add(new bacmman.processing.optimization.CuratedSample(cs.groundTruth, kept));
+                }
+                ObjectiveScore sc = opt.getTrackingObjective().evaluate(oracle);
+                results.put(v, sc);
+                log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
+                continue;
+            }
             PluginParameter<ProcessingPipeline> pp = pipeline.duplicate();
-            boolean ilp = v.startsWith("ILP"), tuned = v.endsWith("T") || v.endsWith("TPP"), withPP = v.endsWith("PP");
-            if (ilp) pp = withILP(pp);
+            boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
+            String tunedBase = withPP && tunedPipelines.containsKey(v.substring(0, v.length() - 2)) ? v.substring(0, v.length() - 2) : null; // e.g. ILPTPP: parameters tuned for ILPT, + post-processing
+            boolean tuned = tunedBase == null && (v.endsWith("T") || v.endsWith("TPP") || v.endsWith("TNP"));
+            if (tunedBase != null) pp = tunedPipelines.get(tunedBase).duplicate();
+            else if (ilp) pp = withILP(pp);
             boolean noSelection = ilp && v.contains("N"); // all objects kept
-            if (noSelection) setBool(pp, "Select Objects", false);
-            if (withPP || v.equals("GT")) addPostProcessing(pp);
+            if (noSelection && tunedBase == null) setBool(pp, "Select Objects", false);
+            if (withPP) setPostProcessing(pp, true, configuredPP); // GPP: post-processing (configured or default); ILP...PP: post-processing after global linking
+            else if (v.endsWith("NP")) setPostProcessing(pp, false, null); // greedy without post-processing
             ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setLogger(m -> log(v + " " + m));
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
-            if (ilp && !noSelection && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
+            if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
                 setChoice(p, "Object Reward", "PROBABILITY");
                 log(v + " " + opt.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher()));
             }
@@ -207,6 +263,8 @@ public class DiSTNet2DLinkingBenchmark {
                 opt.optimizeLinking(specs);
                 log(v + " optimized: " + specs.stream().map(s -> s.getName() + "=" + s.get(p)).reduce((a, b) -> a + ", " + b).orElse(""));
             }
+            if (tuned) tunedPipelines.put(v, p.duplicate());
+            if (tunedBase != null) log(v + ": parameters of " + tunedBase + " + post-processing");
             ProcessingOptimizer evalTest = new ProcessingOptimizer(p, processedOC, test);
             ObjectiveScore sc = evalTest.evaluateTracking(test);
             ObjectiveScore scTrain = new ProcessingOptimizer(p, processedOC, train).evaluateTracking(train);
