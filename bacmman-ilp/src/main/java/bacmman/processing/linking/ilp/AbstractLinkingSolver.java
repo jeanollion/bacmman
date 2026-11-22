@@ -87,8 +87,17 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         return distCost + costs.gapCost * (e.frameDiff - 1);
     }
 
+    /**
+     * Cost of keeping object {@param v}: object reward (see {@link ILPCosts#objectReward}) × reward scale of the problem + cost offset of the problem (see {@link LinkingProblem#setObjectCostModifiers})
+     */
     double nodeCost(int v) {
-        if (!costs.selectObjects) return 0;
+        S o = graph.nodes.get(v);
+        double offset = problem.getObjectCostOffset(o);
+        if (!costs.selectObjects) return offset;
+        return problem.getRewardScale(o) * objectReward(v) + offset;
+    }
+
+    double objectReward(int v) {
         if (!ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward)) {
             double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.qualitySlope * (problem.getQuality(graph.nodes.get(v)) - problem.getQualityThreshold());
             if (ILPCosts.ObjectReward.LOG_ODDS.equals(costs.objectReward)) {

@@ -27,7 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 class DiSTNet2DLinking {
     /** how the forward and backward distances of a link are combined. When only one direction is predicted (first / last frame), it is used */
-    enum DISTANCE {MEAN, MIN, MAX}
+    /** MEAN / MIN / MAX: of the forward and backward pointing distances (0 if the translated center falls into the other object, otherwise distance to its contour). CENTER: smallest distance between a translated center and the center of the other object (the displacement is trained to point to the center of the object at the other frame) */
+    enum DISTANCE {MEAN, MIN, MAX, CENTER}
     final DiSTNet2D.PredictionResults pred;
     final int nGaps;
     final DISTANCE mode;
@@ -128,6 +129,12 @@ class DiSTNet2DLinking {
         Offset transBW = source.getParent().getBounds().duplicate().translate(target.getParent().getBounds().duplicate().reverseOffset());
         Point cFW = DiSTNet2D.getTranslatedCenter(source, ds[6 * gap + 3], ds[6 * gap + 4], ds[6 * gap + 5], transFW);
         Point cBW = DiSTNet2D.getTranslatedCenter(target, dt[6 * gap], dt[6 * gap + 1], dt[6 * gap + 2], transBW);
+        if (DISTANCE.CENTER.equals(mode)) {
+            double dc = Double.POSITIVE_INFINITY;
+            if (cFW != null) dc = Math.min(dc, pred.is3D ? cFW.distSq(target.getRegion().getCenterOrGeomCenter()) : cFW.distSqXY(target.getRegion().getCenterOrGeomCenter()));
+            if (cBW != null) dc = Math.min(dc, pred.is3D ? cBW.distSq(source.getRegion().getCenterOrGeomCenter()) : cBW.distSqXY(source.getRegion().getCenterOrGeomCenter()));
+            return dc;
+        }
         double dFW = pointingDistance(cFW, target), dBW = pointingDistance(cBW, source);
         double d;
         if (Double.isNaN(dFW) && Double.isNaN(dBW)) return Double.POSITIVE_INFINITY;
@@ -181,8 +188,16 @@ class DiSTNet2DLinking {
      * @return linking problem of the objects of {@param parentTrack}, configured by {@param linker} (distances in pixels, splits / merges, maximal gap limited by the predicted gaps)
      */
     LinkingProblem<SegmentedObject> problem(Linker linker, int objectClassIdx, List<SegmentedObject> parentTrack) {
+        return problem(linker, objectClassIdx, parentTrack, Collections.emptyList());
+    }
+
+    /**
+     * @param hypotheses additional objects (segmentation alternatives, not children of their parents)
+     */
+    LinkingProblem<SegmentedObject> problem(Linker linker, int objectClassIdx, List<SegmentedObject> parentTrack, Collection<SegmentedObject> hypotheses) {
         GraphObjectMapper.SegmentedObjectMapper mapper = new GraphObjectMapper.SegmentedObjectMapper();
         SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), objectClassIdx).forEach(o -> mapper.add(o.getRegion(), o));
+        for (SegmentedObject h : hypotheses) mapper.add(h.getRegion(), h);
         LinkingProblem<SegmentedObject> problem = new LinkingProblem<>(mapper, this::squareDistance).setDistanceUnit(1);
         linker.configure(problem);
         if (problem.getMaxGap() > nGaps) problem.setGaps(nGaps, problem.getMaxDistanceGap());

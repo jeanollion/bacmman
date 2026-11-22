@@ -190,7 +190,13 @@ public class DiSTNet2DLinkingBenchmark {
             all.addAll(ct.getTracks());
         }
         List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
-        for (int i = 0; i < all.size(); ++i) (i % 2 == 0 ? train : test).add(all.get(i));
+        String splitMode = System.getProperty("dn.split", "tracks");
+        if (splitMode.equals("frames")) { // first frames of every track to optimize, last frames to evaluate
+            CuratedTracks pooled = CuratedTracks.of(all);
+            List<List<CuratedTracks.Track>> sp = pooled.splitFrames(Double.parseDouble(System.getProperty("dn.trainFraction", "0.5")));
+            train.addAll(sp.get(0));
+            test.addAll(sp.get(1));
+        } else for (int i = 0; i < all.size(); ++i) (i % 2 == 0 ? train : test).add(all.get(i));
         if (Boolean.getBoolean("dn.swap")) { // train on the test half and conversely
             List<CuratedTracks.Track> tmp = new ArrayList<>(train);
             train.clear();
@@ -198,7 +204,7 @@ public class DiSTNet2DLinkingBenchmark {
             test.clear();
             test.addAll(tmp);
         }
-        log("tracks: " + all.size() + " train: " + train + " test: " + test);
+        log("tracks: " + all.size() + ", split: " + splitMode + ", train: " + train.size() + " (" + train.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum() + " curated objects) test: " + test.size() + " (" + test.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum() + " curated objects)");
 
         // predictions computed once per track (sequentially), then cached
         long t0 = System.currentTimeMillis();
@@ -209,7 +215,7 @@ public class DiSTNet2DLinkingBenchmark {
         }
         log(String.format("predictions + segmentation of all tracks: %ds", (System.currentTimeMillis() - t0) / 1000));
 
-        Map<String, ObjectiveScore> results = new LinkedHashMap<>();
+        Map<String, String> summary = new LinkedHashMap<>();
         Map<String, PluginParameter<ProcessingPipeline>> tunedPipelines = new HashMap<>();
         for (String v : variants) {
             long t1 = System.currentTimeMillis();
@@ -227,20 +233,27 @@ public class DiSTNet2DLinkingBenchmark {
                     oracle.add(new bacmman.processing.optimization.CuratedSample(cs.groundTruth, kept));
                 }
                 ObjectiveScore sc = opt.getTrackingObjective().evaluate(oracle);
-                results.put(v, sc);
+                summary.put(v, "AOGM: " + sc);
                 log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
                 continue;
             }
-            PluginParameter<ProcessingPipeline> pp = pipeline.duplicate();
+            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
             boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
-            String tunedBase = withPP && tunedPipelines.containsKey(v.substring(0, v.length() - 2)) ? v.substring(0, v.length() - 2) : null; // e.g. ILPTPP: parameters tuned for ILPT, + post-processing
-            boolean tuned = tunedBase == null && (v.endsWith("T") || v.endsWith("TPP") || v.endsWith("TNP"));
-            if (tunedBase != null) pp = tunedPipelines.get(tunedBase).duplicate();
-            else if (ilp) pp = withILP(pp);
-            boolean noSelection = ilp && v.contains("N"); // all objects kept
-            if (noSelection && tunedBase == null) setBool(pp, "Select Objects", false);
-            if (withPP) setPostProcessing(pp, true, configuredPP); // GPP: post-processing (configured or default); ILP...PP: post-processing after global linking
-            else if (v.endsWith("NP")) setPostProcessing(pp, false, null); // greedy without post-processing
+            String flags = (ilp ? v.substring(3) : v.substring(1));
+            if (withPP) flags = flags.substring(0, flags.length() - 2);
+            String tunedBase = withPP && tunedPipelines.containsKey(v.substring(0, v.length() - 2)) ? v.substring(0, v.length() - 2) : null;
+            boolean tuned = tunedBase == null && flags.contains("T"), noSelection = ilp && flags.contains("N"), alternatives = ilp && flags.contains("A"), center = ilp && flags.contains("C");
+            PluginParameter<ProcessingPipeline> pp = tunedBase != null ? tunedPipelines.get(tunedBase).duplicate() : (ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate());
+            if (tunedBase == null) {
+                if (noSelection) setBool(pp, "Select Objects", false);
+                if (alternatives) {
+                    setBool(pp, "Segmentation Alternatives", true);
+                    applyOverrides(pp, System.getProperty("dn.alt.set", ""));
+                }
+                if (center) setChoice(pp, "Link Distance", "CENTER");
+                if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
+            }
+            if (withPP) setPostProcessing(pp, true, configuredPP);
             ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setLogger(m -> log(v + " " + m));
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
             if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
@@ -254,30 +267,58 @@ public class DiSTNet2DLinkingBenchmark {
                     specs.add(spec(p, "Maximum Linking Distance (FTF)", 1, 40, true));
                     specs.add(spec(p, "Track Start Cost", 0.02, 20, true));
                     specs.add(spec(p, "Track End Cost", 0.02, 20, true));
-                    specs.add(spec(p, "Split Cost", 0.02, 20, true));
+                    if (Boolean.parseBoolean(System.getProperty("dn.ilp.split", "true"))) specs.add(spec(p, "Split Cost", 0.02, 20, true));
                     specs.add(spec(p, "Event Probability Weight", 0.01, 20, true));
-                    if (ParameterSpec.find(p, "Object Reward Weight") != null) specs.add(spec(p, "Object Reward Weight", 0.01, 20, true));
+                    if (ParameterSpec.find(p, "Object Reward Weight") != null && !noSelection) specs.add(spec(p, "Object Reward Weight", 0.01, 20, true));
+                    if (alternatives) specs.add(spec(p, "Alternative Cost", 0.01, 20, true));
                 } else {
                     specs.add(spec(p, "Link Distance Tolerance", 0, 40, false));
                 }
+                long ts = System.currentTimeMillis();
                 opt.optimizeLinking(specs);
-                log(v + " optimized: " + specs.stream().map(s -> s.getName() + "=" + s.get(p)).reduce((a, b) -> a + ", " + b).orElse(""));
+                log(v + " optimized in " + (System.currentTimeMillis() - ts) / 1000 + "s: " + specs.stream().map(s -> s.getName() + "=" + s.get(p)).reduce((a, b) -> a + ", " + b).orElse(""));
             }
             if (tuned) tunedPipelines.put(v, p.duplicate());
             if (tunedBase != null) log(v + ": parameters of " + tunedBase + " + post-processing");
-            ProcessingOptimizer evalTest = new ProcessingOptimizer(p, processedOC, test);
-            ObjectiveScore sc = evalTest.evaluateTracking(test);
-            ObjectiveScore scTrain = new ProcessingOptimizer(p, processedOC, train).evaluateTracking(train);
-            results.put(v, sc);
-            int[] div = divisions(test, processedOC);
-            log(String.format("%s test divisions: curated %d, result %d", v, div[0], div[1]));
-            log(String.format("%s test: %s | train: %s (%ds)", v, sc, scTrain, (System.currentTimeMillis() - t1) / 1000));
+            String train_ = evaluate(p, processedOC, train);
+            String test_ = evaluate(p, processedOC, test);
+            summary.put(v, test_);
+            log(String.format("%s test: %s", v, test_));
+            log(String.format("%s train: %s (variant total %ds)", v, train_, (System.currentTimeMillis() - t1) / 1000));
         }
-        log("SUMMARY (test half)");
-        results.forEach((k, s) -> log(k + ": " + s));
+        log("SUMMARY (test)");
+        summary.forEach((k, s) -> log(k + ": " + s));
         for (MasterDAO<?, ?> db : dbs) {
             db.unlockConfiguration();
             db.clearCache(false, false, true);
         }
+    }
+
+    /**
+     * Tracks with the current parameters of {@param p} (segmentation restored), then: tracking time, AOGM (CTC weights, unweighted counts), STM (SegmentationAndTrackingMetrics, unweighted), divisions (curated, result, matched with tolerance 0 and 1 frame)
+     */
+    static String evaluate(PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> tracks) {
+        ProcessingOptimizer opt = new ProcessingOptimizer(p, oc, tracks);
+        opt.evaluateTracking(tracks); // segmentation (from the cache) + tracking, not timed
+        long t0 = System.currentTimeMillis();
+        ObjectiveScore aogm = opt.evaluateTracking(tracks);
+        long time = System.currentTimeMillis() - t0;
+        List<bacmman.processing.optimization.CuratedSample> samples = new ArrayList<>();
+        for (CuratedTracks.Track t : tracks) samples.add(t.sample(oc));
+        ObjectiveScore stm = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective().evaluate(samples);
+        bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+        int[] div = new int[5];
+        for (int tol = 0; tol <= 1; ++tol) {
+            bacmman.processing.tracking_evaluation.TrackGraphComparison comp = new bacmman.processing.tracking_evaluation.TrackGraphComparison(m).setDivisionTolerance(tol);
+            for (bacmman.processing.optimization.CuratedSample s : samples) {
+                bacmman.processing.tracking_evaluation.TrackGraphComparison.Result<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> r = comp.compare(s.groundTruthView(true), s.resultView(true));
+                if (tol == 0) {
+                    div[0] += r.getGroundTruthDivisions();
+                    div[1] += r.getResultDivisions();
+                }
+                div[2 + tol] += r.getMatchedDivisions();
+            }
+        }
+        return String.format("tracking time %.1fs | AOGM: %s | STM: %s | divisions: curated %d, result %d, matched %d (±1 frame: %d)", time / 1000., aogm, stm, div[0], div[1], div[2], div[3]);
     }
 }

@@ -72,6 +72,12 @@ public class CuratedTracks {
         }
     }
 
+    CuratedTracks(MasterDAO<?, ?> db, int objectClassIdx, int parentObjectClassIdx) {
+        this.db = db;
+        this.objectClassIdx = objectClassIdx;
+        this.parentObjectClassIdx = parentObjectClassIdx;
+    }
+
     CuratedTracks(MasterDAO<?, ?> db, int objectClassIdx) {
         this.db = db;
         this.objectClassIdx = objectClassIdx;
@@ -95,6 +101,15 @@ public class CuratedTracks {
         tracks.clear();
         tracks.addAll(filtered);
         return this;
+    }
+
+    /**
+     * @return curated tracks made of {@param tracks} (e.g. pooled from several datasets), for {@link #splitFrames}
+     */
+    public static CuratedTracks of(List<Track> tracks) {
+        CuratedTracks res = new CuratedTracks(null, -1, -1);
+        res.tracks.addAll(tracks);
+        return res;
     }
 
     public List<Track> getTracks() {
@@ -229,6 +244,25 @@ public class CuratedTracks {
             pt.get(0).getRawImage(objectClassIdx);
             tracks.add(new Track(position, ptDup, gt, scope));
         }
+    }
+
+    /**
+     * Split in time: each track gives a track restricted to its first frames (curated objects and evaluated results before the cut) and a track restricted to the other frames. Both share the same copied parent track, processed as a whole (they must not be processed concurrently). Curated links across the cut are not evaluated
+     * @param fraction fraction of the frames of each track in the first subset
+     * @return first frames of all tracks (to optimize parameters), last frames of all tracks (to evaluate them)
+     */
+    public List<List<Track>> splitFrames(double fraction) {
+        List<Track> a = new ArrayList<>(), b = new ArrayList<>();
+        for (Track t : tracks) {
+            int first = t.parentTrack.get(0).getFrame(), last = t.parentTrack.get(t.parentTrack.size() - 1).getFrame();
+            int cut = first + (int) Math.round((last - first + 1) * fraction);
+            Map<Integer, List<SegmentedObject>> gtA = new HashMap<>(), gtB = new HashMap<>();
+            t.groundTruth.forEach((f, l) -> (f < cut ? gtA : gtB).put(f, l));
+            Predicate<SegmentedObject> scope = t.scope;
+            if (!gtA.isEmpty()) a.add(new Track(t.position, t.parentTrack, gtA, o -> o.getFrame() < cut && scope.test(o)));
+            if (!gtB.isEmpty()) b.add(new Track(t.position, t.parentTrack, gtB, o -> o.getFrame() >= cut && scope.test(o)));
+        }
+        return Arrays.asList(a, b);
     }
 
     /**

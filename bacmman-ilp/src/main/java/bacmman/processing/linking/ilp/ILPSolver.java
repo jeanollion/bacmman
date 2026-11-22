@@ -47,11 +47,47 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
 
     @Override
     void solveComponent(int[] nodes, int workers) {
+        if (hasCoverGroups(nodes)) { // segmentation alternatives: the whole component with the MIP solver (the reduced-cost fixing splits components by links, which would separate exclusive objects), CP-SAT as fallback
+            List<Integer> edgeIdx = new ArrayList<>();
+            for (int v : nodes) for (int e : graph.outgoing(v)) edgeIdx.add(e);
+            int mip = mipSolver == null ? 0 : solveWithMIP(nodes, null, timeLimit);
+            if (mip == 2) {
+                addObjective(evaluate(nodes, edgeIdx));
+                return;
+            }
+            boolean[][] best = mip == 1 ? saveSelection(nodes, edgeIdx) : null;
+            double bestValue = mip == 1 ? evaluate(nodes, edgeIdx) : Double.POSITIVE_INFINITY;
+            try {
+                solveRestricted(nodes, workers, null);
+                if (best != null && evaluate(nodes, edgeIdx) > bestValue) restoreSelection(nodes, edgeIdx, best);
+            } catch (RuntimeException e) {
+                if (best == null) throw e;
+                restoreSelection(nodes, edgeIdx, best);
+            }
+            addObjective(evaluate(nodes, edgeIdx));
+            return;
+        }
         if (lpPresolve && !costs.hasTrackLevelTerms() && nodes.length >= lpPresolveMinNodes) {
             solveWithReducedCostFixing(nodes, workers);
             return;
         }
         addObjective(solveRestricted(nodes, workers, null));
+    }
+
+    boolean hasCoverGroups(int[] nodes) {
+        if (graph.coverGroups.isEmpty()) return false;
+        for (int v : nodes) if (graph.inCoverGroup(v)) return true;
+        return false;
+    }
+
+    /**
+     * @return cover groups whose objects are all in {@param nodes} (a component contains whole groups)
+     */
+    List<int[]> coverGroups(int[] nodes) {
+        if (graph.coverGroups.isEmpty()) return Collections.emptyList();
+        Set<int[]> res = new LinkedHashSet<>();
+        for (int v : nodes) res.addAll(graph.coverGroups(v));
+        return new ArrayList<>(res);
     }
 
     int[] filter(int[] edges, boolean[] allowed) {
@@ -346,11 +382,15 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             List<Object[]> attached = model.attached;
             Map<Integer, com.google.ortools.linearsolver.MPVariable> x = model.x, xe = model.xe, s = model.s, m = model.m;
             for (int v : nodes) {
-                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects ? 0 : 1, 1, "x" + v);
+                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects || graph.inCoverGroup(v) ? 0 : 1, 1, "x" + v);
                 x.put(v, xv);
                 double c = round(nodeCost[v]);
                 o.setCoefficient(xv, c);
                 attached.add(new Object[]{v, xv, c});
+            }
+            for (int[] g : coverGroups(nodes)) { // segmentation alternatives: at most one (all objects kept: exactly one) object of each group
+                com.google.ortools.linearsolver.MPConstraint cg = lp.makeConstraint(costs.selectObjects ? 0 : 1, 1);
+                for (int v : g) cg.setCoefficient(x.get(v), 1);
             }
             Map<Integer, Double> edgeObjCost = new HashMap<>(edgeIdx.size() * 2);
             for (int e : edgeIdx) {
@@ -589,7 +629,13 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         for (int v : nodes) {
             BoolVar xv = model.newBoolVar("x" + v);
             x.put(v, xv);
-            if (!costs.selectObjects) model.addEquality(xv, 1);
+            if (!costs.selectObjects && !graph.inCoverGroup(v)) model.addEquality(xv, 1);
+        }
+        for (int[] g : coverGroups(nodes)) { // segmentation alternatives
+            Literal[] lits = new Literal[g.length];
+            for (int i = 0; i < g.length; ++i) lits[i] = x.get(g[i]);
+            if (costs.selectObjects) model.addAtMostOne(lits);
+            else model.addExactlyOne(lits);
         }
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);

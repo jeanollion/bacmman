@@ -38,6 +38,8 @@ public class LinkingProblem<S extends GraphObject<S>> {
     java.util.function.Function<S, double[]> position;
     double searchRadius = Double.NaN;
     double distanceUnit = 1;
+    final List<List<S>> coverGroups = new ArrayList<>();
+    ToDoubleFunction<S> rewardScale, objectCostOffset;
 
     /**
      * @param mapper contains all objects of the problem with their regions
@@ -180,6 +182,40 @@ public class LinkingProblem<S extends GraphObject<S>> {
 
     public double getSearchRadius() {
         return searchRadius;
+    }
+
+    /**
+     * Segmentation alternatives: the objects of a group are mutually exclusive (e.g. an object of the initial segmentation and the hypotheses that overlap it: its parts, its merges with neighbors). A solver that selects objects keeps at most one object of each group; a solver that keeps all objects keeps exactly one (each group is a region that must be covered once). An object can belong to several groups
+     */
+    public LinkingProblem<S> addCoverGroup(Collection<S> group) {
+        if (group.size() > 1) coverGroups.add(new ArrayList<>(group));
+        return this;
+    }
+
+    public List<List<S>> getCoverGroups() {
+        return Collections.unmodifiableList(coverGroups);
+    }
+
+    public boolean hasCoverGroups() {
+        return !coverGroups.isEmpty();
+    }
+
+    /**
+     * @param rewardScale multiplies the reward of keeping an object (e.g. the number of objects of the initial segmentation covered by a merge hypothesis, or the size proportion of a part of a split hypothesis), so that alternatives covering the same region have comparable rewards. null: 1
+     * @param costOffset additional cost of keeping an object (e.g. cost of a segmentation hypothesis). null: 0
+     */
+    public LinkingProblem<S> setObjectCostModifiers(ToDoubleFunction<S> rewardScale, ToDoubleFunction<S> costOffset) {
+        this.rewardScale = rewardScale;
+        this.objectCostOffset = costOffset;
+        return this;
+    }
+
+    public double getRewardScale(S object) {
+        return rewardScale == null ? 1 : rewardScale.applyAsDouble(object);
+    }
+
+    public double getObjectCostOffset(S object) {
+        return objectCostOffset == null ? 0 : objectCostOffset.applyAsDouble(object);
     }
 
     // getters

@@ -239,50 +239,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         if (tracking) {
             int[] tol = mitosisFrameTolerance.getArrayInt();
             SegmentedObject parentTH = parentTrack.get(0);
-            Comparator<SegmentedObject> comp = Comparator.comparing(SegmentedObject::getTrackHead);
-            BiFunction<SegmentedObject, Integer, List<SegmentedObject>> getMatching = (gt, i) -> {
-                List<SegmentedObject> predL = graph.getAllMatching(gt, true).sorted(comp).collect(Collectors.toList());
-                List<SegmentedObject> gtL = graph.getAllMatching(predL.stream(), false).collect(Collectors.toList());
-                int curFrame = gt.getFrame();
-                if (predL.size() == 1) {
-                    if (gtL.size() == 1) return predL;
-                    else if (gtL.size() == 2) { // over-segmentation : test if GT divided before
-                        SegmentedObject prev = gtL.get(0).getPrevious();
-                        SegmentedObject otherPrev = gtL.get(1).getPrevious();
-                        if (prev == null) { // only accept if start of movie (assume division before start of movie)
-                            return (otherPrev == null && curFrame - parentTH.getFrame() <= i) ? predL : null;
-                        } else { // only accept if gt come from same lineage + tolerance constraint
-                            return curFrame - prev.getFrame() <= i && prev.equals(otherPrev) ? predL : null;
-                        }
-                    } else return null;
-                } else if (predL.size() == 2) { // under-segmentation : test if pred divided before
-                    if (gtL.size() != 1) return null;
-                    SegmentedObject prev = predL.get(0).getPrevious();
-                    SegmentedObject otherPrev = predL.get(1).getPrevious();
-                    if (prev == null) { // only accept if start of movie (assume division before start of movie)
-                        return (otherPrev == null && curFrame - parentTH.getFrame() <= i) ? predL : null;
-                    } else { // only accept if pred come from same lineage + tolerance constraint
-                        return (curFrame - prev.getFrame() <= i) && prev.equals(otherPrev) ? predL : null;
-                    }
-                } else return null;
-            };
-            BiPredicate<List<SegmentedObject>, Integer> trackMatch = (gtTrack, i) -> {
-                List<SegmentedObject> prevMatch = null;
-                for (int j = 0; j < gtTrack.size(); ++j) {
-                    List<SegmentedObject> curMatch = getMatching.apply(gtTrack.get(j), i);
-                    if (curMatch == null) return false;
-                    if (j > 0) { // test lineage between curMatch & prevMatch
-                        if (prevMatch.size() == 1 && curMatch.size() == 2) prevMatch.add(prevMatch.get(0));
-                        if (prevMatch.size() == curMatch.size()) {
-                            for (int k = 0; k < prevMatch.size(); ++k) {
-                                if (!prevMatch.get(k).equals(curMatch.get(k).getPrevious())) return false;
-                            }
-                        } else return false;
-                    }
-                    prevMatch = curMatch;
-                }
-                return true;
-            };
+            BiPredicate<List<SegmentedObject>, Integer> trackMatch = (gtTrack, i) -> trackMatch(graph, gtTrack, i, parentTH.getFrame());
             if (tol.length > 0) {
                 List<List<SegmentedObject>> gtTracks = SegmentedObjectUtils.getAllTracks(parentTrack, gtIdx, false, false).values().stream()
                         .filter(t -> t.stream().noneMatch(o -> GbyFExcluded.get(o.getFrame()).contains(o))) // exclude tracks with at least one excluded object
@@ -301,6 +258,159 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         }
     }
 
+
+    /**
+     * Metrics of this module summed over all frames, for objects that are not stored in parent objects (e.g. in-memory results of an optimization), with the matching parameters of this instance. Objects filters are not applied.
+     * @param groundTruth ground truth objects by frame (links stored in the objects)
+     * @param prediction predicted objects by frame (links stored in the objects)
+     * @param objectClassIdx object class of the predicted objects
+     * @param firstFrame first frame of the track (for division tolerance at the start)
+     * @return GtCount, PredictionCount, FalsePositive, FalseNegative, OverSegmentation, UnderSegmentationInter, UnderSegmentationIntra, Intersection, Union, (if tracking metrics are enabled) GtLinkCount, FalsePositiveLink, FalseNegativeLink, TrackCount and CompleteTrackCount_i for each mitosis frame tolerance i
+     */
+    public Map<String, Double> compute(Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, int objectClassIdx, int firstFrame) {
+        int gtClass = groundTruth.values().stream().flatMap(Collection::stream).mapToInt(SegmentedObject::getStructureIdx).findAny().orElse(objectClassIdx);
+        this.groundTruth.setSelectedClassIdx(gtClass);
+        this.objectClass.setSelectedClassIdx(objectClassIdx);
+        Map<Integer, Set<SegmentedObject>> noExclusion = new HashMapGetCreate.HashMapGetCreateRedirected<>(i -> Collections.emptySet());
+        OverlapMatcher<SegmentedObject> matcher = new OverlapMatcher<>(OverlapMatcher.segmentedObjectOverlap());
+        double absoluteOverlap = useCellSizeProportion.getSelected() ? sizeProportion.getDoubleValue() * ArrayUtil.median(groundTruth.values().stream().flatMap(Collection::stream).mapToDouble(o -> o.getRegion().size()).toArray()) : minOverlap.getDoubleValue();
+        switch (matchingMode.getSelectedEnum()) {
+            case OVERLAP_ABSOLUTE:
+                OverlapMatcher.filterLowOverlap(matcher, absoluteOverlap);
+                break;
+            case OVERLAP_PROPORTION:
+                OverlapMatcher.filterLowOverlapProportionSegmentedObject(matcher, minOverlapProp.getDoubleValue());
+                break;
+            case OVERLAP_PROPORTION_AND_ABSOLUTE:
+                OverlapMatcher.filterLowOverlapAbsoluteAndProportionSegmentedObject(matcher, minOverlapProp.getDoubleValue(), absoluteOverlap, false);
+                break;
+            case OVERLAP_PROPORTION_OR_ABSOLUTE:
+                OverlapMatcher.filterLowOverlapAbsoluteAndProportionSegmentedObject(matcher, minOverlapProp.getDoubleValue(), absoluteOverlap, true);
+                break;
+        }
+        ObjectGraph graph = new ObjectGraph(matcher, groundTruth, prediction, noExclusion, noExclusion, false);
+        boolean tracking = trackingMetrics.getSelected();
+        Map<String, Double> res = new LinkedHashMap<>();
+        for (String k : new String[]{"GtCount", "PredictionCount", "FalsePositive", "FalseNegative", "OverSegmentation", "UnderSegmentationInter", "UnderSegmentationIntra", "Intersection", "Union"}) res.put(k, 0.);
+        if (tracking) for (String k : new String[]{"GtLinkCount", "FalsePositiveLink", "FalseNegativeLink"}) res.put(k, 0.);
+        Set<Integer> frames = new TreeSet<>(groundTruth.keySet());
+        frames.addAll(prediction.keySet());
+        for (int f : frames) {
+            List<SegmentedObject> G = groundTruth.getOrDefault(f, Collections.emptyList()), P = prediction.getOrDefault(f, Collections.emptyList());
+            res.merge("GtCount", (double) G.size(), Double::sum);
+            res.merge("PredictionCount", (double) P.size(), Double::sum);
+            for (SegmentedObject g : G) {
+                long n = graph.getAllMatching(g, true).count();
+                if (n == 0) res.merge("FalseNegative", 1., Double::sum);
+                else if (n > 1) res.merge("OverSegmentation", n - 1., Double::sum);
+            }
+            for (SegmentedObject p : P) {
+                List<SegmentedObject> match = graph.getAllMatching(p, false).collect(Collectors.toList());
+                int n = match.size();
+                if (n == 0) res.merge("FalsePositive", 1., Double::sum);
+                else if (n > 1) res.merge(match.stream().map(SegmentedObject::getTrackHead).distinct().count() > 1 ? "UnderSegmentationInter" : "UnderSegmentationIntra", n - 1., Double::sum);
+            }
+            double inter = 0, union = 0;
+            for (SegmentedObject g : G) for (SegmentedObject p : graph.getAllMatching(g, true).collect(Collectors.toList())) {
+                double o = graph.getOverlap(g, p);
+                inter += o;
+                union += g.getRegion().size() + p.getRegion().size() - o;
+            }
+            res.merge("Intersection", inter, Double::sum);
+            res.merge("Union", union, Double::sum);
+            if (tracking) {
+                int[] fp_fn_total;
+                try {
+                    fp_fn_total = getTrackingErrors(graph, f, null);
+                } catch (RuntimeException e) {
+                    logger.error("link errors could not be computed at frame " + f, e);
+                    res.merge("LinkErrorsNotComputed", 1., Double::sum);
+                    continue;
+                }
+                res.merge("FalsePositiveLink", (double) fp_fn_total[0], Double::sum);
+                res.merge("FalseNegativeLink", (double) fp_fn_total[1], Double::sum);
+                res.merge("GtLinkCount", (double) fp_fn_total[2], Double::sum);
+            }
+        }
+        int[] tol = mitosisFrameTolerance.getArrayInt();
+        if (tracking && tol.length > 0) {
+            Collection<List<SegmentedObject>> gtTracks = groundTruth.values().stream().flatMap(Collection::stream).sorted(Comparator.comparingInt(SegmentedObject::getFrame))
+                    .collect(Collectors.groupingBy(SegmentedObject::getTrackHead, LinkedHashMap::new, Collectors.toList())).values();
+            res.put("TrackCount", (double) gtTracks.size());
+            for (int i : tol) res.put("CompleteTrackCount_" + i, (double) gtTracks.stream().filter(t -> trackMatch(graph, t, i, firstFrame)).count());
+        }
+        return res;
+    }
+
+    /**
+     * @return parameters used by {@link #compute} (object matching and tracking metrics)
+     */
+    public Parameter[] getMatchingParameters() {
+        return new Parameter[]{matchingModeCond, trackingMetricsCond};
+    }
+
+    public SegmentationAndTrackingMetrics setTrackingMetrics(boolean tracking) {
+        trackingMetrics.setSelected(tracking);
+        return this;
+    }
+
+    public SegmentationAndTrackingMetrics setMitosisFrameTolerance(int... tolerance) {
+        mitosisFrameTolerance.setValue(tolerance);
+        return this;
+    }
+
+    /**
+     * @return objects of the prediction matching {@param gt} (one object, or two objects of the same lineage when separated by no more than {@param i} frames from a division), null if none
+     */
+    static List<SegmentedObject> getMatching(ObjectGraph graph, SegmentedObject gt, int i, int firstFrame) {
+        Comparator<SegmentedObject> comp = Comparator.comparing(SegmentedObject::getTrackHead);
+        List<SegmentedObject> predL = graph.getAllMatching(gt, true).sorted(comp).collect(Collectors.toList());
+        List<SegmentedObject> gtL = graph.getAllMatching(predL.stream(), false).collect(Collectors.toList());
+        int curFrame = gt.getFrame();
+        if (predL.size() == 1) {
+            if (gtL.size() == 1) return predL;
+            else if (gtL.size() == 2) { // over-segmentation : test if GT divided before
+                SegmentedObject prev = gtL.get(0).getPrevious();
+                SegmentedObject otherPrev = gtL.get(1).getPrevious();
+                if (prev == null) { // only accept if start of movie (assume division before start of movie)
+                    return (otherPrev == null && curFrame - firstFrame <= i) ? predL : null;
+                } else { // only accept if gt come from same lineage + tolerance constraint
+                    return curFrame - prev.getFrame() <= i && prev.equals(otherPrev) ? predL : null;
+                }
+            } else return null;
+        } else if (predL.size() == 2) { // under-segmentation : test if pred divided before
+            if (gtL.size() != 1) return null;
+            SegmentedObject prev = predL.get(0).getPrevious();
+            SegmentedObject otherPrev = predL.get(1).getPrevious();
+            if (prev == null) { // only accept if start of movie (assume division before start of movie)
+                return (otherPrev == null && curFrame - firstFrame <= i) ? predL : null;
+            } else { // only accept if pred come from same lineage + tolerance constraint
+                return (curFrame - prev.getFrame() <= i) && prev.equals(otherPrev) ? predL : null;
+            }
+        } else return null;
+    }
+
+    /**
+     * @return whether ground truth track {@param gtTrack} is entirely matched by the prediction, links included (mitosis frame tolerance {@param i})
+     */
+    static boolean trackMatch(ObjectGraph graph, List<SegmentedObject> gtTrack, int i, int firstFrame) {
+        List<SegmentedObject> prevMatch = null;
+        for (int j = 0; j < gtTrack.size(); ++j) {
+            List<SegmentedObject> curMatch = getMatching(graph, gtTrack.get(j), i, firstFrame);
+            if (curMatch == null) return false;
+            if (j > 0) { // test lineage between curMatch & prevMatch
+                if (prevMatch.size() == 1 && curMatch.size() == 2) prevMatch.add(prevMatch.get(0));
+                if (prevMatch.size() == curMatch.size()) {
+                    for (int k = 0; k < prevMatch.size(); ++k) {
+                        if (!prevMatch.get(k).equals(curMatch.get(k).getPrevious())) return false;
+                    }
+                } else return false;
+            }
+            prevMatch = curMatch;
+        }
+        return true;
+    }
+
     @Override
     public ProcessingPipeline.PARENT_TRACK_MODE parentTrackMode() {
         return ProcessingPipeline.PARENT_TRACK_MODE.MULTIPLE_INTERVALS;
@@ -310,6 +420,16 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         final SimpleWeightedGraph<SegmentedObject, DefaultWeightedEdge> graphG2P;
         final Map<Integer, List<SegmentedObject>> groundTruth, prediction;
         final Map<Integer, Set<SegmentedObject>> groundTruthExcluded, predictionExcluded;
+        Set<SegmentedObject> groundTruthObjects;
+        /**
+         * @return whether {@param o} is a ground truth object (ground truth and predicted objects may belong to the same object class)
+         */
+        public boolean isGroundTruth(SegmentedObject o) {
+            synchronized (this) { // frames may be processed in parallel
+                if (groundTruthObjects == null) groundTruthObjects = groundTruth.values().stream().flatMap(Collection::stream).collect(toSet());
+            }
+            return groundTruthObjects.contains(o);
+        }
         public ObjectGraph(OverlapMatcher<SegmentedObject> matcher, Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, Map<Integer, Set<SegmentedObject>> groundTruthExcluded, Map<Integer, Set<SegmentedObject>> predictionExcluded, boolean parallel) {
             this.groundTruth = groundTruth;
             this.prediction = prediction;
@@ -664,7 +784,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         );
         // replace remaining objects by ground truth objects
         UnaryOperator<SegmentedObject> getGT = o -> {
-            if (o.getStructureIdx() == gtOCIdx) return o;
+            if (matchGraph.isGroundTruth(o)) return o;
             List<SegmentedObject> gtL = correctedMatchGraph.getAllMatching(o, false).collect(Collectors.toList());
             if (gtL.size()>1) {
                 logger.error("Remaining under-segmentation: {} -> {}", o, gtL);
@@ -673,11 +793,12 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
             else return null;
         };
         Utils.TriConsumer<SegmentedObject, List<SegmentedObject>,  Boolean> addLinkError = (o, errors, isFP) -> {
-            if (matchGraph.exclude(o, o.getStructureIdx() == gtOCIdx) || matchGraph.excludeMatching(o, o.getStructureIdx() == gtOCIdx)) return;
+            boolean oIsGT = matchGraph.isGroundTruth(o);
+            if (matchGraph.exclude(o, oIsGT) || matchGraph.excludeMatching(o, oIsGT)) return;
             fp_fn_total_Links[isFP ? 0 : 1]+=errors.size();
             if (prefix==null) return;
             String key = prefix + (isFP? "FalsePositiveLink" : "FalseNegativeLink");
-            if (o.getStructureIdx() == gtOCIdx) {
+            if (oIsGT) {
                 if (isFP) {
                     List<SegmentedObject> oPred = matchGraph.getAllMatching(o, true).collect(Collectors.toList());
                     if (oPred.isEmpty()) return;
@@ -685,7 +806,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                     else { // assign each error to each object
                         SegmentedObject mainPred = matchGraph.getMostOverlapping(o, true);
                         for (SegmentedObject e : errors) {
-                            if (e.getStructureIdx() == gtOCIdx) {
+                            if (matchGraph.isGroundTruth(e)) {
                                 Set<SegmentedObject> ePred = matchGraph.getAllMatching(e, true).collect(Collectors.toSet());
                                 if (ePred.isEmpty()) {
                                     mainPred.getMeasurements().addValue(key, 1); // assign to most overlapping
