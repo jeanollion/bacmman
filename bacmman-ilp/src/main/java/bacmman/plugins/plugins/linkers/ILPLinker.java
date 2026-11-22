@@ -88,6 +88,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
             .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight, maxLogOdds)
             .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight);
     ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, objectRewardCond);
+    BoundedNumberParameter linkProbabilityWeight = new BoundedNumberParameter("Link Probability Weight", 3, 0, 0, null).setHint("Only used when the tracker gives calibrated link probabilities (e.g. a link probability model): each link costs this weight × (-log P(link)), in addition to its distance cost. 0: not used" + UNIT);
+    BooleanParameter linkCostLogOdds = new BooleanParameter("Link Cost as Log-Odds", false).setHint("Form of the cost of the link probabilities (see <em>Link Probability Weight</em>). Not set: weight × (-log P). Set: weight × (-log-odds of P), clipped to ± the maximal log-odds: a likely link has a negative cost, on the same scale as the log-odds object reward. In this form the link probability can replace the distance cost, the gap cost and the gap distance penalty (set them to 0)");
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
     // track length
     static final String TRACK_DEF = "<br />A track is a sequence of linked objects without split or merge (gaps allowed); its length is counted in frames, gaps included. A track ends at a split or merge, and a new one starts after it";
@@ -160,6 +162,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         logOddsWeight.setValue(c.objectProbabilityWeight);
         maxLogOdds.setValue(c.maxLogOdds);
         probabilityWeight.setValue(c.probabilityWeight);
+        linkProbabilityWeight.setValue(c.linkProbabilityWeight);
+        linkCostLogOdds.setSelected(c.linkCostLogOdds);
         minTrackLength.setValue(c.minTrackLength);
         maxTrackLength.setValue(c.maxTrackLength);
         lengthWeight.setValue(c.trackLengthWeight);
@@ -235,6 +239,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.objectProbabilityWeight = logOddsWeight.getDoubleValue();
         c.maxLogOdds = maxLogOdds.getDoubleValue();
         c.probabilityWeight = probabilityWeight.getDoubleValue();
+        c.linkProbabilityWeight = linkProbabilityWeight.getDoubleValue();
+        c.linkCostLogOdds = linkCostLogOdds.getSelected();
         c.minTrackLength = minTrackLength.getIntValue();
         c.maxTrackLength = maxTrackLength.getIntValue();
         c.trackLength = getTrackLengthDistribution();
@@ -464,7 +470,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, secondaryCond, solverParameters};
+        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, linkProbabilityWeight, linkCostLogOdds, trackLengthParameters, trackQualityParameters, secondaryCond, solverParameters};
     }
 
     public ILPLinker setNumThreads(int numThreads) {

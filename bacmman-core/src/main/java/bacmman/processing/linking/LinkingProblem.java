@@ -33,6 +33,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     double minQuality = Double.NEGATIVE_INFINITY;
     double qualityThreshold = Double.NEGATIVE_INFINITY;
     double secondaryMinQuality = Double.NaN;
+    ToDoubleBiFunction<S, S> linkProbability;
     EventProbabilityProvider<S> eventProbabilities;
     BorderInfo<S> borderInfo, trackLengthBorderInfo;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
@@ -128,6 +129,26 @@ public class LinkingProblem<S extends GraphObject<S>> {
     public LinkingProblem<S> setSecondaryMinQuality(double secondaryMinQuality) {
         this.secondaryMinQuality = secondaryMinQuality;
         return this;
+    }
+
+    /**
+     * @param linkProbability calibrated probability that a candidate link (source: earlier frame, target: later frame) is a true link, e.g. from a logistic model of the distance, the gap and the qualities; used by linkers that support it (cost -w log P)
+     */
+    public LinkingProblem<S> setLinkProbability(ToDoubleBiFunction<S, S> linkProbability) {
+        this.linkProbability = linkProbability;
+        return this;
+    }
+
+    /**
+     * @return probability that the link between {@param source} and {@param target} is true, NaN if the problem has no link probability
+     */
+    public double getLinkProbability(S source, S target) {
+        if (linkProbability == null) return Double.NaN;
+        return source.getFrame() > target.getFrame() ? linkProbability.applyAsDouble(target, source) : linkProbability.applyAsDouble(source, target);
+    }
+
+    public boolean hasLinkProbability() {
+        return linkProbability != null;
     }
 
     public boolean hasSecondaryObjects() {

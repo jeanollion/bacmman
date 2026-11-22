@@ -180,6 +180,16 @@ public class ProcessingOptimizer {
         });
     }
 
+    java.util.function.Consumer<CuratedTracks.Track> candidateTransform;
+
+    /**
+     * Diagnostic: {@param transform} is applied to the candidate objects of each track (objects of its parent track) right before the tracking step, e.g. to replace their quality by an oracle value computed from the curated objects
+     */
+    public ProcessingOptimizer setCandidateTransform(java.util.function.Consumer<CuratedTracks.Track> transform) {
+        this.candidateTransform = transform;
+        return this;
+    }
+
     /**
      * Declares linking-stage parameters that change the segmentation step: the tracks are segmented again when their values change. A minimal quality applied after segmentation should rather be declared with {@link #setQualityFilter}, that does not segment again
      */
@@ -332,6 +342,7 @@ public class ProcessingOptimizer {
             Map<Integer, List<SegmentedObject>> ref = referenceCandidates(t, flush);
             ProcessingSteps.segment(pp, objectClassIdx, t.parentTrack, flush);
             Map<Integer, List<SegmentedObject>> cand = ref != null ? ref : t.result(objectClassIdx);
+            if (candidateTransform != null) candidateTransform.accept(t);
             ProcessingSteps.track(pp, objectClassIdx, t.parentTrack);
             return cand;
         });
@@ -348,6 +359,7 @@ public class ProcessingOptimizer {
             Map<Integer, List<SegmentedObject>> ref = referenceCandidates(t, flush);
             restoreCandidates(t, true);
             Map<Integer, List<SegmentedObject>> cand = ref != null ? ref : t.result(objectClassIdx);
+            if (candidateTransform != null) candidateTransform.accept(t);
             ProcessingSteps.track(pp, objectClassIdx, t.parentTrack);
             return cand;
         });

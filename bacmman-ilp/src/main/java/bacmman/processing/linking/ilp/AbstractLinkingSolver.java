@@ -98,7 +98,16 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         double dMax = e.eventOnly ? problem.getSplitMergeDistance() : problem.getMaxDistance();
         double distCost = Double.isFinite(dMax) && dMax > 0 ? costs.distanceWeight * e.squareDistance / (dMax * dMax) : 0;
         double bonus = costs.continuationBonus == 0 ? 0 : costs.continuationBonus * ((lowQuality[e.source] ? 1 : 0) + (lowQuality[e.target] ? 1 : 0));
-        return distCost + costs.gapCost * (e.frameDiff - 1) - bonus;
+        double linkCost = 0;
+        if (costs.linkProbabilityWeight != 0 && problem.hasLinkProbability()) {
+            double p = problem.getLinkProbability(graph.nodes.get(e.source), graph.nodes.get(e.target));
+            if (!Double.isNaN(p)) {
+                double pc = Math.min(1 - costs.minProbability, Math.max(costs.minProbability, p));
+                if (costs.linkCostLogOdds) linkCost = -costs.linkProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, Math.log(pc / (1 - pc))));
+                else linkCost = -costs.linkProbabilityWeight * Math.log(pc);
+            }
+        }
+        return distCost + costs.gapCost * (e.frameDiff - 1) - bonus + linkCost;
     }
 
     /**

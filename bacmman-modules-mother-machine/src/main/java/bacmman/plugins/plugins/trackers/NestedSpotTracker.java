@@ -46,6 +46,8 @@ import java.util.*;
 
 import org.jgrapht.graph.DefaultWeightedEdge;
 import bacmman.plugins.plugins.segmenters.SpotSegmenter;
+import bacmman.plugins.plugins.segmenters.BackgroundEstimation;
+import bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.DistanceComputationParameters;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotQuality;
@@ -75,6 +77,22 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     public enum SECONDARY_REFERENCE {ALL, MEDIUM}
     EnumChoiceParameter<SECONDARY_REFERENCE> secondaryReference = new EnumChoiceParameter<>("Ratio Reference", SECONDARY_REFERENCE.values(), SECONDARY_REFERENCE.ALL).setHint("Reference spots of the <em>Secondary Spot Ratio</em>. ALL: spots whose quality is at least <em>Min. Spot Quality</em>. MEDIUM: those of them whose quality is below the quality threshold of the linking algorithm (low-quality spots)");
     ConditionalParameter<Boolean> secondarySpotsCond = new ConditionalParameter<>(secondarySpots).setActionParameters(true, secondaryRatio, secondaryReference);
+    BooleanParameter probabilityModel = new BooleanParameter("Spot Probability Model", false).setHint("Replaces the quality of each spot by the log-odds that it is a true spot, given by a logistic model of spot features (calibrated on curated data, e.g. by the processing optimization): intensity features normalized by the background of the bacterium (gaussian and laplacian at the center, median and maximal values over the spot, size), quality given by the segmenter, distance to the contour of the bacterium, number of spots in the bacterium, and the best quality and distance of the spots that can be linked in the previous and next frames.<br />The minimal quality and the quality threshold of the linking algorithm are then in log-odds units (quality threshold 0: P(true) = 0.5, quality slope 1).<br />Only used when segmentation and tracking are run together, with a linking algorithm that uses quality (ILPLinker)");
+    TextParameter probabilityModelJSON = new TextParameter("Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization");
+    BoundedNumberParameter featureGaussianScale = new BoundedNumberParameter("Feature Smooth Scale", 1, 1, 0, 10).setHint("Scale (pixels) of the gaussian transform of the intensity features");
+    BoundedNumberParameter featureLaplacianScale = new BoundedNumberParameter("Feature Laplacian Scale", 1, 2, 1, 10).setHint("Scale (pixels) of the laplacian transform of the intensity features");
+    BackgroundEstimation featureBackground = new BackgroundEstimation().setMethod(BackgroundEstimation.METHOD.MODE_FIT);
+    ArrayNumberParameter featureScales = new ArrayNumberParameter("Feature Scales", 0, new BoundedNumberParameter("Scale", 2, 2, 0.5, 10)).setSorted(true).setValue(1, 1.5, 2, 2.5, 3).setHint("Scales (pixels) of the gaussian and laplacian transforms whose values at the center of the spot are features of the spot probability model");
+    ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
+    BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (relative to the maximal linking distance between successive frames, gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
+    TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization");
+    public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
+    EnumChoiceParameter<LINK_FEATURE_SET> linkFeatureSet = new EnumChoiceParameter<>("Link Features", LINK_FEATURE_SET.values(), LINK_FEATURE_SET.DISTANCE).setHint("Features of the link model, in addition to the distance (relative to the maximal linking distance between successive frames, gap penalty included), its square and the number of missing frames:<ul>" +
+            "<li>DISTANCE: none</li>" +
+            "<li>DISTANCE_BRIGHTNESS: normalized median gaussian value of the two spots (see Spot Probability Model) and the lower of the two</li>" +
+            "<li>DISTANCE_PROBABILITY: log-odds of the two spots given by the spot probability model, and the lower of the two (requires the spot probability model)</li>" +
+            "<li>DISTANCE_PROBABILITY_VECTOR: DISTANCE_PROBABILITY and the differences between the spot vectors of the two spots (absolute differences of the normalized median gaussian and laplacian values, of the maximal gaussian value and of the logarithm of the size): similar spots are more likely the same spot</li></ul>");
+    ConditionalParameter<Boolean> linkModelCond = new ConditionalParameter<>(linkModel).setActionParameters(true, linkFeatureSet, linkModelJSON);
     SpotQuality spotQuality = new SpotQuality();
     NumberParameter gapPenalty = new BoundedNumberParameter("Gap Distance Penalty", 2, 0.15, 0, null).setHint("Makes links across missing frames less likely: each missing frame adds this value to the distance between the two spots. Increase it to favour links between consecutive frames over links across gaps.<br />For two spots separated by n missing frames, the linking distance is d + n × penalty, where d is the distance corrected for bacteria growth and motion. It is compared to <em>Maximum Linking Distance</em>"+calibrationTT);
     EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>("Bacteria Growth Mode", BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint("How the spots are assumed to move when their bacterium grows. Choose it according to where the bacteria grow:<ul><li>"+ BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL+": growth is uniform along the bacterium: a spot keeps its relative position between the poles (e.g. at 30% of the length)</li><li>"+ BacteriaSpineLocalizer.PROJECTION.NEAREST_POLE+": growth happens at mid-cell (<em>midcell expansion</em>): a spot keeps its distance to its nearest pole</li><li>"+ BacteriaSpineLocalizer.PROJECTION.IDENTITY+": no growth correction: a spot keeps its distance to the first pole</li></ul>Technical: the rule is applied to the curvilinear coordinate (distance along the spine), from frame to frame along the lineage. At a division, the two daughter bacteria are considered end to end as a single bacterium (sum of their spine lengths): the coordinate is computed in this virtual bacterium, then expressed in the daughter that contains it");
@@ -83,7 +101,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     BooleanParameter calibration = new BooleanParameter("Use calibrated distance", true).setHint("Unit of the distance parameters: µm if set (using the calibration of the images), pixels otherwise.<br />Applies to <em>Maximum Linking Distance (FTF)</em>, <em>Maximum Linking Distance</em> and <em>Gap Distance Penalty</em>");
     EnumChoiceParameter<BacteriaSpineLocalizer.COORDINATES_3D> coordinates3D = BacteriaSpineLocalizer.getCoordinates3DParameter("3D Coordinate System", false);
     PluginParameter<bacmman.plugins.Linker> linker = new PluginParameter<>("Linking Algorithm", bacmman.plugins.Linker.class, new bacmman.plugins.plugins.linkers.NestedSpotLAPLinker(), false).setEmphasized(true).setHint("Algorithm that selects the links between spots, using the distances defined by this tracker (spine coordinates, growth mode, gap penalty...). Its parameters define which spots can be linked (maximal distances, maximal gap, splits / merges) and, if the algorithm supports it, how spot quality is used.<ul><li>NestedSpotLAPLinker (default): LAP algorithm (frame-to-frame linking then gap closing), with rules for low-quality spots when segmentation and tracking are run together</li><li>ILPLinker: global optimization of links and spots (spots discarded by the linker are removed when segmentation and tracking are run together)</li></ul>Distances of the linking algorithm are in the unit of this tracker (see <em>Use calibrated distance</em>)");
-    Parameter[] parameters = new Parameter[]{segmenter, compartmentStructure, projectionType, projectOnSameSide, distanceMode, coordinates3D, gapPenalty, calibration, spotQuality.getParameter(), minSpotQuality, secondarySpotsCond, linker};
+    Parameter[] parameters = new Parameter[]{segmenter, compartmentStructure, projectionType, projectOnSameSide, distanceMode, coordinates3D, gapPenalty, calibration, spotQuality.getParameter(), probabilityModelCond, minSpotQuality, secondarySpotsCond, linkModelCond, linker};
 
     static String toolTipSimple = "<b>Tracker for spots inside bacteria</b><br />" +
             "Links spots (e.g. fluorescent foci) detected inside bacteria that are already segmented and tracked. Distances between spots are corrected for the motion and the growth of the bacteria, and spots are only linked within the same bacterium lineage (including across divisions)." +
@@ -214,7 +232,201 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
      * @return minimal quality of the spots kept by the segmentation step: with secondary spots, all spots are kept (secondary spots are chosen before linking, see {@link #secondaryMinQuality})
      */
     double effectiveMinSpotQuality() {
-        return secondarySpots.getSelected() ? Double.NEGATIVE_INFINITY : minSpotQuality.getDoubleValue();
+        return secondarySpots.getSelected() || probabilityModel.getSelected() ? Double.NEGATIVE_INFINITY : minSpotQuality.getDoubleValue(); // the minimal quality is then applied before linking (secondary spots, or quality given by the probability model)
+    }
+
+    public static final String SEGMENTER_QUALITY = "Segmenter Quality";
+    static final int G_MEDIAN = Arrays.asList(SpotFeatures.FIXED).indexOf(SpotFeatures.G_MEDIAN);
+    static final String[] TEMPORAL_FEATURES = {"has previous", "previous G median", "previous distance", "has next", "next G median", "next distance"};
+
+    /**
+     * @return names of the features of the spot probability model: intensity features (see {@link SpotFeatures}) then temporal features. No position feature: the segmenter quality is not a feature either, since the model replaces it
+     */
+    public String[] featureNames() {
+        List<String> f = new ArrayList<>(Arrays.asList(SpotFeatures.featureNames(featureScales.getArrayDouble())));
+        f.addAll(Arrays.asList(TEMPORAL_FEATURES));
+        return f.toArray(new String[0]);
+    }
+
+    static double segmenterQuality(SegmentedObject o) {
+        Object q = o.getAttribute(SEGMENTER_QUALITY);
+        return q instanceof Number ? ((Number) q).doubleValue() : o.getRegion().getQuality();
+    }
+
+    /**
+     * Features of the spots of {@param parentTrack} used by the spot probability model (see {@link #featureNames()}): intensity features normalized by the background of the bacterium ({@link SpotFeatures}),
+     * and for the previous (resp. next) frame: whether a spot can be linked (within the maximal linking distance between successive frames, with the distance of this tracker), the highest normalized median gaussian value of these spots and the distance to the closest spot relative to the maximal distance (capped at 3)
+     */
+    public Map<SegmentedObject, double[]> spotFeatures(int structureIdx, List<SegmentedObject> parentTrack) {
+        SpotContext ctx = prepare(structureIdx, parentTrack, true);
+        return spotFeatures(structureIdx, parentTrack, ctx);
+    }
+
+    Map<SegmentedObject, double[]> spotFeatures(int structureIdx, List<SegmentedObject> parentTrack, SpotContext ctx) {
+        Map<SegmentedObject, double[]> res = new HashMap<>();
+        Map<Integer, List<SegmentedObject>> byFrame = new HashMap<>();
+        Map<SegmentedObject, NestedSpot> spots = new HashMap<>();
+        boolean includeLQ = ctx.distParams.includeLQ;
+        ctx.distParams.includeLQ = true;
+        double[] scales = featureScales.getArrayDouble();
+        int nI = SpotFeatures.featureNames(scales).length, nF = nI + TEMPORAL_FEATURES.length;
+        for (SegmentedObject p : parentTrack) {
+            Stream<SegmentedObject> cs = p.getChildren(structureIdx);
+            if (cs == null) continue;
+            List<SegmentedObject> children = cs.collect(Collectors.toList());
+            if (children.isEmpty()) continue;
+            byFrame.put(p.getFrame(), children);
+            List<Region> regions = children.stream().map(SegmentedObject::getRegion).collect(Collectors.toList());
+            double[][] fi = SpotFeatures.intensityFeatures(p.getPreFilteredImage(structureIdx), regions, r -> ctx.mutationMapParentBacteria.get(r), p, scales, featureGaussianScale.getDoubleValue(), featureLaplacianScale.getDoubleValue(), featureBackground);
+            for (int i = 0; i < children.size(); ++i) {
+                SegmentedObject o = children.get(i);
+                double[] f = new double[nF];
+                System.arraycopy(fi[i], 0, f, 0, nI);
+                res.put(o, f);
+                NestedSpot sp = ctx.toSpot(o.getRegion());
+                if (sp != null) spots.put(o, sp);
+            }
+        }
+        double maxD = ctx.maxLinkingDistance;
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            for (SegmentedObject o : e.getValue()) {
+                double[] f = res.get(o);
+                NestedSpot so = spots.get(o);
+                for (int dir = 0; dir < 2; ++dir) {
+                    int off = nI + 3 * dir;
+                    List<SegmentedObject> other = byFrame.get(e.getKey() + (dir == 0 ? -1 : 1));
+                    double bestQ = Double.NaN, minD = Double.POSITIVE_INFINITY;
+                    if (so != null && other != null) for (SegmentedObject t : other) {
+                        NestedSpot st = spots.get(t);
+                        if (st == null) continue;
+                        double d = Math.sqrt(dir == 0 ? st.squareDistanceTo(so) : so.squareDistanceTo(st));
+                        if (!Double.isFinite(d)) continue;
+                        minD = Math.min(minD, d);
+                        if (d <= maxD) {
+                            double q = res.get(t)[G_MEDIAN];
+                            if (Double.isNaN(bestQ) || q > bestQ) bestQ = q;
+                        }
+                    }
+                    f[off] = Double.isNaN(bestQ) ? 0 : 1;
+                    f[off + 1] = bestQ; // NaN if none: replaced by the training mean, see has previous / next
+                    f[off + 2] = Double.isFinite(minD) && maxD > 0 ? Math.min(3, minD / maxD) : 3;
+                }
+            }
+        }
+        ctx.distParams.includeLQ = includeLQ;
+        return res;
+    }
+
+    /** spot vector: features of a spot compared between the two spots of a link (DISTANCE_PROBABILITY_VECTOR) */
+    static final String[] SPOT_VECTOR = {"G median", "L median", "G max", "log size"};
+    static final int[] SPOT_VECTOR_IDX = Arrays.stream(SPOT_VECTOR).mapToInt(n -> Arrays.asList(SpotFeatures.FIXED).indexOf(n)).toArray();
+
+    public static String[] linkFeatureNames(LINK_FEATURE_SET set) {
+        List<String> res = new ArrayList<>(Arrays.asList("distance", "distance^2", "gap"));
+        switch (set) {
+            case DISTANCE_BRIGHTNESS: res.addAll(Arrays.asList("source G median", "target G median", "min G median")); break;
+            case DISTANCE_PROBABILITY_VECTOR:
+                res.addAll(Arrays.asList("source log-odds", "target log-odds", "min log-odds"));
+                for (String v : SPOT_VECTOR) res.add("|delta " + v + "|");
+                break;
+            case DISTANCE_PROBABILITY: res.addAll(Arrays.asList("source log-odds", "target log-odds", "min log-odds")); break;
+            default: break;
+        }
+        return res.toArray(new String[0]);
+    }
+
+    public String[] linkFeatureNames() {
+        return linkFeatureNames(linkFeatureSet.getSelectedEnum());
+    }
+
+    /**
+     * @param fa features of the source spot (see {@link #featureNames()})
+     * @param la log-odds of the source spot (spot probability model), NaN if none
+     */
+    static double[] linkFeatures(NestedSpot a, NestedSpot b, double[] fa, double[] fb, double la, double lb, double maxD, LINK_FEATURE_SET set) {
+        double d = Math.sqrt(a.squareDistanceTo(b)) / (maxD > 0 ? maxD : 1);
+        double[] base = {d, d * d, b.getFrame() - a.getFrame() - 1};
+        switch (set) {
+            case DISTANCE_BRIGHTNESS: return new double[]{d, d * d, base[2], fa[G_MEDIAN], fb[G_MEDIAN], Math.min(fa[G_MEDIAN], fb[G_MEDIAN])};
+            case DISTANCE_PROBABILITY: return new double[]{d, d * d, base[2], la, lb, Math.min(la, lb)};
+            case DISTANCE_PROBABILITY_VECTOR: {
+                double[] r = new double[6 + SPOT_VECTOR_IDX.length];
+                r[0] = d; r[1] = d * d; r[2] = base[2]; r[3] = la; r[4] = lb; r[5] = Math.min(la, lb);
+                for (int i = 0; i < SPOT_VECTOR_IDX.length; ++i) r[6 + i] = Math.abs(fa[SPOT_VECTOR_IDX[i]] - fb[SPOT_VECTOR_IDX[i]]);
+                return r;
+            }
+            default: return base;
+        }
+    }
+
+    /** @return spot probability model, null if not set */
+    bacmman.processing.optimization.LogisticModel spotModel() {
+        if (!probabilityModel.getSelected()) return null;
+        String json = probabilityModelJSON.getValue();
+        if (json == null || json.trim().isEmpty()) return null;
+        return bacmman.processing.optimization.LogisticModel.fromJSON(json);
+    }
+
+    boolean linkModelNeedsSpotModel() {
+        LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
+        return LINK_FEATURE_SET.DISTANCE_PROBABILITY.equals(set) || LINK_FEATURE_SET.DISTANCE_PROBABILITY_VECTOR.equals(set);
+    }
+
+    /**
+     * Candidate links of the spots of {@param parentTrack} (frame difference at most the maximal gap + 1, distance within the maximal distances of the linking algorithm), with their features (see {@link #LINK_FEATURES})
+     * @return for each candidate link: {source object, target object, features}
+     */
+    public List<Object[]> candidateLinks(int structureIdx, List<SegmentedObject> parentTrack) {
+        SpotContext ctx = prepare(structureIdx, parentTrack, true);
+        boolean includeLQ = ctx.distParams.includeLQ;
+        ctx.distParams.includeLQ = true;
+        Map<Integer, List<SegmentedObject>> byFrame = new TreeMap<>();
+        Map<SegmentedObject, NestedSpot> spots = new HashMap<>();
+        for (SegmentedObject p : parentTrack) {
+            Stream<SegmentedObject> cs = p.getChildren(structureIdx);
+            if (cs == null) continue;
+            cs.forEach(o -> {
+                NestedSpot sp = ctx.toSpot(o.getRegion());
+                if (sp == null) return;
+                spots.put(o, sp);
+                byFrame.computeIfAbsent(o.getFrame(), f -> new ArrayList<>()).add(o);
+            });
+        }
+        Map<SegmentedObject, double[]> sf = spotFeatures(structureIdx, parentTrack, ctx);
+        bacmman.processing.optimization.LogisticModel sm = spotModel();
+        if (linkModelNeedsSpotModel() && sm == null) throw new IllegalArgumentException("Link features " + linkFeatureSet.getSelectedEnum() + " require the spot probability model");
+        LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
+        List<Object[]> res = new ArrayList<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            for (int d = 1; d <= ctx.maxFrameDiff; ++d) {
+                List<SegmentedObject> next = byFrame.get(e.getKey() + d);
+                if (next == null) continue;
+                double maxD = d == 1 ? ctx.maxLinkingDistance : ctx.maxLinkingDistanceGC;
+                for (SegmentedObject a : e.getValue()) for (SegmentedObject b : next) {
+                    double d2 = spots.get(a).squareDistanceTo(spots.get(b));
+                    if (!(d2 <= maxD * maxD)) continue;
+                    double[] fa = sf.get(a), fb = sf.get(b);
+                    res.add(new Object[]{a, b, linkFeatures(spots.get(a), spots.get(b), fa, fb, sm == null ? Double.NaN : sm.logit(fa), sm == null ? Double.NaN : sm.logit(fb), ctx.maxLinkingDistance, set)});
+                }
+            }
+        }
+        ctx.distParams.includeLQ = includeLQ;
+        return res;
+    }
+
+    /**
+     * With the spot probability model: the quality of each spot is replaced by its log-odds of being a true spot (the segmenter quality is kept as attribute {@link #SEGMENTER_QUALITY})
+     */
+    void applyProbabilityModel(Map<SegmentedObject, double[]> features) {
+        if (!probabilityModel.getSelected()) return;
+        String json = probabilityModelJSON.getValue();
+        if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Spot probability model: no model set");
+        bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length);
+        features.forEach((o, f) -> {
+            if (o.getAttribute(SEGMENTER_QUALITY) == null) o.setAttribute(SEGMENTER_QUALITY, o.getRegion().getQuality());
+            o.getRegion().setQuality(model.logit(f));
+        });
     }
 
     /**
@@ -462,6 +674,8 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     }
 
     bacmman.processing.linking.LinkingProblem<NestedSpot> linkingProblem(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge, SpotContext ctx) {
+        Map<SegmentedObject, double[]> sf = LQSpots && probabilityModel.getSelected() || linkModel.getSelected() ? spotFeatures(structureIdx, parentTrack, ctx) : null;
+        if (LQSpots) applyProbabilityModel(sf);
         ctx.distParams.includeLQ = true;
         bacmman.processing.matching.GraphObjectMapper<NestedSpot> mapper = new bacmman.processing.matching.GraphObjectMapper.GraphObjectMapperImpl<>();
         SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), structureIdx).forEach(o -> {
@@ -474,6 +688,22 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         problem.setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.or(problem.getBorderInfo(), bacmman.processing.linking.BorderInfo.parentEdges(s -> bacteria.get(mapper.getRegion(s)))));
         ctx.linker.configure(problem);
         problem.setSplitAndMerge(allowSplit, allowMerge);
+        if (linkModel.getSelected()) {
+            String json = linkModelJSON.getValue();
+            if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Link probability model: no model set");
+            bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+            if (lm.numFeatures() != linkFeatureNames().length) throw new IllegalArgumentException("Link probability model: " + lm.numFeatures() + " features, expected " + linkFeatureNames().length + " (" + linkFeatureSet.getSelectedEnum() + ")");
+            bacmman.processing.optimization.LogisticModel sm = spotModel();
+            if (linkModelNeedsSpotModel() && sm == null) throw new IllegalArgumentException("Link features " + linkFeatureSet.getSelectedEnum() + " require the spot probability model");
+            Map<Region, double[]> features = new HashMap<>(), logOdds = new HashMap<>();
+            sf.forEach((o, f) -> {
+                features.put(o.getRegion(), f);
+                if (sm != null) logOdds.put(o.getRegion(), new double[]{sm.logit(f)});
+            });
+            double maxD = ctx.maxLinkingDistance;
+            LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
+            problem.setLinkProbability((a, b) -> lm.probability(linkFeatures(a, b, features.get(a.getRegion()), features.get(b.getRegion()), sm == null ? Double.NaN : logOdds.get(a.getRegion())[0], sm == null ? Double.NaN : logOdds.get(b.getRegion())[0], maxD, set)));
+        }
         if (LQSpots) {
             problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), problem.getQualityThreshold());
             if (secondarySpots.getSelected()) {
