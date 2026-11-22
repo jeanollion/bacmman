@@ -365,10 +365,11 @@ public class DiSTNet2DLinkingBenchmark {
             }
             if (withPP) setPostProcessing(pp, true, configuredPP);
             ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setMinRelativeImprovement(Double.parseDouble(System.getProperty("dn.minImprovement", "0.003"))).setLogger(m -> log(v + " " + m));
+            if (System.getProperty("dn.objective", "AOGM").equals("STM")) opt.setTrackingObjective(new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective());
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
             if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
                 setChoice(p, "Object Reward", "PROBABILITY");
-                log(v + " " + opt.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher()));
+                log(v + " " + opt.calibrateQuality(new bacmman.plugins.plugins.optimization.AOGMObjective().getMatcher()));
             }
             if (alternatives && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrateAlternatives", "true"))) calibrateAlternatives(v, opt, p, processedOC, train);
             if (ilp && flags.contains("L") && tunedBase == null) calibrateLinks(v, opt, p, processedOC, train);
@@ -382,6 +383,7 @@ public class DiSTNet2DLinkingBenchmark {
                     if (Boolean.parseBoolean(System.getProperty("dn.ilp.split", "true"))) specs.add(spec(p, "Split Cost", 0.02, 20, true));
                     specs.add(spec(p, "Event Probability Weight", 0.01, 20, true));
                     if (ParameterSpec.find(p, "Object Reward Weight") != null && !noSelection) specs.add(spec(p, "Object Reward Weight", 0.01, 20, true));
+                    if (flags.contains("L")) specs.add(spec(p, "Link Evidence Weight", 0.05, 20, true));
                     if (alternatives) {
                         specs.add(spec(p, "Alternative Cost", -5, 5, false));
                         specs.add(spec(p, "Segmenter Cost Weight", 0.01, 20, true));

@@ -245,14 +245,15 @@ class DiSTNet2DLinking {
     }
 
     /**
-     * @return additional cost of a link with the calibrated link evidence: - weight × log-odds (clipped to ± 5), 0 if not calibrated
+     * @return additional cost of a link with the calibrated link evidence: - weight × log(P(true link)) (≥ 0: a link is never a reward, otherwise the solver would add links to collect rewards; P is clipped to 1e-4), 0 if not calibrated
      */
     double linkCost(SegmentedObject source, SegmentedObject target) {
         if (linkCoefficients == null) return 0;
         double[] f = linkFeatures(source, target);
         double l = linkCoefficients[f.length];
         for (int i = 0; i < f.length; ++i) l += linkCoefficients[i] * f[i];
-        return -linkWeight * Math.max(-5, Math.min(5, l));
+        double p = 1 / (1 + Math.exp(-l));
+        return -linkWeight * Math.log(Math.max(1e-4, p));
     }
 
     EventProbabilityProvider<SegmentedObject> eventProbabilities() {
