@@ -295,7 +295,7 @@ public class DiSTNet2DLinkingBenchmark {
                 }
                 continue;
             }
-            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
+            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, M merges allowed, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
             boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
             String flags = (ilp ? v.substring(3) : v.substring(1));
             if (withPP) flags = flags.substring(0, flags.length() - 2);
@@ -309,10 +309,11 @@ public class DiSTNet2DLinkingBenchmark {
                     applyOverrides(pp, System.getProperty("dn.alt.set", ""));
                 }
                 if (center) setChoice(pp, "Link Distance", "CENTER");
+                if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true); // merges (e.g. under-segmented objects), cost from the predicted probability of several backward links
                 if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
             }
             if (withPP) setPostProcessing(pp, true, configuredPP);
-            ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setLogger(m -> log(v + " " + m));
+            ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setMinRelativeImprovement(Double.parseDouble(System.getProperty("dn.minImprovement", "0.003"))).setLogger(m -> log(v + " " + m));
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
             if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
                 setChoice(p, "Object Reward", "PROBABILITY");

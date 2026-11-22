@@ -1,5 +1,6 @@
 package bacmman.plugins.plugins.trackers;
 
+import bacmman.data_structure.Region;
 import bacmman.data_structure.SegmentedObject;
 import bacmman.data_structure.SegmentedObjectUtils;
 import bacmman.data_structure.Voxel;
@@ -149,6 +150,56 @@ class DiSTNet2DLinking {
             }
         }
         return d * d;
+    }
+
+    /**
+     * Split of an under-segmented object by its predicted backward displacement: each pixel of {@param o} translated by its displacement (gap 0) falls into one of the objects of the previous frame ({@param previous}); pixels are grouped by this object (pixels that fall into none join the group of their nearest grouped pixel). The displacement of each pixel is trained to point to the center of the object it belongs to at the previous frame, so an object made of two cells points into two different objects; the daughters of a division all point into the mother
+     * @param minSize parts smaller than this size are not kept (their pixels join the nearest part)
+     * @return the parts (at least 2), or an empty list
+     */
+    List<Region> displacementSplit(SegmentedObject o, Collection<SegmentedObject> previous, double minSize) {
+        if (previous.size() < 2 || pred.dxBW == null || pred.dxBW[0] == null) return Collections.emptyList();
+        Image dx = pred.dxBW[0].get(o.getParent()), dy = pred.dyBW[0].get(o.getParent());
+        if (dx == null || dy == null) return Collections.emptyList();
+        SegmentedObject anyPrev = previous.iterator().next();
+        Offset trans = anyPrev.getParent().getBounds().duplicate().translate(o.getParent().getBounds().duplicate().reverseOffset());
+        Map<SegmentedObject, Set<Voxel>> groups = new LinkedHashMap<>();
+        List<Voxel> unassigned = new ArrayList<>();
+        for (Voxel v : o.getRegion().getVoxels()) {
+            double ddx = dx.getPixelWithOffset(v.x, v.y, v.z), ddy = dy.getPixelWithOffset(v.x, v.y, v.z);
+            Point p = new Point((float) (v.x - ddx), (float) (v.y - ddy), (float) v.z).translate(trans);
+            SegmentedObject target = null;
+            for (SegmentedObject q : previous) if (DiSTNet2D.isIncluded(p, q.getBounds(), false) && q.getRegion().contains(p)) {
+                target = q;
+                break;
+            }
+            if (target == null) unassigned.add(v);
+            else groups.computeIfAbsent(target, k -> new HashSet<>()).add(v.duplicate());
+        }
+        // small groups are dissolved
+        List<SegmentedObject> small = groups.entrySet().stream().filter(e -> e.getValue().size() < minSize).map(Map.Entry::getKey).collect(java.util.stream.Collectors.toList());
+        for (SegmentedObject q : small) unassigned.addAll(groups.remove(q));
+        if (groups.size() < 2) return Collections.emptyList();
+        for (Voxel v : unassigned) { // nearest grouped pixel
+            Set<Voxel> best = null;
+            double bd = Double.POSITIVE_INFINITY;
+            for (Set<Voxel> g : groups.values()) for (Voxel w : g) {
+                double d = v.getDistanceSquare(w);
+                if (d < bd) {
+                    bd = d;
+                    best = g;
+                }
+            }
+            best.add(v.duplicate());
+        }
+        List<Region> res = new ArrayList<>();
+        Region r0 = o.getRegion();
+        for (Set<Voxel> g : groups.values()) {
+            Region r = new Region(g, 1, r0.is2D(), r0.getScaleXY(), r0.getScaleZ()).setIsAbsoluteLandmark(r0.isAbsoluteLandMark());
+            r.setCenter(bacmman.processing.Medoid.computeMedoid(r));
+            res.add(r);
+        }
+        return res;
     }
 
     EventProbabilityProvider<SegmentedObject> eventProbabilities() {

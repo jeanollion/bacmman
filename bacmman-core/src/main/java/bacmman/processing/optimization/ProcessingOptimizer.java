@@ -28,6 +28,7 @@ public class ProcessingOptimizer {
     SegmentationObjective segmentationObjective;
     TrackingObjective trackingObjective;
     int maxEvaluations = 60;
+    double minRelativeImprovement = 0;
     Consumer<String> logger = s -> {};
     /** linking-stage parameters whose change requires to segment again */
     final Set<ParameterSpec> resegment = new HashSet<>();
@@ -97,6 +98,14 @@ public class ProcessingOptimizer {
 
     public ProcessingOptimizer setMaxEvaluations(int maxEvaluations) {
         this.maxEvaluations = maxEvaluations;
+        return this;
+    }
+
+    /**
+     * @param minRelativeImprovement see {@link CompassSearch#setMinRelativeImprovement}
+     */
+    public ProcessingOptimizer setMinRelativeImprovement(double minRelativeImprovement) {
+        this.minRelativeImprovement = minRelativeImprovement;
         return this;
     }
 
@@ -331,7 +340,7 @@ public class ProcessingOptimizer {
             history.add(new CompassSearch.Evaluation(new double[0], score));
         } else {
             List<TunableParameter> params = numeric.stream().map(s -> s.tunable(pipeline)).collect(Collectors.toList());
-            List<CompassSearch.Evaluation> h = new CompassSearch(params).setMaxEvaluations(maxEvaluations).setLogger(m -> logger.accept(prefix + ": " + m)).minimize(p -> {
+            List<CompassSearch.Evaluation> h = new CompassSearch(params).setMaxEvaluations(maxEvaluations).setMinRelativeImprovement(minRelativeImprovement).setLogger(m -> logger.accept(prefix + ": " + m)).minimize(p -> {
                 ObjectiveScore r = objective.get();
                 logger.accept(prefix + ": " + p + " -> " + r);
                 return r.value;

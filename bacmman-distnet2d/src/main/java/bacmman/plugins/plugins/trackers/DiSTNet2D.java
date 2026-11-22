@@ -276,6 +276,12 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         double tol = Math.max(1, contactDistThld.getDoubleValue());
         if (!BoundingBox.intersect2D(a.getBounds(), b.getBounds(), (int) Math.ceil(tol))) return Double.NaN;
         Image edmI = edm instanceof DiskBackedImage ? ((DiskBackedImage) edm).getImage() : edm;
+        // EDM cropped around the two objects (the segmenter works on the whole image it is given)
+        MutableBoundingBox bds = new MutableBoundingBox(a.getBounds()).union(b.getBounds());
+        int m = (int) Math.ceil(tol) + 2;
+        bds.extend(new SimpleBoundingBox(-m, m, -m, m, 0, 0));
+        BoundingBox inter = BoundingBox.getIntersection(bds, edmI.getBoundingBox());
+        if (inter.sizeX() > 0 && inter.sizeY() > 0 && (inter.sizeX() < edmI.sizeX() || inter.sizeY() < edmI.sizeY())) edmI = edmI.cropWithOffset(inter);
         List<Region> l = new ArrayList<>(2);
         l.add(a.getRegion().duplicate());
         l.add(b.getRegion().duplicate());
@@ -394,7 +400,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
      * @param costOffset receives the cost of hypotheses (a split cost is shared by its parts)
      * @return cover groups
      */
-    List<List<SegmentedObject>> alternatives(int objectClassIdx, List<SegmentedObject> parentTrack, Linker.LinkingResult<SegmentedObject> res, PredictionResults prediction, List<SegmentedObject> hypotheses, Map<SegmentedObject, Double> rewardScale, Map<SegmentedObject, Double> costOffset) {
+    List<List<SegmentedObject>> alternatives(int objectClassIdx, List<SegmentedObject> parentTrack, Linker.LinkingResult<SegmentedObject> res, PredictionResults prediction, DiSTNet2DLinking linking, List<SegmentedObject> hypotheses, Map<SegmentedObject, Double> rewardScale, Map<SegmentedObject, Double> costOffset) {
         Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
         if (byFrame.isEmpty()) return Collections.emptyList();
         int minF = byFrame.keySet().stream().mapToInt(i -> i).min().getAsInt(), maxF = byFrame.keySet().stream().mapToInt(i -> i).max().getAsInt();
@@ -410,8 +416,19 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             double v = mergeValue(seg, prediction, key.key, key.value, contactF);
             if (!Double.isNaN(v)) toMerge.put(key, v);
         };
+        Map<SegmentedObject, List<Region>> displacementSplits = new HashMap<>();
+        double minSize = Math.max(minObjectSize.getDoubleValue(), 1);
         for (List<SegmentedObject> l : byFrame.values()) for (SegmentedObject o : l) {
             List<SegmentedObject> next = g.getAllNexts(o), prev = g.getAllPrevious(o);
+            // under-segmentation: several predicted backward links, or a merge: split by the backward displacement
+            double[] lmBW = linking.linkMultiplicity(o, false);
+            if (prev.size() > 1 || (lmBW != null && lmBW[1] > 0.5)) {
+                List<SegmentedObject> prevF = byFrame.get(o.getFrame() - 1);
+                if (prevF != null) {
+                    List<Region> parts = linking.displacementSplit(o, prevF, minSize);
+                    if (parts.size() >= 2) displacementSplits.put(o, parts);
+                }
+            }
             boolean event = next.size() > 1 || prev.size() > 1 || (prev.isEmpty() && o.getFrame() > minF) || (next.isEmpty() && o.getFrame() < maxF);
             if (!event) continue;
             toSplit.add(o);
@@ -420,11 +437,23 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         }
         int[] idx = new int[]{100000};
         Map<SegmentedObject, List<SegmentedObject>> parts = new HashMap<>();
-        for (SegmentedObject o : toSplit) {
-            List<Region> regions = new ArrayList<>();
-            double v = splitValue(seg, prediction, o, regions);
-            if (Double.isNaN(v)) continue;
-            double size = o.getRegion().size(), cost = alternativeCost(v, false);
+        Set<SegmentedObject> allSplit = new LinkedHashSet<>(displacementSplits.keySet());
+        allSplit.addAll(toSplit);
+        for (SegmentedObject o : allSplit) {
+            List<Region> regions;
+            double cost;
+            if (displacementSplits.containsKey(o)) { // cost from the predicted probability of several backward links
+                regions = displacementSplits.get(o);
+                double[] lm = linking.linkMultiplicity(o, false);
+                double pm = lm == null ? 0.5 : Math.min(1 - 1e-4, Math.max(1e-4, lm[1]));
+                cost = alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * Math.max(-5, Math.min(5, Math.log(pm / (1 - pm))));
+            } else {
+                regions = new ArrayList<>();
+                double v = splitValue(seg, prediction, o, regions);
+                if (Double.isNaN(v)) continue;
+                cost = alternativeCost(v, false);
+            }
+            double size = o.getRegion().size();
             List<SegmentedObject> pl = new ArrayList<>();
             for (Region r : regions) {
                 r.setCenter(Medoid.computeMedoid(r));
@@ -480,7 +509,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             long tr = System.currentTimeMillis();
             List<SegmentedObject> hypotheses = new ArrayList<>();
             Map<SegmentedObject, Double> rewardScale = new HashMap<>(), costOffset = new HashMap<>();
-            List<List<SegmentedObject>> groups = alternatives(objectClassIdx, parentTrack, res, prediction, hypotheses, rewardScale, costOffset);
+            List<List<SegmentedObject>> groups = alternatives(objectClassIdx, parentTrack, res, prediction, linking, hypotheses, rewardScale, costOffset);
             if (hypotheses.isEmpty()) break;
             problem = linking.problem(linker, objectClassIdx, parentTrack, hypotheses);
             groups.forEach(problem::addCoverGroup);
