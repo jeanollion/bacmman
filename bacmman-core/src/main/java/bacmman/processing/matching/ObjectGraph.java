@@ -240,6 +240,13 @@ public class ObjectGraph<S extends GraphObject<S>> {
         else graph.addEdge(s, t);
     }
     /**
+     * Removes the link between {@param s} and {@param t} (whatever their frame order), if any
+     */
+    public void removeEdge(S s, S t) {
+        if (s.getFrame() > t.getFrame()) graph.removeEdge(t, s);
+        else graph.removeEdge(s, t);
+    }
+    /**
      * Adds a link with a weight (e.g. its cost). The weight orders links in {@link #setTrackLinks}: lower weight first
      */
     public void addEdge(S s, S t, double weight) {

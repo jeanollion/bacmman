@@ -33,6 +33,10 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     boolean verbose = false;
     final boolean[] selectedNodes;
     final boolean[] selectedEdges;
+    /** secondary objects (see {@link ILPCosts#secondaryObjects}) */
+    final boolean[] secondary;
+    /** objects below the quality threshold, secondary objects included (see {@link ILPCosts#continuationBonus}) */
+    final boolean[] lowQuality;
     double objective = 0;
     final double[] edgeCost;
     final double[] nodeCost;
@@ -43,6 +47,14 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         this.costs = costs;
         selectedNodes = new boolean[graph.nodes.size()];
         selectedEdges = new boolean[graph.edges.size()];
+        secondary = new boolean[graph.nodes.size()];
+        lowQuality = new boolean[graph.nodes.size()];
+        boolean q = problem.hasQuality() && Double.isFinite(problem.getQualityThreshold());
+        for (int v = 0; v < secondary.length; ++v) {
+            S o = graph.nodes.get(v);
+            secondary[v] = costs.secondaryObjects != null && problem.isSecondary(o);
+            lowQuality[v] = secondary[v] || (q && !(problem.getQuality(o) >= problem.getQualityThreshold()));
+        }
         edgeCost = new double[graph.edges.size()];
         for (int e = 0; e < edgeCost.length; ++e) edgeCost[e] = edgeCost(graph.edges.get(e));
         nodeCost = new double[graph.nodes.size()];
@@ -85,7 +97,20 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         // a link between successive frames at the maximal distance costs distanceWeight; links across gaps use the same scale (on NestedSpotTracker curated data, normalizing them by the maximal gap distance made the global solution choose many wrong gap links: TRA 0.972 vs 0.984). Split / merge links beyond the maximal distance are normalized by the split / merge distance
         double dMax = e.eventOnly ? problem.getSplitMergeDistance() : problem.getMaxDistance();
         double distCost = Double.isFinite(dMax) && dMax > 0 ? costs.distanceWeight * e.squareDistance / (dMax * dMax) : 0;
-        return distCost + costs.gapCost * (e.frameDiff - 1);
+        double bonus = costs.continuationBonus == 0 ? 0 : costs.continuationBonus * ((lowQuality[e.source] ? 1 : 0) + (lowQuality[e.target] ? 1 : 0));
+        return distCost + costs.gapCost * (e.frameDiff - 1) - bonus;
+    }
+
+    /**
+     * @return whether the solver must constrain secondary object {@param v}: kept only if linked (see {@link ILPCosts#secondaryObjects})
+     */
+    boolean isSecondary(int v) {
+        return secondary[v];
+    }
+
+    boolean hasSecondary() {
+        for (boolean b : secondary) if (b) return true;
+        return false;
     }
 
     final boolean[] betweenHighQuality;
@@ -201,7 +226,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
                 (costs.minTrackLength > 1 && !border)
                 || costs.minHighQualityObjects > (problem.isHighQuality(o) ? 1 : 0)
                 || (!Double.isNaN(costs.minMeanQuality) && problem.hasQuality() && problem.getQuality(o) < costs.minMeanQuality));
-        boolean keep = !costs.selectObjects || (c < 0 && !violates);
+        boolean keep = !secondary[v] && (!costs.selectObjects || (c < 0 && !violates)); // an isolated secondary object is never kept
         selectedNodes[v] = keep;
         return keep ? c : 0;
     }

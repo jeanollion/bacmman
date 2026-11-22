@@ -184,6 +184,39 @@ public class ProcessingOptimizationBenchmark {
                     log(name, linkerName + " linker: " + linkerParam.getPluginName());
                     setLimits(ppL);
                     set(ppL, "Min. Spot Quality", 1);
+                    ParameterSpec minQ = spec(ppL, "Min. Spot Quality", 0, 3, false);
+                    // secondary spots (below the minimal quality): Y: gap filling only, A: continuation (gap filling or track extension, with a continuation bonus of low-quality spots), B: post-step (gaps filled and tracks extended after the optimization)
+                    String secFlags = linkerName.length() > 4 ? linkerName.substring(4) : "";
+                    String secMode = !ilp ? null : secFlags.contains("Y") ? "GAP_FILL" : secFlags.contains("A") ? "CONTINUATION" : secFlags.contains("B") ? "POST_STEP" : null;
+                    ParameterSpec secRatio = null;
+                    if (secMode != null) { // secondary spots: number relative to the spots above the minimal quality (M: relative to the low-quality spots above the minimal quality)
+                        Parameter secP = findByName(ppL, "Secondary Spots");
+                        ((BooleanParameter) (secP instanceof ConditionalParameterAbstract ? ((ConditionalParameterAbstract<?, ?>) secP).getActionableParameter() : secP)).setSelected(true);
+                        set(ppL, "Secondary Spot Ratio", Double.parseDouble(System.getProperty("ilp.secondaryRatio", "0.25")));
+                        findChoice(ppL, "Ratio Reference").setSelectedItem(secFlags.contains("M") ? "MEDIUM" : "ALL");
+                        findChoice(ppL, "Secondary Objects").setSelectedItem(secMode);
+                        if (secMode.equals("CONTINUATION")) set(ppL, "Continuation Bonus", 0);
+                        if (secMode.equals("POST_STEP")) set(ppL, "Max. Extension", Integer.parseInt(System.getProperty("ilp.maxExtension", "3")));
+                        secRatio = spec(ppL, "Secondary Spot Ratio", 0, 2, false);
+                        log(name, linkerName + " secondary spots: " + secMode + ", ratio reference: " + (secFlags.contains("M") ? "MEDIUM" : "ALL"));
+                    }
+                    if (secRatio != null && secFlags.contains("W")) { // W: wider pool of secondary spots: seed thresholds lowered (the seed thresholds are a floor of the quality, e.g. quality formula L: quality = laplacian at the seed), minimal quality at least the former floor so that the other spots are unchanged
+                        double f = Double.parseDouble(System.getProperty("ilp.secondarySeedFactor", "0.7"));
+                        double floor = optL.candidateSamples(train).stream().flatMap(sm -> sm.result.values().stream()).flatMap(List::stream).mapToDouble(o -> o.getRegion().getQuality()).filter(Double::isFinite).min().orElse(Double.NEGATIVE_INFINITY);
+                        if (floor < minQ.resolve(ppL).getDoubleValue()) { // the seed thresholds are not a floor of the minimal quality: spots below the minimal quality already exist, the segmentation is unchanged (lowering the seeds would multiply the candidates)
+                            log(name, String.format("%s secondary seed thresholds unchanged: quality floor %.3f below the minimal quality %.3f", linkerName, floor, minQ.resolve(ppL).getDoubleValue()));
+                            f = 1;
+                        }
+                        if (f != 1) for (String n : new String[]{"Seed Laplacian Threshold", "Seed Threshold"}) {
+                            NumberParameter<?> np = ParameterSpec.find(ppL, n);
+                            if (np != null) np.setValue(np.getDoubleValue() * f);
+                        }
+                        if (floor > minQ.resolve(ppL).getDoubleValue()) set(ppL, "Min. Spot Quality", floor);
+                        optL.setQualityFilter(); // clears the cached candidates (segmented again with the lowered seed thresholds)
+                        log(name, String.format("%s secondary seed thresholds x%.2f: %s, %s; quality floor of the former segmentation: %.3f, initial minimal quality: %.3f", linkerName, f, ParameterSpec.find(ppL, "Seed Laplacian Threshold"), ParameterSpec.find(ppL, "Seed Threshold"), floor, minQ.resolve(ppL).getDoubleValue()));
+                    }
+                    if (secRatio == null) optL.setQualityFilter(minQ); // minimal quality applied to candidates segmented once (no segmentation in the linking stage)
+                    // with secondary spots, the segmentation keeps all spots: the minimal quality and the secondary spots are applied before linking (no segmentation in the linking stage either)
                     if (ilpQ) {
                         set(ppL, "Quality Threshold", configuredQT);
                         log(name, linkerName + " initial quality threshold (configured LAP): " + configuredQT);
@@ -223,7 +256,6 @@ public class ProcessingOptimizationBenchmark {
                     ObjectiveScore segOnly = evaluateWithMetrics(ppL, oc, test);
                     log(name, linkerName + " test optimized segmentation, initial linking: " + segOnly);
                     add(totSeg.get(linkerName), segOnly);
-                    ParameterSpec minQ = spec(ppL, "Min. Spot Quality", 0, 3, false);
                     List<ParameterSpec> linkSpecs = new ArrayList<>();
                     linkSpecs.add(minQ);
                     linkSpecs.add(spec(ppL, "Gap Distance Penalty", 0.01, 4, true)); // tracker distance, used by both linkers
@@ -265,11 +297,14 @@ public class ProcessingOptimizationBenchmark {
                         NumberParameter<?> w = ParameterSpec.find((Parameter) findByName(ppL, "Track Length"), "Weight");
                         linkSpecs.add(ParameterSpec.of(ppL, w).setRange(1, 10).setLogScale(true)); // relative to start + end costs: ≥ 1 so that long tracks are split
                     }
+                    if (secRatio != null) {
+                        linkSpecs.add(secRatio);
+                        if ("CONTINUATION".equals(secMode)) linkSpecs.add(spec(ppL, "Continuation Bonus", 0, 3, false));
+                    }
                     if (linkerName.length() > 4 && linkerName.substring(4).contains("D")) { // D: maximal linking distances optimized
                         linkSpecs.add(spec(ppL, "Maximum Linking Distance (FTF)", 0.3, 2, true));
                         linkSpecs.add(spec(ppL, "Maximum Linking Distance", 0.4, 3, true));
                     }
-                    optL.setResegment(Collections.singleton(minQ));
                     String fixedLink = System.getProperty("ilp.linking." + name + "." + linkerName);
                     if (fixedLink != null) { // linking stage skipped: given values (name=value;...) of the linking parameters (derived ones included)
                         for (String kv : fixedLink.split(";")) {
@@ -284,10 +319,13 @@ public class ProcessingOptimizationBenchmark {
                         log(name, String.format("%s linking stage done in %ds", linkerName, (System.currentTimeMillis() - t2) / 1000));
                     }
                     LengthStats[] lengths = new LengthStats[]{new LengthStats(), new LengthStats()};
+                    long tEval = System.currentTimeMillis();
                     ObjectiveScore fin = evaluateWithMetrics(ppL, oc, test, lengths, xp.getStructureIdx("Bacteria"));
+                    log(name, String.format("%s test evaluation (segmentation + tracking + metrics) done in %ds", linkerName, (System.currentTimeMillis() - tEval) / 1000));
                     log(name, linkerName + " test track lengths, curated: " + lengths[0]);
                     log(name, linkerName + " test track lengths, result: " + lengths[1]);
                     log(name, linkerName + " test optimized pipeline: " + fin);
+                    if (Boolean.getBoolean("ilp.missedDiag")) missedSpotDiagnostic(ppL, oc, test, name + " " + linkerName);
                     add(totFinal.get(linkerName), fin);
                     log(name, linkerName + " optimized parameters: " + segSpecs.stream().map(sp -> String.valueOf(sp.get(ppL))).reduce((a, b) -> a + ", " + b).orElse("") + " | " + linkSpecs.stream().map(sp -> sp.getName() + "=" + sp.resolve(ppL).getDoubleValue()).reduce((a, b) -> a + ", " + b).orElse(""));
                 }
@@ -503,6 +541,95 @@ public class ProcessingOptimizationBenchmark {
             if (matcher != null) for (bacmman.processing.optimization.CuratedSample s : samples) lengths[1].addComposition(s, matcher, m);
         });
         return res;
+    }
+
+    /**
+     * Where are the curated spots that are missing from the tracking result (not matched by a result spot)? Each one is classified
+     * by its cause: removed by the selection (in the candidates segmented with minimal quality 0, removed by the minimal quality or the linker), or not segmented (then: found or not by a permissive segmentation, seed / propagation thresholds × ilp.injectFactor),
+     * and by its position in its curated track, given the nearest matched curated spots before (P) and after (N) it in the track (no split / merge on the way):
+     * BRIDGED: P and N matched and their result spots are linked (the result links across the missing spot), BROKEN: P and N matched but their result spots are not linked, EXTREMITY: only P or only N (the spot is at the start / end of the detected part of the track), TRACK: neither (whole track missing).
+     * Also: length (frames) of the run of consecutive missing spots containing it
+     */
+    static void missedSpotDiagnostic(PluginParameter<ProcessingPipeline> pp, int oc, List<CuratedTracks.Track> tracks, String name) {
+        Map<bacmman.data_structure.SegmentedObject, String[]> missed = new LinkedHashMap<>(); // curated spot -> {position, cause}
+        Map<bacmman.data_structure.SegmentedObject, Integer> runLength = new HashMap<>();
+        Map<bacmman.data_structure.SegmentedObject, Double> candQuality = new HashMap<>();
+        ObjectMatcher[] matcherH = new ObjectMatcher[1];
+        evaluateWithMetrics(pp, oc, tracks, (samples, matcher) -> {
+            matcherH[0] = matcher;
+            for (bacmman.processing.optimization.CuratedSample s : samples) {
+                Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> gtToRes = new HashMap<>();
+                s.groundTruth.forEach((f, gt) -> {
+                    List<bacmman.data_structure.SegmentedObject> r = s.result.get(f);
+                    if (r != null && !r.isEmpty()) for (ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> m : matcher.match(gt, r, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) gtToRes.put(m.groundTruth, m.result);
+                });
+                Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> gtToCand = new HashMap<>();
+                if (s.getCandidates() != null) s.groundTruth.forEach((f, gt) -> {
+                    List<bacmman.data_structure.SegmentedObject> c = s.getCandidates().get(f);
+                    if (c != null && !c.isEmpty()) for (ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> m : matcher.match(gt, c, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) gtToCand.put(m.groundTruth, m.result);
+                });
+                Set<bacmman.data_structure.SegmentedObject> in = s.groundTruth.values().stream().flatMap(Collection::stream).collect(java.util.stream.Collectors.toSet());
+                java.util.function.BiFunction<bacmman.data_structure.SegmentedObject, Boolean, bacmman.data_structure.SegmentedObject> step = (o, next) -> { // continuation in the curated track (no split / merge), null otherwise
+                    List<bacmman.data_structure.SegmentedObject> n = (next ? bacmman.data_structure.SegmentedObjectEditor.getNext(o) : bacmman.data_structure.SegmentedObjectEditor.getPrevious(o)).filter(in::contains).collect(java.util.stream.Collectors.toList());
+                    if (n.size() != 1) return null;
+                    long back = (next ? bacmman.data_structure.SegmentedObjectEditor.getPrevious(n.get(0)) : bacmman.data_structure.SegmentedObjectEditor.getNext(n.get(0))).filter(in::contains).count();
+                    return back == 1 ? n.get(0) : null;
+                };
+                for (bacmman.data_structure.SegmentedObject g : in) {
+                    if (gtToRes.containsKey(g)) continue;
+                    bacmman.data_structure.SegmentedObject p = step.apply(g, false), n = step.apply(g, true);
+                    int first = g.getFrame(), last = g.getFrame();
+                    while (p != null && !gtToRes.containsKey(p)) { first = p.getFrame(); p = step.apply(p, false); }
+                    while (n != null && !gtToRes.containsKey(n)) { last = n.getFrame(); n = step.apply(n, true); }
+                    String pos;
+                    if (p != null && n != null) {
+                        bacmman.data_structure.SegmentedObject rp = gtToRes.get(p), rn = gtToRes.get(n);
+                        pos = bacmman.data_structure.SegmentedObjectEditor.getNext(rp).anyMatch(x -> x == rn) ? "BRIDGED" : "BROKEN";
+                    } else pos = p != null || n != null ? "EXTREMITY" : "TRACK";
+                    bacmman.data_structure.SegmentedObject c = gtToCand.get(g);
+                    String cause = c != null ? "removedBySelection" : s.getCandidates() == null ? "unknown" : "notSegmented";
+                    if (c != null) candQuality.put(g, c.getRegion().getQuality());
+                    missed.put(g, new String[]{pos, cause});
+                    runLength.put(g, last - first + 1);
+                }
+            }
+        });
+        // permissive segmentation of the spots that were not segmented
+        double f = Double.parseDouble(System.getProperty("ilp.injectFactor", "0.3"));
+        PluginParameter<ProcessingPipeline> perm = pp.duplicate();
+        for (String n : new String[]{"Seed Laplacian Threshold", "Seed Threshold", "Propagation Threshold"}) {
+            NumberParameter<?> np = ParameterSpec.find(perm, n);
+            if (np != null) np.setValue(np.getDoubleValue() * f);
+        }
+        set(perm, "Min. Spot Quality", 0);
+        Map<bacmman.data_structure.SegmentedObject, Double> permQuality = new HashMap<>();
+        for (bacmman.processing.optimization.CuratedSample s : new ProcessingOptimizer(perm, oc, tracks).candidateSamples(tracks)) {
+            s.groundTruth.forEach((fr, gt) -> {
+                List<bacmman.data_structure.SegmentedObject> c = s.result.get(fr);
+                List<bacmman.data_structure.SegmentedObject> m = gt.stream().filter(g -> missed.containsKey(g) && missed.get(g)[1].equals("notSegmented")).collect(java.util.stream.Collectors.toList());
+                if (c != null && !c.isEmpty() && !m.isEmpty()) for (ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> mm : matcherH[0].match(m, c, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) permQuality.put(mm.groundTruth, mm.result.getRegion().getQuality());
+            });
+        }
+        missed.forEach((g, v) -> { if (v[1].equals("notSegmented")) v[1] = permQuality.containsKey(g) ? "notSegmented-permissiveFound" : "notSegmented-notFound"; });
+        int curated = tracks.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum();
+        log(name, String.format("MISSED curated spots missing from the result: %d of %d", missed.size(), curated));
+        String[] positions = {"BRIDGED", "BROKEN", "EXTREMITY", "TRACK"};
+        String[] causes = {"removedBySelection", "notSegmented-permissiveFound", "notSegmented-notFound", "unknown"};
+        for (String pos : positions) {
+            StringBuilder sb = new StringBuilder();
+            int tot = 0;
+            for (String cause : causes) {
+                List<bacmman.data_structure.SegmentedObject> l = missed.entrySet().stream().filter(e -> e.getValue()[0].equals(pos) && e.getValue()[1].equals(cause)).map(Map.Entry::getKey).collect(java.util.stream.Collectors.toList());
+                tot += l.size();
+                if (l.isEmpty()) continue;
+                Map<bacmman.data_structure.SegmentedObject, Double> q = cause.equals("removedBySelection") ? candQuality : permQuality;
+                double[] qs = l.stream().filter(q::containsKey).mapToDouble(q::get).sorted().toArray();
+                String qStr = qs.length == 0 ? "" : String.format(" quality median %.2f [q10 %.2f, q90 %.2f]", qs[qs.length / 2], qs[(int) (qs.length * 0.1)], qs[Math.min(qs.length - 1, (int) (qs.length * 0.9))]);
+                sb.append(String.format(" | %s: %d%s", cause, l.size(), qStr));
+            }
+            List<Integer> runs = missed.entrySet().stream().filter(e -> e.getValue()[0].equals(pos)).map(e -> runLength.get(e.getKey())).collect(java.util.stream.Collectors.toList());
+            log(name, String.format("MISSED %s: %d (%.1f%%)%s | run length (missing frames) histogram: %s", pos, tot, 100. * tot / Math.max(1, missed.size()), sb, histogram(runs)));
+        }
     }
 
     /** segmentation values of the reference candidates of the evaluations (see {@link ProcessingOptimizer#setReferenceCandidates}): minimal spot quality 0, so that spots removed by the minimal quality count as selection errors */

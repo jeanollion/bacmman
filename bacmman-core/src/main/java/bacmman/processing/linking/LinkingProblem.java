@@ -32,6 +32,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     ToDoubleFunction<S> quality;
     double minQuality = Double.NEGATIVE_INFINITY;
     double qualityThreshold = Double.NEGATIVE_INFINITY;
+    double secondaryMinQuality = Double.NaN;
     EventProbabilityProvider<S> eventProbabilities;
     BorderInfo<S> borderInfo, trackLengthBorderInfo;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
@@ -121,6 +122,28 @@ public class LinkingProblem<S extends GraphObject<S>> {
     }
 
     /**
+     * Secondary objects: objects whose quality is lower than the minimal quality (see {@link #setQuality}) but at least {@param secondaryMinQuality}. They are not objects of the problem ({@link #getObjectsByFrame()}), but linkers that support them can use them in a restricted way, e.g. only to fill a gap of a track or to extend a track (see {@link #getObjectsByFrame(boolean)}).
+     * @param secondaryMinQuality NaN: no secondary objects
+     */
+    public LinkingProblem<S> setSecondaryMinQuality(double secondaryMinQuality) {
+        this.secondaryMinQuality = secondaryMinQuality;
+        return this;
+    }
+
+    public boolean hasSecondaryObjects() {
+        return quality != null && !Double.isNaN(secondaryMinQuality) && secondaryMinQuality < minQuality;
+    }
+
+    /**
+     * @return whether {@param object} is a secondary object (see {@link #setSecondaryMinQuality})
+     */
+    public boolean isSecondary(S object) {
+        if (!hasSecondaryObjects()) return false;
+        double q = quality.applyAsDouble(object);
+        return q < minQuality && q >= secondaryMinQuality;
+    }
+
+    /**
      * @param qualityThreshold objects with quality at least equal to this value are high-quality objects (used by quality rules of linkers)
      */
     public LinkingProblem<S> setQualityThreshold(double qualityThreshold) {
@@ -199,8 +222,17 @@ public class LinkingProblem<S extends GraphObject<S>> {
      * @return objects of the problem whose quality is at least {@link #getMinQuality()}, by frame
      */
     public SortedMap<Integer, List<S>> getObjectsByFrame() {
+        return getObjectsByFrame(false);
+    }
+
+    /**
+     * @param withSecondary whether secondary objects are included (see {@link #setSecondaryMinQuality})
+     * @return objects of the problem (quality at least {@link #getMinQuality()}), and secondary objects if {@param withSecondary}, by frame
+     */
+    public SortedMap<Integer, List<S>> getObjectsByFrame(boolean withSecondary) {
+        double minQ = withSecondary && hasSecondaryObjects() ? secondaryMinQuality : minQuality;
         return mapper.graphObjects().stream()
-                .filter(o -> quality == null || quality.applyAsDouble(o) >= minQuality)
+                .filter(o -> quality == null || quality.applyAsDouble(o) >= minQ)
                 .collect(Collectors.groupingBy(GraphObject::getFrame, TreeMap::new, Collectors.toList()));
     }
 
@@ -255,6 +287,10 @@ public class LinkingProblem<S extends GraphObject<S>> {
 
     public double getMinQuality() {
         return minQuality;
+    }
+
+    public double getSecondaryMinQuality() {
+        return secondaryMinQuality;
     }
 
     public double getQualityThreshold() {

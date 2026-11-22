@@ -262,7 +262,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             List<Object[]> attached = model.attached;
             Map<Integer, com.google.ortools.linearsolver.MPVariable> x = model.x, xe = model.xe, s = model.s, m = model.m;
             for (int v : nodes) {
-                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects ? 0 : 1, 1, "x" + v);
+                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects || isSecondary(v) ? 0 : 1, 1, "x" + v);
                 x.put(v, xv);
                 double c = round(nodeCost[v]);
                 o.setCoefficient(xv, c);
@@ -280,6 +280,22 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                     com.google.ortools.linearsolver.MPConstraint cs = lp.makeConstraint(Double.NEGATIVE_INFINITY, 0);
                     cs.setCoefficient(v, 1);
                     cs.setCoefficient(x.get(n), -1);
+                }
+            }
+            for (int v : nodes) { // secondary objects: kept only if linked (x <= Σ links)
+                if (!isSecondary(v)) continue;
+                int[] in = filter(graph.incoming(v), allowed), out = filter(graph.outgoing(v), allowed);
+                if (ILPCosts.SecondaryObjects.GAP_FILL.equals(costs.secondaryObjects)) {
+                    for (int[] edges : new int[][]{in, out}) {
+                        com.google.ortools.linearsolver.MPConstraint c = lp.makeConstraint(Double.NEGATIVE_INFINITY, 0);
+                        c.setCoefficient(x.get(v), 1);
+                        for (int e : edges) c.setCoefficient(xe.get(e), -1);
+                    }
+                } else {
+                    com.google.ortools.linearsolver.MPConstraint c = lp.makeConstraint(Double.NEGATIVE_INFINITY, 0);
+                    c.setCoefficient(x.get(v), 1);
+                    for (int e : in) c.setCoefficient(xe.get(e), -1);
+                    for (int e : out) c.setCoefficient(xe.get(e), -1);
                 }
             }
             int maxCh = Math.max(2, costs.maxChildren);
@@ -505,7 +521,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         for (int v : nodes) {
             BoolVar xv = model.newBoolVar("x" + v);
             x.put(v, xv);
-            if (!costs.selectObjects) model.addEquality(xv, 1);
+            if (!costs.selectObjects && !isSecondary(v)) model.addEquality(xv, 1);
         }
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
@@ -533,6 +549,20 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             // appear / disappear
             addAppearDisappear(model, obj, v, xv, in, xe, true);
             addAppearDisappear(model, obj, v, xv, out, xe, false);
+            if (isSecondary(v)) { // secondary objects: kept only if linked
+                if (ILPCosts.SecondaryObjects.GAP_FILL.equals(costs.secondaryObjects)) {
+                    for (int[] edges : new int[][]{in, out}) {
+                        LinearExprBuilder sum = LinearExpr.newBuilder();
+                        for (int e : edges) sum.add(xe.get(e));
+                        model.addLessOrEqual(xv, sum);
+                    }
+                } else {
+                    LinearExprBuilder sum = LinearExpr.newBuilder();
+                    for (int e : in) sum.add(xe.get(e));
+                    for (int e : out) sum.add(xe.get(e));
+                    model.addLessOrEqual(xv, sum);
+                }
+            }
         }
         for (int e : edgeIdx) {
             CandidateGraph.Edge ed = graph.edges.get(e);

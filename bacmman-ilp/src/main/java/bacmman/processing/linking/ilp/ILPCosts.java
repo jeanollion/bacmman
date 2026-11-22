@@ -64,6 +64,18 @@ public class ILPCosts {
     /** the soft track-length cost of a track is capped to this value */
     public double maxTrackLengthCost = 10;
 
+    // secondary objects (see LinkingProblem#setSecondaryMinQuality): objects below the minimal quality that can only be used in a restricted way
+    public enum SecondaryObjects {
+        /** a secondary object can only be kept inside a track: linked to a previous and to a next object (fills a gap) */
+        GAP_FILL,
+        /** a secondary object can only be kept if it is linked to another object (fills a gap or extends a track), see also {@link #continuationBonus} */
+        CONTINUATION
+    }
+    /** use of the secondary objects of the problem by the solver (null: not used, they are not nodes of the problem) */
+    public SecondaryObjects secondaryObjects = null;
+    /** reward for each link of an object whose quality is below the quality threshold of the problem (low-quality and secondary objects), per linked object: low-quality objects that continue a track are more likely true than isolated ones */
+    public double continuationBonus = 0;
+
     // track-level quality rules
     /** minimal number of high-quality objects (quality ≥ threshold of the problem) per track (0 = no rule) */
     public int minHighQualityObjects = 0;
@@ -122,6 +134,8 @@ public class ILPCosts {
         c.minHighQualityObjects = minHighQualityObjects;
         c.minMeanQuality = minMeanQuality;
         c.forbidLowQualityGapExtremities = forbidLowQualityGapExtremities;
+        c.secondaryObjects = secondaryObjects;
+        c.continuationBonus = continuationBonus;
         return c;
     }
 }

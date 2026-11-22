@@ -36,6 +36,13 @@ public class ProcessingOptimizer {
     /** values of segmentation parameters of the reference candidates (see {@link #setReferenceCandidates}) */
     final Map<ParameterSpec, Double> referenceOverrides = new LinkedHashMap<>();
     final Map<CuratedTracks.Track, Map<Integer, List<SegmentedObject>>> referenceCandidates = new java.util.concurrent.ConcurrentHashMap<>();
+    /** linking-stage parameters applied as minimal qualities of the candidates (see {@link #setQualityFilter}) */
+    final List<ParameterSpec> qualityFilter = new ArrayList<>();
+    /** values of segmentation parameters of the permissive segmentation from which missed objects are injected (see {@link #setInjectedCandidates}) */
+    final Map<ParameterSpec, Double> injectionOverrides = new LinkedHashMap<>();
+    bacmman.processing.tracking_evaluation.ObjectMatcher injectionMatcher;
+    /** injected regions of the candidates of each track (identity) */
+    final Map<CuratedTracks.Track, Set<Region>> injected = new HashMap<>();
 
     /**
      * @param pipeline processing pipeline of the object class: a copy is optimized
@@ -137,8 +144,7 @@ public class ProcessingOptimizer {
      * @return evaluation history (the last one is the best)
      */
     public List<CompassSearch.Evaluation> optimizeSegmentation(List<ParameterSpec> specs) {
-        candidates.clear();
-        referenceCandidates.clear();
+        clearCandidates();
         OptimizationContext.start();
         try {
             return search(specs, "segmentation stage", () -> evaluateSegmentation(tracks));
@@ -156,7 +162,7 @@ public class ProcessingOptimizer {
     public ProcessingOptimizer setReferenceCandidates(Map<ParameterSpec, Double> overrides) {
         referenceOverrides.clear();
         referenceOverrides.putAll(overrides);
-        referenceCandidates.clear();
+        clearCandidates();
         return this;
     }
 
@@ -175,12 +181,56 @@ public class ProcessingOptimizer {
     }
 
     /**
-     * Declares linking-stage parameters that change the segmentation step (e.g. a minimal quality applied after segmentation): the tracks are segmented again when their values change
+     * Declares linking-stage parameters that change the segmentation step: the tracks are segmented again when their values change. A minimal quality applied after segmentation should rather be declared with {@link #setQualityFilter}, that does not segment again
      */
     public ProcessingOptimizer setResegment(Collection<ParameterSpec> specs) {
         resegment.clear();
         resegment.addAll(specs);
         return this;
+    }
+
+    /**
+     * Declares a linking-stage parameter that is a minimal quality of the objects applied after segmentation (e.g. <em>Min. Spot Quality</em> of a spot tracker: objects whose region quality is lower are removed before tracking).
+     * The tracks are segmented once with the lowest value, and candidates whose quality is below the current value are removed when the segmentation is restored, so that changing it does not segment again.
+     * Reference candidates (see {@link #setReferenceCandidates}) whose overrides only concern this parameter are taken from this segmentation.
+     * Several parameters can be given (e.g. a minimal quality and a secondary minimal quality): the minimal quality is the lowest of the values of the active ones
+     */
+    public ProcessingOptimizer setQualityFilter(ParameterSpec... minQuality) {
+        qualityFilter.clear();
+        qualityFilter.addAll(Arrays.asList(minQuality));
+        clearCandidates();
+        return this;
+    }
+
+    boolean isQualityFilter(ParameterSpec s) {
+        return qualityFilter.stream().anyMatch(q -> q.getPath().equals(s.getPath()));
+    }
+
+    /** @return current minimal quality of the candidates: lowest value of the active quality filters (see {@link #setQualityFilter}) */
+    double minCandidateQuality() {
+        return qualityFilter.stream().filter(q -> q.isActive(pipeline)).mapToDouble(q -> q.resolve(pipeline).getDoubleValue()).min().orElse(Double.NEGATIVE_INFINITY);
+    }
+
+    /**
+     * Option to train the linking stage on candidates that contain (almost) all curated objects, so that it is evaluated independently of the objects missed by the segmentation:
+     * the curated objects missed by the segmentation (not matched by a candidate) are injected in the candidates of the linking stage. Injected objects are the objects of a permissive segmentation (with segmentation parameter values {@param permissiveOverrides}, e.g. low seed thresholds) matched with these curated objects, so that their region and quality are given by the segmenter.
+     * Curated objects missed even by the permissive segmentation are not injected. Only the linking stage is concerned ({@link #evaluateTracking}); injected objects are not used for the calibration of qualities ({@link #candidateSamples})
+     * @param permissiveOverrides values of segmentation parameters of the permissive segmentation; empty: no injection
+     * @param matcher matching between curated and candidate objects
+     */
+    public ProcessingOptimizer setInjectedCandidates(Map<ParameterSpec, Double> permissiveOverrides, bacmman.processing.tracking_evaluation.ObjectMatcher matcher) {
+        injectionOverrides.clear();
+        injectionOverrides.putAll(permissiveOverrides);
+        injectionMatcher = matcher;
+        clearCandidates();
+        return this;
+    }
+
+    void clearCandidates() {
+        candidates.clear();
+        injected.clear();
+        referenceCandidates.clear();
+        candidatesKey = null;
     }
 
     String resegmentKey() {
@@ -190,23 +240,86 @@ public class ProcessingOptimizer {
         }).sorted().collect(Collectors.joining(";"));
     }
 
+    boolean referenceFromCandidates() {
+        return !qualityFilter.isEmpty() && !referenceOverrides.isEmpty() && referenceOverrides.keySet().stream().allMatch(this::isQualityFilter);
+    }
+
+    /** @return copy of the optimized pipeline with the given overrides and the lowest minimal quality (see {@link #setQualityFilter}) and the given overrides */
+    PluginParameter<ProcessingPipeline> candidatePipeline(Map<ParameterSpec, Double> overrides) {
+        PluginParameter<ProcessingPipeline> res = pipeline.duplicate();
+        overrides.forEach((spec, v) -> spec.resolve(res).setValue(v));
+        if (!qualityFilter.isEmpty()) { // lowest value: that of the reference candidates if given, so that the reference candidates are the segmented candidates
+            double lowest = referenceOverrides.entrySet().stream().filter(e -> isQualityFilter(e.getKey())).mapToDouble(Map.Entry::getValue).min().orElse(-Double.MAX_VALUE); // bounded parameters: set to their lower bound
+            for (ParameterSpec q : qualityFilter) if (q.get(res) != null) q.resolve(res).setValue(lowest);
+        }
+        return res;
+    }
+
     void ensureCandidates(List<CuratedTracks.Track> tracks) {
         String key = resegmentKey();
         if (!key.equals(candidatesKey)) {
-            candidates.clear();
+            clearCandidates();
             candidatesKey = key;
         }
         List<CuratedTracks.Track> missing = tracks.stream().filter(t -> !candidates.containsKey(t)).collect(Collectors.toList());
         if (missing.isEmpty()) return;
         boolean flush = flushPreFilteredImages();
+        boolean refFromCand = referenceFromCandidates();
+        int[] counts = new int[3]; // curated objects missed by the segmentation, injected, curated objects
         Map<CuratedTracks.Track, Map<SegmentedObject, List<Region>>> seg = missing.parallelStream().collect(Collectors.toMap(t -> t, t -> {
-            ProcessingPipeline pp = pipeline.instantiatePlugin();
             synchronized (t) {
-                ProcessingSteps.segment(pp, objectClassIdx, t.parentTrack, flush);
-                return ProcessingSteps.snapshot(t.parentTrack, objectClassIdx);
+                ProcessingSteps.segment(candidatePipeline(Collections.emptyMap()).instantiatePlugin(), objectClassIdx, t.parentTrack, flush);
+                Map<SegmentedObject, List<Region>> snap = ProcessingSteps.snapshot(t.parentTrack, objectClassIdx);
+                if (!injectionOverrides.isEmpty()) {
+                    CuratedSample s = t.sample(objectClassIdx);
+                    s.setCandidates(s.result);
+                    Set<SegmentedObject> detected = s.detectedGroundTruth(injectionMatcher);
+                    Map<Integer, List<SegmentedObject>> missed = s.groundTruth.values().stream().flatMap(Collection::stream).filter(o -> !detected.contains(o)).collect(Collectors.groupingBy(SegmentedObject::getFrame));
+                    ProcessingSteps.segment(candidatePipeline(injectionOverrides).instantiatePlugin(), objectClassIdx, t.parentTrack, flush);
+                    Map<Integer, List<SegmentedObject>> permissive = t.result(objectClassIdx);
+                    Set<Region> inj = Collections.newSetFromMap(new IdentityHashMap<>());
+                    for (Map.Entry<Integer, List<SegmentedObject>> e : missed.entrySet()) {
+                        List<SegmentedObject> c = permissive.get(e.getKey());
+                        if (c == null || c.isEmpty()) continue;
+                        for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<SegmentedObject, SegmentedObject> m : injectionMatcher.match(e.getValue(), c, SegmentedObject::getRegion, SegmentedObject::getRegion)) {
+                            Region r = m.result.getRegion().duplicate();
+                            snap.get(m.result.getParent()).add(r);
+                            inj.add(r);
+                        }
+                    }
+                    injected.put(t, inj);
+                    synchronized (counts) {
+                        counts[0] += missed.values().stream().mapToInt(List::size).sum();
+                        counts[1] += inj.size();
+                        counts[2] += s.groundTruthCount();
+                    }
+                }
+                if (refFromCand) { // all candidates, injected included, whatever the minimal quality
+                    ProcessingSteps.restore(snap, objectClassIdx);
+                    referenceCandidates.put(t, t.result(objectClassIdx));
+                }
+                return snap;
             }
         }));
         candidates.putAll(seg);
+        if (!injectionOverrides.isEmpty()) logger.accept(String.format("injected candidates: %d of the %d curated objects missed by the segmentation (curated objects: %d), permissive segmentation: %s", counts[1], counts[0], counts[2], describe(injectionOverrides)));
+    }
+
+    /**
+     * Restores the candidates of {@param t} (see {@link #ensureCandidates}), without those below the current minimal quality (see {@link #setQualityFilter})
+     * @param withInjected whether injected candidates are restored (see {@link #setInjectedCandidates})
+     */
+    void restoreCandidates(CuratedTracks.Track t, boolean withInjected) {
+        Map<SegmentedObject, List<Region>> snap = candidates.get(t);
+        Set<Region> inj = injected.getOrDefault(t, Collections.emptySet());
+        double minQ = minCandidateQuality();
+        if (inj.isEmpty() && qualityFilter.isEmpty()) {
+            ProcessingSteps.restore(snap, objectClassIdx);
+            return;
+        }
+        Map<SegmentedObject, List<Region>> filtered = new HashMap<>(snap.size());
+        snap.forEach((p, regions) -> filtered.put(p, regions.stream().filter(r -> (withInjected || !inj.contains(r)) && !(r.getQuality() < minQ)).collect(Collectors.toList()))); // same rule as the tracker: removed if quality < minimal quality
+        ProcessingSteps.restore(filtered, objectClassIdx);
     }
 
     /**
@@ -233,7 +346,7 @@ public class ProcessingOptimizer {
         return score(tracks, t -> {
             ProcessingPipeline pp = pipeline.instantiatePlugin();
             Map<Integer, List<SegmentedObject>> ref = referenceCandidates(t, flush);
-            ProcessingSteps.restore(candidates.get(t), objectClassIdx);
+            restoreCandidates(t, true);
             Map<Integer, List<SegmentedObject>> cand = ref != null ? ref : t.result(objectClassIdx);
             ProcessingSteps.track(pp, objectClassIdx, t.parentTrack);
             return cand;
@@ -247,7 +360,7 @@ public class ProcessingOptimizer {
         ensureCandidates(tracks);
         return tracks.stream().map(t -> {
             synchronized (t) {
-                ProcessingSteps.restore(candidates.get(t), objectClassIdx);
+                restoreCandidates(t, false);
                 return t.sample(objectClassIdx);
             }
         }).collect(Collectors.toList());

@@ -70,6 +70,11 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     protected PluginParameter<Segmenter> segmenter = new PluginParameter<>("Segmentation algorithm", Segmenter.class, new SpotSegmenter(), false).setEmphasized(true).setHint("Algorithm used to detect the spots. Only used when segmentation and tracking are run together.<br />Each detected spot gets a quality value computed by the segmenter (see its help), which is compared to <em>Spot Quality Threshold</em>. The quality can also be computed by the tracker: see <em>Compute Spot Quality</em>");
     ParentObjectClassParameter compartmentStructure = new ParentObjectClassParameter("Bacteria Object Class", -1, -1, false, false).setEmphasized(true).setHint("Object class of the bacteria that contain the spots. A spot can only be linked to spots of the same bacterium lineage.<br />Each spot is assigned to the bacterium it overlaps the most; a spot that overlaps no bacterium is assigned to the bacterium whose contour is the closest. Two spots can only be linked if their bacteria belong to the same track, or to tracks connected by divisions. The shape of each bacterium (its spine, see the help of the tracker) is used to correct distances for the growth and motion of the bacteria");
     NumberParameter minSpotQuality = new NumberParameter<>("Min. Spot Quality", 3, 0).setLegacyInitializationValue(-1e9).setEmphasized(true).setHint("Faint spots below this quality are discarded. Lower it to keep fainter spots, raise it to remove more false detections.<br />Only used when segmentation and tracking are run together.<br/>The quality value is given by the segmenter, or computed by the tracker (see <em>Compute Spot Quality</em>)");
+    BooleanParameter secondarySpots = new BooleanParameter("Secondary Spots", false).setHint("Keeps some of the spots whose quality is below <em>Min. Spot Quality</em> as secondary spots, given to the linking algorithm: they are never kept alone, only to fill a gap of a track or to extend a track, if the linking algorithm supports it (see <em>Secondary Objects</em> of ILPLinker; otherwise they are removed). The number of secondary spots is set relative to the number of spots above the minimal quality (see <em>Secondary Spot Ratio</em>): the brightest spots below the minimal quality are secondary spots.<br />Only used when segmentation and tracking are run together");
+    BoundedNumberParameter secondaryRatio = new BoundedNumberParameter("Secondary Spot Ratio", 3, 0.5, 0, null).setHint("Number of secondary spots of a track of parents (e.g. a microchannel), relative to the number of reference spots (see <em>Ratio Reference</em>): e.g. 1 means as many secondary spots as reference spots. The secondary spots are the spots of highest quality below <em>Min. Spot Quality</em>. A number of spots is easier to set than a quality threshold, whose effect depends strongly on the distribution of the qualities");
+    public enum SECONDARY_REFERENCE {ALL, MEDIUM}
+    EnumChoiceParameter<SECONDARY_REFERENCE> secondaryReference = new EnumChoiceParameter<>("Ratio Reference", SECONDARY_REFERENCE.values(), SECONDARY_REFERENCE.ALL).setHint("Reference spots of the <em>Secondary Spot Ratio</em>. ALL: spots whose quality is at least <em>Min. Spot Quality</em>. MEDIUM: those of them whose quality is below the quality threshold of the linking algorithm (low-quality spots)");
+    ConditionalParameter<Boolean> secondarySpotsCond = new ConditionalParameter<>(secondarySpots).setActionParameters(true, secondaryRatio, secondaryReference);
     SpotQuality spotQuality = new SpotQuality();
     NumberParameter gapPenalty = new BoundedNumberParameter("Gap Distance Penalty", 2, 0.15, 0, null).setHint("Makes links across missing frames less likely: each missing frame adds this value to the distance between the two spots. Increase it to favour links between consecutive frames over links across gaps.<br />For two spots separated by n missing frames, the linking distance is d + n × penalty, where d is the distance corrected for bacteria growth and motion. It is compared to <em>Maximum Linking Distance</em>"+calibrationTT);
     EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>("Bacteria Growth Mode", BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint("How the spots are assumed to move when their bacterium grows. Choose it according to where the bacteria grow:<ul><li>"+ BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL+": growth is uniform along the bacterium: a spot keeps its relative position between the poles (e.g. at 30% of the length)</li><li>"+ BacteriaSpineLocalizer.PROJECTION.NEAREST_POLE+": growth happens at mid-cell (<em>midcell expansion</em>): a spot keeps its distance to its nearest pole</li><li>"+ BacteriaSpineLocalizer.PROJECTION.IDENTITY+": no growth correction: a spot keeps its distance to the first pole</li></ul>Technical: the rule is applied to the curvilinear coordinate (distance along the spine), from frame to frame along the lineage. At a division, the two daughter bacteria are considered end to end as a single bacterium (sum of their spine lengths): the coordinate is computed in this virtual bacterium, then expressed in the daughter that contains it");
@@ -78,7 +83,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     BooleanParameter calibration = new BooleanParameter("Use calibrated distance", true).setHint("Unit of the distance parameters: µm if set (using the calibration of the images), pixels otherwise.<br />Applies to <em>Maximum Linking Distance (FTF)</em>, <em>Maximum Linking Distance</em> and <em>Gap Distance Penalty</em>");
     EnumChoiceParameter<BacteriaSpineLocalizer.COORDINATES_3D> coordinates3D = BacteriaSpineLocalizer.getCoordinates3DParameter("3D Coordinate System", false);
     PluginParameter<bacmman.plugins.Linker> linker = new PluginParameter<>("Linking Algorithm", bacmman.plugins.Linker.class, new bacmman.plugins.plugins.linkers.NestedSpotLAPLinker(), false).setEmphasized(true).setHint("Algorithm that selects the links between spots, using the distances defined by this tracker (spine coordinates, growth mode, gap penalty...). Its parameters define which spots can be linked (maximal distances, maximal gap, splits / merges) and, if the algorithm supports it, how spot quality is used.<ul><li>NestedSpotLAPLinker (default): LAP algorithm (frame-to-frame linking then gap closing), with rules for low-quality spots when segmentation and tracking are run together</li><li>ILPLinker: global optimization of links and spots (spots discarded by the linker are removed when segmentation and tracking are run together)</li></ul>Distances of the linking algorithm are in the unit of this tracker (see <em>Use calibrated distance</em>)");
-    Parameter[] parameters = new Parameter[]{segmenter, compartmentStructure, projectionType, projectOnSameSide, distanceMode, coordinates3D, gapPenalty, calibration, spotQuality.getParameter(), minSpotQuality, linker};
+    Parameter[] parameters = new Parameter[]{segmenter, compartmentStructure, projectionType, projectOnSameSide, distanceMode, coordinates3D, gapPenalty, calibration, spotQuality.getParameter(), minSpotQuality, secondarySpotsCond, linker};
 
     static String toolTipSimple = "<b>Tracker for spots inside bacteria</b><br />" +
             "Links spots (e.g. fluorescent foci) detected inside bacteria that are already segmented and tracked. Distances between spots are corrected for the motion and the growth of the bacteria, and spots are only linked within the same bacterium lineage (including across divisions)." +
@@ -193,11 +198,55 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         int nQuality = spotQuality.computeQuality(parentTrack, structureIdx, s -> getContainingBacteria(s, compartmentIdx));
         long t1= System.currentTimeMillis();
         if (nQuality>0) logger.debug("spot quality computed by the tracker for {} spots in {}ms", nQuality, t1-t0);
-        double minSpotQuality = this.minSpotQuality.getDoubleValue();
+        double minSpotQuality = effectiveMinSpotQuality();
         for (SegmentedObject p : parentTrack) {
             Stream<SegmentedObject> children = p.getChildren(structureIdx);
             if (children == null) continue;
             List<SegmentedObject> toRemove = children.filter(o -> o.getRegion().getQuality() < minSpotQuality).collect(Collectors.toList()); // collect before removal: children stream may be backed by the list of children
+            if (!toRemove.isEmpty()) {
+                factory.removeFromParent(toRemove.toArray(new SegmentedObject[0]));
+                factory.relabelChildren(p);
+            }
+        }
+    }
+
+    /**
+     * @return minimal quality of the spots kept by the segmentation step: with secondary spots, all spots are kept (secondary spots are chosen before linking, see {@link #secondaryMinQuality})
+     */
+    double effectiveMinSpotQuality() {
+        return secondarySpots.getSelected() ? Double.NEGATIVE_INFINITY : minSpotQuality.getDoubleValue();
+    }
+
+    /**
+     * @param qualities qualities of the spots of the track of parents
+     * @param qualityThreshold quality threshold of the linking algorithm (for the MEDIUM reference)
+     * @return minimal quality of the secondary spots: the round(ratio × reference count) spots of highest quality below the minimal quality are secondary spots (ties included). NaN: none
+     */
+    public static double secondaryMinQuality(double[] qualities, double minQuality, double qualityThreshold, double ratio, SECONDARY_REFERENCE reference) {
+        int ref = 0;
+        List<Double> below = new ArrayList<>();
+        for (double q : qualities) {
+            if (Double.isNaN(q)) continue;
+            if (q >= minQuality) {
+                if (SECONDARY_REFERENCE.ALL.equals(reference) || q < qualityThreshold) ++ref;
+            } else below.add(q);
+        }
+        int n = (int) Math.round(ratio * ref);
+        if (n <= 0 || below.isEmpty()) return Double.NaN;
+        below.sort(Comparator.reverseOrder());
+        return below.get(Math.min(n, below.size()) - 1);
+    }
+
+    /**
+     * Removes the secondary spots (quality below the minimal quality), for linking algorithms that do not use them
+     */
+    void removeSecondarySpots(List<SegmentedObject> parentTrack, int structureIdx, SegmentedObjectFactory factory) {
+        if (!secondarySpots.getSelected() || factory == null) return; // all spots below the minimal quality are removed
+        double m = minSpotQuality.getDoubleValue();
+        for (SegmentedObject p : parentTrack) {
+            Stream<SegmentedObject> children = p.getChildren(structureIdx);
+            if (children == null) continue;
+            List<SegmentedObject> toRemove = children.filter(o -> o.getRegion().getQuality() < m).collect(Collectors.toList());
             if (!toRemove.isEmpty()) {
                 factory.removeFromParent(toRemove.toArray(new SegmentedObject[0]));
                 factory.relabelChildren(p);
@@ -425,7 +474,13 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         problem.setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.or(problem.getBorderInfo(), bacmman.processing.linking.BorderInfo.parentEdges(s -> bacteria.get(mapper.getRegion(s)))));
         ctx.linker.configure(problem);
         problem.setSplitAndMerge(allowSplit, allowMerge);
-        if (LQSpots) problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), problem.getQualityThreshold());
+        if (LQSpots) {
+            problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), problem.getQualityThreshold());
+            if (secondarySpots.getSelected()) {
+                double[] q = mapper.graphObjects().stream().mapToDouble(sp -> sp.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY)).toArray();
+                problem.setSecondaryMinQuality(secondaryMinQuality(q, minSpotQuality.getDoubleValue(), problem.getQualityThreshold(), secondaryRatio.getDoubleValue(), secondaryReference.getSelectedEnum()));
+            }
+        }
         return problem;
     }
 
@@ -440,6 +495,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         Map<Region, SegmentedObject> mutationMapParentBacteria = ctx.mutationMapParentBacteria;
         final HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap = ctx.localizerMap;
         MultipleException me = ctx.me;
+        if (LQSpots && !ctx.linker.supportedFeatures().contains(bacmman.plugins.Linker.FEATURE.SECONDARY_OBJECTS)) removeSecondarySpots(parentTrack, structureIdx, factory); // secondary spots are only given to linkers that select them
         if (!(ctx.linker instanceof bacmman.plugins.plugins.linkers.NestedSpotLAPLinker)) {
             trackWithLinker(structureIdx, parentTrack, LQSpots, allowSplit, allowMerge, ctx, factory, editor);
             if (!me.isEmpty()) throw me;

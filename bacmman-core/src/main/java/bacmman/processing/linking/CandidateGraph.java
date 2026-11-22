@@ -42,8 +42,15 @@ public class CandidateGraph<S extends GraphObject<S>> {
      * @param parallel compute distances in parallel (the distance function of the problem must be thread-safe)
      */
     public CandidateGraph(LinkingProblem<S> problem, boolean parallel) {
+        this(problem, parallel, false);
+    }
+
+    /**
+     * @param withSecondary whether secondary objects of the problem are nodes of the graph (see {@link LinkingProblem#setSecondaryMinQuality})
+     */
+    public CandidateGraph(LinkingProblem<S> problem, boolean parallel, boolean withSecondary) {
         this.problem = problem;
-        SortedMap<Integer, List<S>> byFrame = problem.getObjectsByFrame();
+        SortedMap<Integer, List<S>> byFrame = problem.getObjectsByFrame(withSecondary);
         nodes = byFrame.values().stream().flatMap(Collection::stream).collect(Collectors.toList());
         index = new HashMap<>(nodes.size());
         for (int i = 0; i < nodes.size(); ++i) index.put(nodes.get(i), i);

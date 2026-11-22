@@ -26,7 +26,9 @@ public interface Linker extends Plugin {
         /** track-level quality rules */
         TRACK_QUALITY_RULES,
         /** pinned links */
-        PINNED_LINKS
+        PINNED_LINKS,
+        /** secondary objects of the problem (see {@link bacmman.processing.linking.LinkingProblem#setSecondaryMinQuality}): the solver decides which ones are kept (others are discarded) */
+        SECONDARY_OBJECTS
     }
 
     /**
