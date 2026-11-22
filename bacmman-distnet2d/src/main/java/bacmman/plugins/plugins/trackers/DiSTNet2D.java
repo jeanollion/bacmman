@@ -180,7 +180,9 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     BoundedNumberParameter mergeSlope = new BoundedNumberParameter("Merge Slope", 4, 10, null, null).setHint("Log-odds that a merge is correct per unit of interface value (calibration; positive: a merge is more likely correct when the interface is inside a cell)");
     BoundedNumberParameter splitQ50 = new BoundedNumberParameter("Split Interface Value at P=0.5", 4, 0.5, null, null).setHint("Interface value at which a split of an object is as likely correct as not (calibration, estimable on curated data)");
     BoundedNumberParameter splitSlope = new BoundedNumberParameter("Split Slope", 4, -10, null, null).setHint("Log-odds that a split is correct per unit of interface value (calibration; negative: a split is more likely correct when the interface between the parts is low)");
-    GroupParameter alternativeCalibration = new GroupParameter("Calibration", mergeQ50, mergeSlope, splitQ50, splitSlope).setHint("Probability that a split / merge proposed by the segmenter is correct, logistic in its interface value");
+    BoundedNumberParameter dispSplitQ50 = new BoundedNumberParameter("Displacement Split Fraction at P=0.5", 4, 0.25, null, null).setHint("Split of an object by its backward displacement (its pixels point into several objects of the previous frame): fraction of the pixels of the smallest part at which the split is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter dispSplitSlope = new BoundedNumberParameter("Displacement Split Slope", 4, 20, null, null).setHint("Log-odds that a displacement split is correct per unit of fraction of the smallest part (calibration)");
+    GroupParameter alternativeCalibration = new GroupParameter("Calibration", mergeQ50, mergeSlope, splitQ50, splitSlope, dispSplitQ50, dispSplitSlope).setHint("Probability that a split / merge proposed by the segmenter is correct, logistic in its interface value");
     BoundedNumberParameter alternativeRounds = new BoundedNumberParameter("Rounds", 0, 2, 1, 10).setHint("Number of rounds of hypothesis generation and linking (each round starts from the segmentation chosen by the previous one)");
     ConditionalParameter<Boolean> segAlternativesCond = new ConditionalParameter<>(segAlternatives).setActionParameters(true, alternativeCost, segmenterCostWeight, alternativeCalibration, alternativeRounds);
     GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange, linker, linkDistance, segAlternativesCond).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
@@ -329,6 +331,18 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     /**
      * Sets the calibration of the hypothesis costs (see {@link #alternativeCalibrationData})
      */
+    public DiSTNet2D setDisplacementSplitCalibration(double q50, double slope) {
+        this.dispSplitQ50.setValue(q50);
+        this.dispSplitSlope.setValue(slope);
+        return this;
+    }
+
+    double displacementSplitCost(List<Region> parts) {
+        double total = parts.stream().mapToDouble(Region::size).sum(), min = parts.stream().mapToDouble(Region::size).min().orElse(0);
+        double logOdds = Math.max(-5, Math.min(5, dispSplitSlope.getDoubleValue() * (min / total - dispSplitQ50.getDoubleValue())));
+        return alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * logOdds;
+    }
+
     public DiSTNet2D setAlternativeCalibration(double mergeQ50, double mergeSlope, double splitQ50, double splitSlope) {
         this.mergeQ50.setValue(mergeQ50);
         this.mergeSlope.setValue(mergeSlope);
@@ -341,7 +355,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
      * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the Prediction Cache (required)
      * @param objects current objects by frame (e.g. the segmentation of the parent track)
      * @param groundTruth curated objects by frame
-     * @return merge data then split data: (interface value, 1 if correct else 0)
+     * @return merge data, split data: (interface value, 1 if correct else 0), then displacement split data: (fraction of the smallest part, 1 if correct else 0)
      */
     public List<List<double[]>> alternativeCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
@@ -350,7 +364,10 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         PredictionResults prediction = cache.load(parentTrack, null);
         EDMCellSegmenter seg = alternativeSegmenter();
         ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
-        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>();
+        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>(), dispSplit = new ArrayList<>();
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
+        double minSize = Math.max(minObjectSize.getDoubleValue(), 1);
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
         BiFunction<Region, List<SegmentedObject>, SegmentedObject> best = (r, gt) -> {
             SegmentedObject b = null;
             double bo = 0.5 * r.size();
@@ -388,8 +405,23 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
                 }
                 split.add(new double[]{Double.isInfinite(v) ? -10 : v, ok ? 1 : 0});
             }
+            List<SegmentedObject> prevF = byFrame.get(p.getFrame() - 1);
+            if (prevF != null) for (SegmentedObject a : objects) {
+                int margin = (int) Math.ceil(linking.maxDisplacement(a)) + 2;
+                List<SegmentedObject> near = prevF.stream().filter(q -> BoundingBox.intersect2D(a.getBounds(), q.getBounds(), margin)).collect(Collectors.toList());
+                List<Region> parts = linking.displacementSplit(a, near, minSize);
+                if (parts.size() < 2) continue;
+                Set<SegmentedObject> gp = new HashSet<>();
+                boolean ok = true;
+                for (Region r : parts) {
+                    SegmentedObject g = best.apply(r, gt);
+                    if (g == null || !gp.add(g)) ok = false;
+                }
+                double total = parts.stream().mapToDouble(Region::size).sum(), min = parts.stream().mapToDouble(Region::size).min().orElse(0);
+                dispSplit.add(new double[]{min / total, ok ? 1 : 0});
+            }
         }
-        return Arrays.asList(merge, split);
+        return Arrays.asList(merge, split, dispSplit);
     }
 
     /**
@@ -421,13 +453,13 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         for (List<SegmentedObject> l : byFrame.values()) for (SegmentedObject o : l) {
             List<SegmentedObject> next = g.getAllNexts(o), prev = g.getAllPrevious(o);
             // under-segmentation: several predicted backward links, or a merge: split by the backward displacement
-            double[] lmBW = linking.linkMultiplicity(o, false);
-            if (prev.size() > 1 || (lmBW != null && lmBW[1] > 0.5)) {
-                List<SegmentedObject> prevF = byFrame.get(o.getFrame() - 1);
-                if (prevF != null) {
-                    List<Region> parts = linking.displacementSplit(o, prevF, minSize);
-                    if (parts.size() >= 2) displacementSplits.put(o, parts);
-                }
+            List<SegmentedObject> prevF = byFrame.get(o.getFrame() - 1);
+            if (prevF != null) { // previous objects near o (bounds within the largest displacement)
+                BoundingBox ob = o.getBounds();
+                int margin = (int) Math.ceil(linking.maxDisplacement(o)) + 2;
+                List<SegmentedObject> near = prevF.stream().filter(q -> BoundingBox.intersect2D(ob, q.getBounds(), margin)).collect(Collectors.toList());
+                List<Region> parts = linking.displacementSplit(o, near, minSize);
+                if (parts.size() >= 2) displacementSplits.put(o, parts);
             }
             boolean event = next.size() > 1 || prev.size() > 1 || (prev.isEmpty() && o.getFrame() > minF) || (next.isEmpty() && o.getFrame() < maxF);
             if (!event) continue;
@@ -442,11 +474,9 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         for (SegmentedObject o : allSplit) {
             List<Region> regions;
             double cost;
-            if (displacementSplits.containsKey(o)) { // cost from the predicted probability of several backward links
+            if (displacementSplits.containsKey(o)) { // cost from the calibrated fraction of the smallest part
                 regions = displacementSplits.get(o);
-                double[] lm = linking.linkMultiplicity(o, false);
-                double pm = lm == null ? 0.5 : Math.min(1 - 1e-4, Math.max(1e-4, lm[1]));
-                cost = alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * Math.max(-5, Math.min(5, Math.log(pm / (1 - pm))));
+                cost = displacementSplitCost(regions);
             } else {
                 regions = new ArrayList<>();
                 double v = splitValue(seg, prediction, o, regions);

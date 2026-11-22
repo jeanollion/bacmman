@@ -237,6 +237,53 @@ public class DiSTNet2DLinkingBenchmark {
                 log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
                 continue;
             }
+            if (v.startsWith("STMDIFF")) { // STMDIFF:A:B frames where B has more STM false negative links than A; links (object centers) of A absent from B there, and conversely
+                String[] ab = v.split(":");
+                Map<String, Map<Integer, Double>> fnByFrame = new HashMap<>();
+                Map<String, Map<Integer, Set<String>>> linksByFrame = new HashMap<>();
+                for (String name : new String[]{ab[1], ab[2]}) {
+                    PluginParameter<ProcessingPipeline> pv = variantPipeline(name, pipeline, configuredPP);
+                    ProcessingOptimizer o = new ProcessingOptimizer(pv, processedOC, train);
+                    if (name.startsWith("ILP") && !name.contains("N")) {
+                        setChoice(o.getPipeline(), "Object Reward", "PROBABILITY");
+                        o.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) o.getTrackingObjective()).getMatcher());
+                    }
+                    if (name.contains("A")) calibrateAlternatives(name, o, o.getPipeline(), processedOC, train);
+                    ProcessingOptimizer ot = new ProcessingOptimizer(o.getPipeline(), processedOC, test);
+                    log(v + " " + name + " test: " + ot.evaluateTracking(test));
+                    Map<Integer, Double> fn = new TreeMap<>();
+                    Map<Integer, Set<String>> lk = new HashMap<>();
+                    bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics stm = new bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
+                    for (CuratedTracks.Track t : test) {
+                        bacmman.processing.optimization.CuratedSample cs = t.sample(processedOC);
+                        for (int f : cs.groundTruth.keySet()) {
+                            if (!cs.groundTruth.containsKey(f - 1) || !cs.result.containsKey(f) || !cs.result.containsKey(f - 1)) continue;
+                            Map<Integer, List<bacmman.data_structure.SegmentedObject>> g2 = new HashMap<>(), r2 = new HashMap<>();
+                            g2.put(f - 1, cs.groundTruth.get(f - 1)); g2.put(f, cs.groundTruth.get(f));
+                            r2.put(f - 1, cs.result.get(f - 1)); r2.put(f, cs.result.get(f));
+                            Map<String, Double> m = stm.compute(g2, r2, processedOC, f - 1);
+                            fn.merge(t.position.hashCode() * 10000 + f, m.getOrDefault("FalseNegativeLink", 0.) + 0, Double::sum);
+                            Set<String> links = new HashSet<>();
+                            for (bacmman.data_structure.SegmentedObject n : cs.result.get(f)) bacmman.data_structure.SegmentedObjectEditor.getPrevious(n).forEach(pr -> links.add(pr.getRegion().getCenterOrGeomCenter() + "->" + n.getRegion().getCenterOrGeomCenter()));
+                            lk.put(t.position.hashCode() * 10000 + f, links);
+                        }
+                    }
+                    fnByFrame.put(name, fn);
+                    linksByFrame.put(name, lk);
+                }
+                Map<Integer, Double> fa = fnByFrame.get(ab[1]), fb = fnByFrame.get(ab[2]);
+                log(String.format("%s: STM false negative links %s: %.0f, %s: %.0f", v, ab[1], fa.values().stream().mapToDouble(d -> d).sum(), ab[2], fb.values().stream().mapToDouble(d -> d).sum()));
+                for (int k : fb.keySet()) {
+                    double d = fb.get(k) - fa.getOrDefault(k, 0.);
+                    if (d == 0) continue;
+                    Set<String> la = linksByFrame.get(ab[1]).getOrDefault(k, Collections.emptySet()), lb = linksByFrame.get(ab[2]).getOrDefault(k, Collections.emptySet());
+                    Set<String> onlyA = new TreeSet<>(la), onlyB = new TreeSet<>(lb);
+                    onlyA.removeAll(lb);
+                    onlyB.removeAll(la);
+                    log(String.format("%s frame %d (pos %d): FN links %s %.0f %s %.0f | only %s: %s | only %s: %s", v, k % 10000, k / 10000, ab[1], fa.getOrDefault(k, 0.), ab[2], fb.get(k), ab[1], onlyA, ab[2], onlyB));
+                }
+                continue;
+            }
             if (v.startsWith("DIFF")) { // DIFF:A:B curated links realized by variant A and not by variant B (test), with the state of B at these objects
                 String[] ab = v.split(":");
                 Map<String, Set<List<Object>>> realized = new HashMap<>();
@@ -358,16 +405,43 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     /**
+     * Pipeline of a variant (see run), without calibration / tuning
+     */
+    static PluginParameter<ProcessingPipeline> variantPipeline(String v, PluginParameter<ProcessingPipeline> pipeline, Object configuredPP) {
+        boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
+        String flags = (ilp ? v.substring(3) : v.substring(1));
+        if (withPP) flags = flags.substring(0, flags.length() - 2);
+        PluginParameter<ProcessingPipeline> pp = ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate();
+        if (ilp && flags.contains("N")) setBool(pp, "Select Objects", false);
+        if (ilp && flags.contains("A")) {
+            setBool(pp, "Segmentation Alternatives", true);
+            applyOverrides(pp, System.getProperty("dn.alt.set", ""));
+        }
+        if (ilp && flags.contains("C")) setChoice(pp, "Link Distance", "CENTER");
+        if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true);
+        if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
+        if (withPP) setPostProcessing(pp, true, configuredPP);
+        return pp;
+    }
+
+    /**
      * Calibration of the split / merge hypotheses of the segmenter on the training tracks (current segmentation), see {@link bacmman.plugins.plugins.trackers.DiSTNet2D#alternativeCalibrationData}; sets the calibration parameters of {@param p}
      */
     static void calibrateAlternatives(String v, ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
         List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train); // restores the segmentation
         bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
-        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>();
+        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>(), dsplit = new ArrayList<>();
         for (int i = 0; i < train.size(); ++i) {
             List<List<double[]>> d = dn.alternativeCalibrationData(oc, train.get(i).parentTrack, samples.get(i).groundTruth);
             merge.addAll(d.get(0));
             split.addAll(d.get(1));
+            dsplit.addAll(d.get(2));
+        }
+        bacmman.processing.optimization.QualityCalibration cd = bacmman.processing.optimization.QualityCalibration.fit(dsplit);
+        log(v + " displacement split hypotheses calibration: " + cd);
+        if (cd != null && Double.isFinite(cd.q50)) {
+            set(p, "Displacement Split Fraction at P=0.5", cd.q50);
+            set(p, "Displacement Split Slope", cd.slope);
         }
         bacmman.processing.optimization.QualityCalibration cm = bacmman.processing.optimization.QualityCalibration.fit(merge), cs = bacmman.processing.optimization.QualityCalibration.fit(split);
         log(v + " merge hypotheses calibration: " + cm);

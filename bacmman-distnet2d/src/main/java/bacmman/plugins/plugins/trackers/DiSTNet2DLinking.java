@@ -153,6 +153,21 @@ class DiSTNet2DLinking {
     }
 
     /**
+     * @return largest norm of the predicted backward displacement (gap 0) over the pixels of {@param o}
+     */
+    double maxDisplacement(SegmentedObject o) {
+        if (pred.dxBW == null || pred.dxBW[0] == null) return 0;
+        Image dx = pred.dxBW[0].get(o.getParent()), dy = pred.dyBW[0].get(o.getParent());
+        if (dx == null || dy == null) return 0;
+        double max = 0;
+        for (Voxel v : o.getRegion().getVoxels()) {
+            double a = dx.getPixelWithOffset(v.x, v.y, v.z), b = dy.getPixelWithOffset(v.x, v.y, v.z);
+            max = Math.max(max, a * a + b * b);
+        }
+        return Math.sqrt(max);
+    }
+
+    /**
      * Split of an under-segmented object by its predicted backward displacement: each pixel of {@param o} translated by its displacement (gap 0) falls into one of the objects of the previous frame ({@param previous}); pixels are grouped by this object (pixels that fall into none join the group of their nearest grouped pixel). The displacement of each pixel is trained to point to the center of the object it belongs to at the previous frame, so an object made of two cells points into two different objects; the daughters of a division all point into the mother
      * @param minSize parts smaller than this size are not kept (their pixels join the nearest part)
      * @return the parts (at least 2), or an empty list
