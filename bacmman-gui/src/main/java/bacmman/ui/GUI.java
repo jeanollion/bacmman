@@ -236,9 +236,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     DataAnalysisPanel dataAnalysisPanel;
     DLModelsLibrary dlModelLibrary;
     PlotPanel[] plotPanels = new PlotPanel[100];
-    enum TAB {HOME, CONFIGURATION, CONFIGURATION_TEST, DATA_BROWSING, TRAINING, MODEL_LIBRARY, CONFIGURATION_LIBRARY, PLOT_PANEL, JUPYTER_PANEL}
+    enum TAB {HOME, CONFIGURATION, CONFIGURATION_TEST, DATA_BROWSING, TRAINING, PARAMETER_TUNING, MODEL_LIBRARY, CONFIGURATION_LIBRARY, PLOT_PANEL, JUPYTER_PANEL}
     List<String> tabIndex = new ArrayList<>();
     DockerTrainingWindow dockerTraining;
+    bacmman.ui.gui.ParameterTuningPanel parameterTuning;
     /**
      * Creates new form GUI
      */
@@ -1407,6 +1408,44 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         tabs.setSelectedIndex(tabIndex.indexOf(TAB.TRAINING.name()));
     }
 
+    /**
+     * Opens (or selects) the Parameter Tuning tab
+     */
+    public bacmman.ui.gui.ParameterTuningPanel ensureParameterTuningTab() {
+        if (parameterTuning == null) parameterTuning = new bacmman.ui.gui.ParameterTuningPanel();
+        if (!tabIndex.contains(TAB.PARAMETER_TUNING.name())) {
+            tabs.addTab("Parameter Tuning", parameterTuning.getMainPanel());
+            tabIndex.add(TAB.PARAMETER_TUNING.name());
+            BooleanSupplier onClose = () -> {
+                boolean close = parameterTuning.close();
+                if (close) {
+                    tabIndex.remove(TAB.PARAMETER_TUNING.name());
+                    parameterTuning = null;
+                }
+                return close;
+            };
+            tabs.setTabComponentAt(tabIndex.indexOf(TAB.PARAMETER_TUNING.name()), new ClosableTabComponent(tabs, onClose));
+        }
+        tabs.setSelectedIndex(tabIndex.indexOf(TAB.PARAMETER_TUNING.name()));
+        parameterTuning.focusGained();
+        return parameterTuning;
+    }
+
+    /**
+     * Opens the Parameter Tuning tab on an object class
+     */
+    public void openParameterTuning(int objectClassIdx) {
+        ensureParameterTuningTab().setObjectClass(objectClassIdx);
+    }
+
+    /**
+     * Refreshes the display of a processing chain modified outside the configuration tree (e.g. optimized values applied)
+     */
+    public void processingChainChanged(bacmman.configuration.experiment.ProcessingChain pc) {
+        if (configurationTreeGenerator != null) configurationTreeGenerator.nodeStructureChanged(pc);
+        updateConfigurationTabValidity();
+    }
+
     private void addSampleDataset(JMenu targetMenu, String name, String id, String hint) {
         JMenuItem sample = new javax.swing.JMenuItem();
         sample.setText(name);
@@ -1992,6 +2031,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             updateTestConfigurationTree();
         }
         if (dockerTraining != null && tabs.getSelectedComponent() == dockerTraining.getMainPanel()) dockerTraining.focusGained();
+        if (parameterTuning != null && tabs.getSelectedComponent() == parameterTuning.getMainPanel()) parameterTuning.focusGained();
         if (dlModelLibrary != null && tabs.getSelectedComponent() == dlModelLibrary.getMainPanel()) dlModelLibrary.focusGained();
         if (configurationLibrary != null && tabs.getSelectedComponent() == configurationLibrary.getMainPanel()) configurationLibrary.focusGained();
         //if (trackMatePanel!=null && tabs.getSelectedComponent() == trackMatePanel.getPanel()) trackMatePanel.updateComponents(db, this);
@@ -3352,6 +3392,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         });
         runDockerTrainer.setEnabled(Core.getCore().getDockerGateway()!=null);
         runMenu.add(runDockerTrainer);
+
+        JMenuItem runParameterTuning = new JMenuItem("Tune Processing Parameters");
+        runParameterTuning.setToolTipText("Optimizes the parameters of the processing pipeline of an object class on curated data (locally or on a remote host)");
+        runParameterTuning.addActionListener(evt -> ensureParameterTuningTab());
+        runMenu.add(runParameterTuning);
 
         JMenuItem startDataAnalysis = new JMenuItem("Data Analysis");
         startDataAnalysis.addActionListener(new java.awt.event.ActionListener() {

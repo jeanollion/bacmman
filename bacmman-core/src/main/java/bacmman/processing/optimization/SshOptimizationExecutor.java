@@ -304,6 +304,13 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
             return run;
         }
 
+        /**
+         * Stops following the remote job (it keeps running on the host and can be attached again, see {@link #attach})
+         */
+        public void detach() {
+            stopMonitoring = true;
+        }
+
         Path localRunDir() {
             return library.getRunDirectory(run.objectClass, run.name);
         }

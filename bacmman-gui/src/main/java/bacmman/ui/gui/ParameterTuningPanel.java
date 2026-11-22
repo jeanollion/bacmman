@@ -1,0 +1,882 @@
+package bacmman.ui.gui;
+
+import bacmman.configuration.experiment.Experiment;
+import bacmman.configuration.experiment.ProcessingChain;
+import bacmman.configuration.parameters.*;
+import bacmman.core.Core;
+import bacmman.core.remote.RemoteHost;
+import bacmman.core.remote.RemoteHosts;
+import bacmman.data_structure.Selection;
+import bacmman.data_structure.dao.MasterDAO;
+import bacmman.plugins.OptimizationProblem;
+import bacmman.plugins.ParameterSearch;
+import bacmman.processing.optimization.*;
+import bacmman.ui.GUI;
+import bacmman.ui.gui.configuration.ConfigurationTreeGenerator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.swing.*;
+import javax.swing.table.AbstractTableModel;
+import java.awt.*;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.text.SimpleDateFormat;
+import java.util.List;
+import java.util.*;
+import java.util.concurrent.Future;
+import java.util.stream.Collectors;
+
+/**
+ * Parameter Tuning tab: optimization of the processing parameters of an object class on curated data, in the background (locally or on a remote host over ssh), and library of the runs of the dataset (apply / revert).
+ * Settings (problem type, search, budget, parameter selection and ranges) are stored in the processing chain of the object class ({@link OptimizationSettings}), so they are saved with the configuration.
+ */
+public class ParameterTuningPanel {
+    static final Logger logger = LoggerFactory.getLogger(ParameterTuningPanel.class);
+    static final String LOCAL = "Local";
+    final JPanel mainPanel = new JPanel(new BorderLayout());
+    final JComboBox<String> objectClass = new JComboBox<>();
+    // settings
+    final PluginParameter<OptimizationProblem> problem = new PluginParameter<>("Problem Type", OptimizationProblem.class, true).setHint("Stages of the optimization and their objectives. No selection: segmentation then tracking stage, objectives given by the pipeline");
+    final PluginParameter<ParameterSearch> search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, true).setHint("No selection: compass search");
+    final BoundedNumberParameter maxEvaluations = new BoundedNumberParameter("Evaluations per Combination", 0, 60, 1, null).setHint("Maximal number of evaluations of the search, for each combination of choice parameters");
+    final JComboBox<String> executor = new JComboBox<>(new String[]{LOCAL});
+    final BooleanParameter cache = new BooleanParameter("Cache Pre-Filtered Images", true).setHint("Pre-filtered images are written to the cache directory of the optimization library and deleted when the optimization stops");
+    final GroupParameter settingsRoot = new GroupParameter("Settings", problem, search, maxEvaluations, cache);
+    ConfigurationTreeGenerator settingsTree;
+    final JScrollPane settingsScroll = new JScrollPane();
+    boolean updatingSettings;
+    // parameters
+    final ParameterTableModel parameterModel = new ParameterTableModel();
+    final JTable parameterTable = new JTable(parameterModel);
+    final JLabel staleLabel = new JLabel();
+    // curated sets
+    final CuratedSetTableModel setModel = new CuratedSetTableModel();
+    final JTable setTable = new JTable(setModel);
+    // run
+    final JButton run = new JButton("Run"), pause = new JButton("Pause"), cancel = new JButton("Cancel");
+    final JLabel status = new JLabel("idle");
+    final ScorePlot plot = new ScorePlot();
+    final JTextArea log = new JTextArea(8, 40);
+    OptimizationJob job;
+    Future<OptimizationRun> future;
+    SshOptimizationExecutor.RemoteRun remoteRun;
+    final OptimizationExecutor.Local localExecutor = new OptimizationExecutor.Local();
+    // library
+    final DefaultListModel<OptimizationRun> runModel = new DefaultListModel<>();
+    final JList<OptimizationRun> runList = new JList<>(runModel);
+    final JTextArea runDetails = new JTextArea(6, 40);
+
+    public ParameterTuningPanel() {
+        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        top.add(new JLabel("Object class:"));
+        top.add(objectClass);
+        top.add(new JLabel("Execution:"));
+        executor.setToolTipText("Local: background thread of this application. A remote host (see Hosts…): the job runs over ssh on that host and survives this application");
+        top.add(executor);
+        JButton hosts = new JButton("Hosts…");
+        hosts.addActionListener(e -> editHosts());
+        top.add(hosts);
+        mainPanel.add(top, BorderLayout.NORTH);
+        objectClass.addActionListener(e -> loadObjectClass());
+
+        // left: settings + parameters + curated sets
+        JPanel left = new JPanel(new BorderLayout());
+        settingsScroll.setPreferredSize(new Dimension(380, 170));
+        left.add(titled(settingsScroll, "Settings"), BorderLayout.NORTH);
+        JPanel params = new JPanel(new BorderLayout());
+        parameterTable.setAutoCreateRowSorter(false);
+        parameterTable.getColumnModel().getColumn(0).setMaxWidth(40);
+        parameterTable.getColumnModel().getColumn(1).setPreferredWidth(330);
+        parameterTable.getColumnModel().getColumn(2).setPreferredWidth(80);
+        params.add(new JScrollPane(parameterTable), BorderLayout.CENTER);
+        JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        JButton prune = new JButton("Prune stale entries");
+        prune.addActionListener(e -> {
+            ProcessingChain pc = chain();
+            if (pc == null) return;
+            int n = pc.getOptimizationSettings().prune(pc);
+            log("removed " + n + " stale optimization entries");
+            refreshParameters();
+        });
+        JButton resetEntry = new JButton("Reset selected to hint");
+        resetEntry.addActionListener(e -> {
+            ProcessingChain pc = chain();
+            if (pc == null) return;
+            for (int r : parameterTable.getSelectedRows()) pc.getOptimizationSettings().removeEntry(parameterModel.rows.get(r).spec.getPath());
+            refreshParameters();
+        });
+        paramButtons.add(prune);
+        paramButtons.add(resetEntry);
+        paramButtons.add(staleLabel);
+        params.add(paramButtons, BorderLayout.SOUTH);
+        JPanel sets = new JPanel(new BorderLayout());
+        sets.add(new JScrollPane(setTable), BorderLayout.CENTER);
+        JPanel setButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        JButton addSel = new JButton("Add selection…"), addPos = new JButton("Add positions…"), addOther = new JButton("Add from other dataset…"), removeSet = new JButton("Remove");
+        addSel.addActionListener(e -> addSelection());
+        addPos.addActionListener(e -> addPositions());
+        addOther.addActionListener(e -> addOtherDataset());
+        removeSet.addActionListener(e -> {
+            int[] rows = setTable.getSelectedRows();
+            for (int i = rows.length - 1; i >= 0; --i) setModel.sets.remove(rows[i]);
+            setModel.fireTableDataChanged();
+        });
+        setButtons.add(addSel);
+        setButtons.add(addPos);
+        setButtons.add(addOther);
+        setButtons.add(removeSet);
+        sets.add(setButtons, BorderLayout.SOUTH);
+        JSplitPane paramSets = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(params, "Parameters (hints of the plugins; edits are stored in the processing chain)"), titled(sets, "Curated data"));
+        paramSets.setResizeWeight(0.65);
+        left.add(paramSets, BorderLayout.CENTER);
+
+        // right: run + library
+        JPanel right = new JPanel(new BorderLayout());
+        JPanel runPanel = new JPanel(new BorderLayout());
+        JPanel runButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        run.addActionListener(e -> startRun());
+        pause.addActionListener(e -> togglePause());
+        cancel.addActionListener(e -> cancelRun());
+        runButtons.add(run);
+        runButtons.add(pause);
+        runButtons.add(cancel);
+        runButtons.add(status);
+        runPanel.add(runButtons, BorderLayout.NORTH);
+        plot.setPreferredSize(new Dimension(400, 160));
+        log.setEditable(false);
+        JSplitPane plotLog = new JSplitPane(JSplitPane.VERTICAL_SPLIT, plot, new JScrollPane(log));
+        plotLog.setResizeWeight(0.5);
+        runPanel.add(plotLog, BorderLayout.CENTER);
+        JPanel lib = new JPanel(new BorderLayout());
+        runList.setCellRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
+                return super.getListCellRendererComponent(list, describe((OptimizationRun) value), index, isSelected, cellHasFocus);
+            }
+        });
+        runList.addListSelectionListener(e -> showRunDetails());
+        runDetails.setEditable(false);
+        JSplitPane libSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(runList), new JScrollPane(runDetails));
+        libSplit.setResizeWeight(0.5);
+        lib.add(libSplit, BorderLayout.CENTER);
+        JPanel libButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        JButton apply = new JButton("Apply"), revert = new JButton("Revert"), applyBlock = new JButton("Apply whole block"), attach = new JButton("Attach"), delete = new JButton("Delete"), refresh = new JButton("Refresh");
+        apply.setToolTipText("Sets the optimized values (only the optimized parameters) and the quality calibration to the processing chain");
+        revert.setToolTipText("Restores the initial values of the optimized parameters");
+        applyBlock.setToolTipText("Replaces the whole processing chain by the optimized processing chain stored with the run");
+        attach.setToolTipText("Follows a remote run started before (e.g. in a previous session)");
+        apply.addActionListener(e -> applyRun(false, false));
+        revert.addActionListener(e -> applyRun(true, false));
+        applyBlock.addActionListener(e -> applyRun(false, true));
+        attach.addActionListener(e -> attachRun());
+        delete.addActionListener(e -> deleteRun());
+        refresh.addActionListener(e -> refreshLibrary());
+        for (JButton b : new JButton[]{apply, revert, applyBlock, attach, delete, refresh}) libButtons.add(b);
+        lib.add(libButtons, BorderLayout.SOUTH);
+        JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(runPanel, "Run"), titled(lib, "Library (Optimization folder of the dataset)"));
+        rightSplit.setResizeWeight(0.55);
+        right.add(rightSplit, BorderLayout.CENTER);
+
+        JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, left, right);
+        main.setResizeWeight(0.5);
+        mainPanel.add(main, BorderLayout.CENTER);
+        updateButtons();
+    }
+
+    static JComponent titled(JComponent c, String title) {
+        c.setBorder(BorderFactory.createTitledBorder(title));
+        return c;
+    }
+
+    public JPanel getMainPanel() {
+        return mainPanel;
+    }
+
+    MasterDAO<?, ?> db() {
+        return GUI.getDBConnection();
+    }
+
+    int objectClassIdx() {
+        MasterDAO<?, ?> db = db();
+        if (db == null || objectClass.getSelectedItem() == null) return -1;
+        return db.getExperiment().getStructureIdx((String) objectClass.getSelectedItem());
+    }
+
+    ProcessingChain chain() {
+        int oc = objectClassIdx();
+        return oc < 0 ? null : db().getExperiment().getStructure(oc).getProcessingPipelineParameter();
+    }
+
+    // ---------- dataset / object class ----------
+
+    /**
+     * Updates the tab for the current dataset (call when the tab gains focus or a dataset is opened)
+     */
+    public void focusGained() {
+        MasterDAO<?, ?> db = db();
+        String sel = (String) objectClass.getSelectedItem();
+        List<String> names = new ArrayList<>();
+        if (db != null) {
+            Experiment xp = db.getExperiment();
+            for (int i = 0; i < xp.getStructureCount(); ++i) names.add(xp.getStructure(i).getName());
+        }
+        List<String> current = new ArrayList<>();
+        for (int i = 0; i < objectClass.getItemCount(); ++i) current.add(objectClass.getItemAt(i));
+        if (!current.equals(names)) {
+            objectClass.removeAllItems();
+            names.forEach(objectClass::addItem);
+            if (sel != null && names.contains(sel)) objectClass.setSelectedItem(sel);
+        } else loadObjectClass();
+        List<String> execs = new ArrayList<>();
+        execs.add(LOCAL);
+        RemoteHosts.list().forEach(h -> execs.add(h.getName()));
+        String ex = (String) executor.getSelectedItem();
+        executor.removeAllItems();
+        execs.forEach(executor::addItem);
+        executor.setSelectedItem(execs.contains(ex) ? ex : LOCAL);
+        updateButtons();
+    }
+
+    /**
+     * Selects an object class (e.g. from the configuration tree)
+     */
+    public void setObjectClass(int objectClassIdx) {
+        MasterDAO<?, ?> db = db();
+        if (db == null) return;
+        focusGained();
+        objectClass.setSelectedItem(db.getExperiment().getStructure(objectClassIdx).getName());
+    }
+
+    void loadObjectClass() {
+        ProcessingChain pc = chain();
+        updatingSettings = true;
+        try {
+            OptimizationSettings s = pc == null ? null : pc.getOptimizationSettings();
+            OptimizationProblem p = s == null ? null : s.getProblem();
+            if (p != null) problem.setPlugin(p);
+            else problem.setPlugin((OptimizationProblem) null);
+            ParameterSearch ps = s == null ? null : s.getSearch();
+            if (ps != null) search.setPlugin(ps);
+            else search.setPlugin((ParameterSearch) null);
+            maxEvaluations.setValue(s != null && s.getMaxEvaluations() != null ? s.getMaxEvaluations() : 60);
+        } finally {
+            updatingSettings = false;
+        }
+        if (settingsTree != null) settingsTree.flush();
+        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, s -> {}, null, null).rootVisible(false);
+        settingsTree.expandAll();
+        settingsScroll.setViewportView(settingsTree.getTree());
+        if (pc != null && setModel.objectClass != objectClassIdx()) { // default curated set: none
+            setModel.sets.clear();
+            setModel.objectClass = objectClassIdx();
+            setModel.fireTableDataChanged();
+        }
+        refreshParameters();
+        refreshLibrary();
+    }
+
+    void storeSettings() {
+        if (updatingSettings) return;
+        ProcessingChain pc = chain();
+        if (pc == null) return;
+        OptimizationSettings s = pc.getOptimizationSettings();
+        s.setProblem(problem.isOnePluginSet() ? problem.instantiatePlugin() : null);
+        s.setSearch(search.isOnePluginSet() ? search.instantiatePlugin() : null);
+        s.setMaxEvaluations(maxEvaluations.getIntValue() == 60 ? null : maxEvaluations.getIntValue());
+        updateButtons();
+    }
+
+    // ---------- parameters ----------
+
+    void refreshParameters() {
+        ProcessingChain pc = chain();
+        parameterModel.rows.clear();
+        if (pc != null && pc.isOnePluginSet()) {
+            try {
+                parameterModel.rows.addAll(pc.getOptimizationSettings().resolve(pc));
+            } catch (RuntimeException e) {
+                logger.error("Could not resolve optimization parameters", e);
+            }
+            int stale = pc.getOptimizationSettings().staleEntries(pc).size() + pc.getOptimizationSettings().staleOptimizationParameters(pc).size();
+            staleLabel.setText(stale == 0 ? "" : stale + " stale entr" + (stale > 1 ? "ies" : "y") + " (processing chain changed)");
+            staleLabel.setForeground(Color.red.darker());
+        }
+        parameterModel.fireTableDataChanged();
+    }
+
+    class ParameterTableModel extends AbstractTableModel {
+        final List<OptimizationSettings.Resolved> rows = new ArrayList<>();
+        final String[] columns = {"Opt.", "Parameter", "Stage", "Value", "Min", "Max", "Log", "Choices / Relation"};
+
+        @Override
+        public int getRowCount() {
+            return rows.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return columns.length;
+        }
+
+        @Override
+        public String getColumnName(int c) {
+            return columns[c];
+        }
+
+        @Override
+        public Class<?> getColumnClass(int c) {
+            return c == 0 || c == 6 ? Boolean.class : String.class;
+        }
+
+        @Override
+        public boolean isCellEditable(int r, int c) {
+            ParameterSpec s = rows.get(r).spec;
+            if (s.isDerived()) return false;
+            boolean num = s.isActive(chain()) && !s.isChoice(chain());
+            return c == 0 || (num && (c == 4 || c == 5 || c == 6));
+        }
+
+        @Override
+        public Object getValueAt(int r, int c) {
+            OptimizationSettings.Resolved res = rows.get(r);
+            ParameterSpec s = res.spec;
+            ProcessingChain pc = chain();
+            switch (c) {
+                case 0:
+                    return s.isOptimized();
+                case 1:
+                    return String.join(" / ", s.getPath());
+                case 2:
+                    return res.stage.name().toLowerCase();
+                case 3:
+                    Object v = pc == null ? null : OptimizationRun.getValue(s.get(pc));
+                    return v == null ? "" : v.toString();
+                case 4:
+                case 5:
+                    double[] range = range(s);
+                    return range == null ? (s.isChoice(pc) ? "" : "auto") : format(range[c - 4]);
+                case 6:
+                    return Boolean.TRUE.equals(logScale(s));
+                default:
+                    if (s.isDerived()) return s.toString();
+                    if (s.isChoice(pc)) return String.join(", ", s.getChoices(pc));
+                    return "";
+            }
+        }
+
+        @Override
+        public void setValueAt(Object value, int r, int c) {
+            ProcessingChain pc = chain();
+            if (pc == null) return;
+            ParameterSpec s = rows.get(r).spec;
+            OptimizationSettings settings = pc.getOptimizationSettings();
+            try {
+                switch (c) {
+                    case 0:
+                        settings.setSelected(pc, s.getPath(), (Boolean) value);
+                        break;
+                    case 4:
+                    case 5: {
+                        double[] range = range(s);
+                        double v = Double.parseDouble(((String) value).trim());
+                        double min = c == 4 ? v : (range == null ? v / 4 : range[0]);
+                        double max = c == 5 ? v : (range == null ? v * 4 : range[1]);
+                        settings.setRange(pc, s.getPath(), min, max, logScale(s));
+                        break;
+                    }
+                    case 6:
+                        settings.getOrCreateEntry(pc, s.getPath()).log = (Boolean) value;
+                        break;
+                }
+            } catch (NumberFormatException e) {
+                return;
+            }
+            refreshParameters();
+        }
+    }
+
+    double[] range(ParameterSpec s) {
+        try {
+            org.json.simple.JSONObject j = s.toJSONEntry();
+            if (j.containsKey("min") && j.containsKey("max")) return new double[]{((Number) j.get("min")).doubleValue(), ((Number) j.get("max")).doubleValue()};
+        } catch (RuntimeException e) { }
+        return null;
+    }
+
+    Boolean logScale(ParameterSpec s) {
+        Object l = s.toJSONEntry().get("log");
+        return l instanceof Boolean ? (Boolean) l : null;
+    }
+
+    static String format(double v) {
+        return String.format(Locale.US, "%.4g", v);
+    }
+
+    // ---------- curated sets ----------
+
+    class CuratedSetTableModel extends AbstractTableModel {
+        final List<CuratedSetReference> sets = new ArrayList<>();
+        int objectClass = -1;
+        final String[] columns = {"Dataset", "Selection / positions", "Excluded frames", "Role"};
+
+        @Override
+        public int getRowCount() {
+            return sets.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return columns.length;
+        }
+
+        @Override
+        public String getColumnName(int c) {
+            return columns[c];
+        }
+
+        @Override
+        public boolean isCellEditable(int r, int c) {
+            return c >= 2;
+        }
+
+        @Override
+        public Object getValueAt(int r, int c) {
+            CuratedSetReference s = sets.get(r);
+            switch (c) {
+                case 0:
+                    return s.dataset == null ? "(current)" : new File(s.dataset).getName();
+                case 1:
+                    return s.selection != null ? s.selection : (s.positions.isEmpty() ? "all positions" : String.join(", ", s.positions));
+                case 2:
+                    return s.excludedFrames == null ? "" : s.excludedFrames;
+                default:
+                    return s.role.name();
+            }
+        }
+
+        @Override
+        public void setValueAt(Object value, int r, int c) {
+            CuratedSetReference s = sets.get(r);
+            if (c == 2) {
+                String v = ((String) value).trim();
+                try {
+                    CuratedSetReference.parseFrames(v);
+                    s.excludedFrames = v.isEmpty() ? null : v;
+                } catch (RuntimeException e) {
+                    JOptionPane.showMessageDialog(mainPanel, "Invalid frames: " + v + " (e.g. 0-4,10)");
+                }
+            } else if (c == 3) {
+                try {
+                    s.role = CuratedSetReference.ROLE.valueOf(((String) value).trim().toUpperCase());
+                } catch (RuntimeException e) {
+                    JOptionPane.showMessageDialog(mainPanel, "Role: TRAIN, TEST or SPLIT");
+                }
+            }
+            fireTableRowsUpdated(r, r);
+        }
+    }
+
+    void addSelection() {
+        MasterDAO<?, ?> db = db();
+        if (db == null || db.getSelectionDAO() == null) return;
+        String[] names = db.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().toArray(String[]::new);
+        if (names.length == 0) {
+            JOptionPane.showMessageDialog(mainPanel, "No selection in this dataset");
+            return;
+        }
+        String s = (String) JOptionPane.showInputDialog(mainPanel, "Selection of curated parent tracks or of objects containing the curated objects", "Add curated selection", JOptionPane.PLAIN_MESSAGE, null, names, names[0]);
+        if (s == null) return;
+        setModel.sets.add(CuratedSetReference.ofSelection(s, CuratedSetReference.ROLE.SPLIT));
+        setModel.fireTableDataChanged();
+        updateButtons();
+    }
+
+    void addPositions() {
+        MasterDAO<?, ?> db = db();
+        if (db == null) return;
+        JList<String> list = new JList<>(db.getExperiment().getPositionsAsString());
+        list.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        if (JOptionPane.showConfirmDialog(mainPanel, new JScrollPane(list), "Positions whose objects are all curated", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        List<String> pos = list.getSelectedValuesList();
+        if (pos.isEmpty()) return;
+        setModel.sets.add(CuratedSetReference.ofPositions(pos, CuratedSetReference.ROLE.SPLIT));
+        setModel.fireTableDataChanged();
+        updateButtons();
+    }
+
+    void addOtherDataset() {
+        JFileChooser fc = new JFileChooser();
+        fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        fc.setDialogTitle("Dataset directory (additional curated data)");
+        if (fc.showOpenDialog(mainPanel) != JFileChooser.APPROVE_OPTION) return;
+        Path dir = fc.getSelectedFile().toPath();
+        MasterDAO<?, ?> other = null;
+        try {
+            other = bacmman.data_structure.MasterDAOFactory.getDAO(dir);
+            if (other == null) throw new IOException("not a dataset");
+            List<String> options = new ArrayList<>();
+            options.add("(all positions)");
+            if (other.getSelectionDAO() != null) other.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().forEach(options::add);
+            String s = (String) JOptionPane.showInputDialog(mainPanel, "Curated selection of " + other.getDBName() + " (the object class is matched by name)", "Add curated data from another dataset", JOptionPane.PLAIN_MESSAGE, null, options.toArray(), options.get(0));
+            if (s == null) return;
+            CuratedSetReference ref = s.equals(options.get(0)) ? CuratedSetReference.ofPositions(Collections.emptyList(), CuratedSetReference.ROLE.TRAIN) : CuratedSetReference.ofSelection(s, CuratedSetReference.ROLE.TRAIN);
+            ref.setDataset(dir);
+            setModel.sets.add(ref);
+            setModel.fireTableDataChanged();
+            updateButtons();
+        } catch (Exception e) {
+            JOptionPane.showMessageDialog(mainPanel, "Could not open dataset " + dir + ": " + e.getMessage());
+        } finally {
+            if (other != null) other.clearCache(true, true, true);
+        }
+    }
+
+    // ---------- run ----------
+
+    boolean running() {
+        return future != null && !future.isDone();
+    }
+
+    void updateButtons() {
+        boolean r = running();
+        run.setEnabled(!r && chain() != null && !setModel.sets.isEmpty());
+        pause.setEnabled(r);
+        cancel.setEnabled(r);
+        objectClass.setEnabled(!r);
+    }
+
+    void startRun() {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        if (db == null || oc < 0 || running()) return;
+        if (db.getExperiment().getPath() == null) {
+            JOptionPane.showMessageDialog(mainPanel, "The dataset must have a directory");
+            return;
+        }
+        storeSettings();
+        plot.clear();
+        log.setText("");
+        job = new OptimizationJob(db, oc, new ArrayList<>(setModel.sets), null)
+                .setCachePreFilteredImages(cache.getSelected())
+                .setLogger(s -> SwingUtilities.invokeLater(() -> log(s)))
+                .setProgressListener(p -> SwingUtilities.invokeLater(() -> {
+                    plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
+                    status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
+                }));
+        String exec = (String) executor.getSelectedItem();
+        if (LOCAL.equals(exec)) {
+            remoteRun = null;
+            future = localExecutor.submit(job);
+            status.setText("running (local)");
+        } else {
+            RemoteHost h = RemoteHosts.get(exec);
+            if (h == null) {
+                JOptionPane.showMessageDialog(mainPanel, "Unknown host: " + exec);
+                return;
+            }
+            remoteRun = new SshOptimizationExecutor(h).submit(job);
+            future = remoteRun;
+            status.setText("starting on " + h.getName());
+        }
+        pause.setText("Pause");
+        watch(future);
+        updateButtons();
+    }
+
+    void watch(Future<OptimizationRun> f) {
+        Thread t = new Thread(() -> {
+            OptimizationRun res = null;
+            String error = null;
+            try {
+                res = f.get();
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            OptimizationRun fres = res;
+            String ferror = error;
+            SwingUtilities.invokeLater(() -> {
+                status.setText(fres != null ? fres.status.name().toLowerCase() + (fres.message == null ? "" : ": " + fres.message) : "failed: " + ferror);
+                updateButtons();
+                refreshLibrary();
+                if (fres != null) selectRun(fres.name);
+            });
+        }, "ParameterTuningWatcher");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    void togglePause() {
+        boolean pausing = pause.getText().equals("Pause");
+        try {
+            if (remoteRun != null) remoteRun.sendCommand(pausing ? JobControl.COMMAND.pause : JobControl.COMMAND.resume);
+            else if (job != null) {
+                if (pausing) job.pause();
+                else job.resume();
+            }
+            pause.setText(pausing ? "Resume" : "Pause");
+            status.setText(pausing ? "paused (after the current evaluation)" : "running");
+        } catch (IOException e) {
+            log("could not send command: " + e.getMessage());
+        }
+    }
+
+    void cancelRun() {
+        if (remoteRun != null) remoteRun.cancel(true);
+        else if (job != null) job.cancel();
+        status.setText("cancelling: the best values evaluated so far are kept");
+    }
+
+    void log(String s) {
+        log.append(s + "\n");
+        log.setCaretPosition(log.getDocument().getLength());
+    }
+
+    // ---------- library ----------
+
+    OptimizationLibrary library() {
+        MasterDAO<?, ?> db = db();
+        return db == null || db.getDatasetDir() == null ? null : new OptimizationLibrary(db.getDatasetDir());
+    }
+
+    void refreshLibrary() {
+        OptimizationLibrary lib = library();
+        String oc = (String) objectClass.getSelectedItem();
+        OptimizationRun sel = runList.getSelectedValue();
+        runModel.clear();
+        if (lib == null || oc == null) return;
+        try {
+            List<String> names = lib.listRuns(oc);
+            Collections.reverse(names); // most recent first
+            for (String n : names) {
+                try {
+                    runModel.addElement(lib.readRun(oc, n));
+                } catch (IOException e) {
+                    logger.debug("invalid run file", e);
+                }
+            }
+        } catch (IOException e) {
+            logger.error("Could not list runs", e);
+        }
+        if (sel != null) selectRun(sel.name);
+    }
+
+    void selectRun(String name) {
+        for (int i = 0; i < runModel.size(); ++i) if (runModel.get(i).name.equals(name)) {
+            runList.setSelectedIndex(i);
+            return;
+        }
+    }
+
+    static String describe(OptimizationRun r) {
+        StringBuilder sb = new StringBuilder(r.name).append("  ").append(r.status.name().toLowerCase());
+        if (r.remoteHost != null) sb.append(" @").append(r.remoteHost);
+        r.metrics.forEach((k, m) -> {
+            if (k.endsWith("/test") || k.endsWith("/train")) {
+                Double i = m.get("initial"), o = m.get("optimized");
+                if (o != null) sb.append("  ").append(k.replace(" stage", "")).append(": ").append(i == null ? "" : format(i) + "→").append(format(o));
+            }
+        });
+        return sb.toString();
+    }
+
+    void showRunDetails() {
+        OptimizationRun r = runList.getSelectedValue();
+        if (r == null) {
+            runDetails.setText("");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm");
+        sb.append(r.name).append(" — ").append(r.status).append(r.message == null ? "" : " (" + r.message + ")").append("\n");
+        if (r.started > 0) sb.append("started ").append(f.format(new Date(r.started))).append(r.finished > 0 ? ", finished " + f.format(new Date(r.finished)) : "").append(", ").append(r.evaluations).append(" evaluations\n");
+        if (r.remoteHost != null) sb.append("host ").append(r.remoteHost).append(": ").append(r.remoteRunDir).append(" (pid ").append(r.remotePid).append(")\n");
+        sb.append("curated data: ").append(r.curatedSets.stream().map(Object::toString).collect(Collectors.joining("; "))).append("\n");
+        r.optimizedValues.forEach((p, v) -> sb.append("  ").append(String.join(" / ", p)).append(": ").append(r.initialValues.getOrDefault(p, "?")).append(" → ").append(v).append("\n"));
+        if (r.calibrationQ50 != null) sb.append("quality calibration: q50=").append(format(r.calibrationQ50)).append(" slope=").append(format(r.calibrationSlope)).append("\n");
+        r.metrics.forEach((k, m) -> sb.append(k).append(": ").append(m.entrySet().stream().map(e -> e.getKey() + "=" + format(e.getValue())).collect(Collectors.joining(", "))).append("\n"));
+        runDetails.setText(sb.toString());
+        runDetails.setCaretPosition(0);
+    }
+
+    void applyRun(boolean revert, boolean wholeBlock) {
+        OptimizationRun r = runList.getSelectedValue();
+        ProcessingChain pc = chain();
+        if (r == null || pc == null) return;
+        if (r.optimizedValues.isEmpty() && !wholeBlock) {
+            JOptionPane.showMessageDialog(mainPanel, "This run has no optimized values");
+            return;
+        }
+        try {
+            List<List<String>> unresolved;
+            if (wholeBlock) {
+                library().applyProcessingChain(r, pc, false);
+                unresolved = Collections.emptyList();
+            } else unresolved = revert ? OptimizationLibrary.revert(r, pc) : OptimizationLibrary.apply(r, pc);
+            if (!unresolved.isEmpty()) JOptionPane.showMessageDialog(mainPanel, "Some parameters could not be set (the processing chain changed):\n" + unresolved.stream().map(p -> String.join(" / ", p)).collect(Collectors.joining("\n")));
+            log((revert ? "reverted " : "applied ") + r.name + (wholeBlock ? " (whole processing chain)" : "") + ": save the configuration to keep the changes");
+            if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+            refreshParameters();
+        } catch (IOException e) {
+            JOptionPane.showMessageDialog(mainPanel, "Error: " + e.getMessage());
+        }
+    }
+
+    void attachRun() {
+        OptimizationRun r = runList.getSelectedValue();
+        if (r == null || r.remoteHost == null) {
+            JOptionPane.showMessageDialog(mainPanel, "Select a remote run");
+            return;
+        }
+        if (running()) {
+            JOptionPane.showMessageDialog(mainPanel, "A run is already followed");
+            return;
+        }
+        plot.clear();
+        log.setText("");
+        remoteRun = SshOptimizationExecutor.attach(r, library(), p -> SwingUtilities.invokeLater(() -> {
+            plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
+            status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
+        }), s -> SwingUtilities.invokeLater(() -> log(s)), 3);
+        if (remoteRun == null) {
+            JOptionPane.showMessageDialog(mainPanel, "Host " + r.remoteHost + " is not configured");
+            return;
+        }
+        job = null;
+        future = remoteRun;
+        status.setText("attached to " + r.remoteHost);
+        watch(future);
+        updateButtons();
+    }
+
+    void deleteRun() {
+        OptimizationRun r = runList.getSelectedValue();
+        OptimizationLibrary lib = library();
+        if (r == null || lib == null) return;
+        if (JOptionPane.showConfirmDialog(mainPanel, "Delete run " + r.name + " from the library? This cannot be undone", "Delete run", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        lib.deleteRun(r.objectClass, r.name);
+        refreshLibrary();
+    }
+
+    // ---------- hosts ----------
+
+    void editHosts() {
+        List<RemoteHost> hosts = RemoteHosts.list();
+        String[] options = hosts.stream().map(RemoteHost::getName).toArray(String[]::new);
+        String[] actions = {"Add…", "Edit…", "Test", "Remove", "Close"};
+        JList<String> list = new JList<>(options);
+        while (true) {
+            int a = JOptionPane.showOptionDialog(mainPanel, new JScrollPane(list), "Remote hosts (ssh, key authentication)", JOptionPane.DEFAULT_OPTION, JOptionPane.PLAIN_MESSAGE, null, actions, actions[4]);
+            String sel = list.getSelectedValue();
+            if (a == 0) {
+                RemoteHost h = editHost(null);
+                if (h != null) RemoteHosts.save(h);
+            } else if (a == 1 && sel != null) {
+                RemoteHost h = editHost(RemoteHosts.get(sel));
+                if (h != null) RemoteHosts.save(h);
+            } else if (a == 2 && sel != null) {
+                RemoteHost h = RemoteHosts.get(sel);
+                Map<String, String> res = h.check();
+                JOptionPane.showMessageDialog(mainPanel, res.entrySet().stream().map(e -> e.getKey() + ": " + (e.getValue() == null ? "OK" : e.getValue())).collect(Collectors.joining("\n")), "Check of " + sel, JOptionPane.INFORMATION_MESSAGE);
+            } else if (a == 3 && sel != null) {
+                if (JOptionPane.showConfirmDialog(mainPanel, "Remove host " + sel + "?", "Remove host", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) RemoteHosts.remove(sel);
+            } else break;
+            list.setListData(RemoteHosts.list().stream().map(RemoteHost::getName).toArray(String[]::new));
+        }
+        focusGained();
+    }
+
+    RemoteHost editHost(RemoteHost h) {
+        JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "bacmman-remote" : h.getWorkDir()),
+                java = new JTextField(h == null ? "java" : h.getJavaCommand()), opts = new JTextField(h == null ? "-Xmx16g" : (h.getJavaOptions() == null ? "" : h.getJavaOptions())), cp = new JTextField(h == null || h.getClasspath() == null ? "" : h.getClasspath(), 30);
+        JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
+        p.add(new JLabel("Name"));
+        p.add(name);
+        p.add(new JLabel("ssh destination (alias or user@host)"));
+        p.add(dest);
+        p.add(new JLabel("Work directory on the host"));
+        p.add(work);
+        p.add(new JLabel("Java command"));
+        p.add(java);
+        p.add(new JLabel("Java options"));
+        p.add(opts);
+        p.add(new JLabel("bacmman classpath on the host (e.g. ~/bacmman/lib/*)"));
+        p.add(cp);
+        if (JOptionPane.showConfirmDialog(mainPanel, p, h == null ? "Add remote host" : "Edit remote host", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return null;
+        if (name.getText().trim().isEmpty() || dest.getText().trim().isEmpty()) return null;
+        if (h != null && !h.getName().equals(name.getText().trim())) RemoteHosts.remove(h.getName());
+        return new RemoteHost(name.getText().trim(), dest.getText().trim()).setWorkDir(work.getText().trim()).setJava(java.getText().trim(), opts.getText().trim().isEmpty() ? null : opts.getText().trim(), cp.getText().trim().isEmpty() ? null : cp.getText().trim());
+    }
+
+    // ---------- lifecycle ----------
+
+    /**
+     * @return false if the user does not want to close (a local run is running)
+     */
+    public boolean close() {
+        if (running() && remoteRun == null) {
+            if (JOptionPane.showConfirmDialog(mainPanel, "An optimization is running: cancel it? (the best values so far are kept in the library)", "Close Parameter Tuning", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return false;
+            job.cancel();
+        }
+        if (remoteRun != null) remoteRun.detach(); // the remote job keeps running: it can be attached again
+        if (settingsTree != null) settingsTree.flush();
+        localExecutor.close();
+        return true;
+    }
+
+    /**
+     * Plot of the score and best score of each evaluation
+     */
+    static class ScorePlot extends JPanel {
+        final List<double[]> points = new ArrayList<>(); // evaluation, score, best
+        final List<String> stages = new ArrayList<>();
+
+        void clear() {
+            points.clear();
+            stages.clear();
+            repaint();
+        }
+
+        void add(int evaluation, double score, double best, String stage) {
+            points.add(new double[]{evaluation, score, best});
+            stages.add(stage);
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g0) {
+            super.paintComponent(g0);
+            Graphics2D g = (Graphics2D) g0;
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth(), h = getHeight(), m = 30;
+            g.setColor(Color.gray);
+            g.drawRect(m, 5, w - m - 5, h - m - 5);
+            if (points.isEmpty()) {
+                g.drawString("score vs evaluation", m + 10, 25);
+                return;
+            }
+            double xmin = points.get(0)[0], xmax = Math.max(xmin + 1, points.get(points.size() - 1)[0]);
+            double ymin = points.stream().filter(p -> Double.isFinite(p[1])).mapToDouble(p -> Math.min(p[1], p[2])).min().orElse(0), ymax = points.stream().filter(p -> Double.isFinite(p[1])).mapToDouble(p -> p[1]).max().orElse(1);
+            if (!(ymax > ymin)) ymax = ymin + 1;
+            final double fymin = ymin, fymax = ymax;
+            java.util.function.DoubleUnaryOperator X = x -> m + (x - xmin) / (xmax - xmin) * (w - m - 10);
+            java.util.function.DoubleUnaryOperator Y = y -> 5 + (1 - (y - fymin) / (fymax - fymin)) * (h - m - 10);
+            g.setColor(new Color(150, 150, 220));
+            for (double[] p : points) if (Double.isFinite(p[1])) g.fillOval((int) X.applyAsDouble(p[0]) - 2, (int) Y.applyAsDouble(p[1]) - 2, 4, 4);
+            g.setColor(new Color(200, 60, 40));
+            g.setStroke(new BasicStroke(2f));
+            for (int i = 1; i < points.size(); ++i) {
+                double[] a = points.get(i - 1), b = points.get(i);
+                if (!Double.isFinite(a[2]) || !Double.isFinite(b[2])) continue;
+                if (!stages.get(i).equals(stages.get(i - 1))) continue; // best score is per stage
+                g.drawLine((int) X.applyAsDouble(a[0]), (int) Y.applyAsDouble(a[2]), (int) X.applyAsDouble(b[0]), (int) Y.applyAsDouble(b[2]));
+            }
+            g.setColor(Color.darkGray);
+            g.drawString(format(ymax), 2, 15);
+            g.drawString(format(ymin), 2, h - m);
+            g.drawString(Integer.toString((int) xmax), w - 40, h - 10);
+            g.drawString("score (dots), best of stage (line): " + stages.get(stages.size() - 1), m + 10, h - 10);
+        }
+    }
+}
