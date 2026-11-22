@@ -302,3 +302,57 @@ Seed thresholds × 0.7, both long datasets, test half; T_ = AOGM against the DET
 - SPLIT_GAUSSIAN (G, short / long sides independent, mean near the mode): tuned to a narrow distribution (fluo151127: mean 12.9, sd 2.3 above, 1.6 below): long tracks are cut (> 2 × mode: 5 instead of 22; 35 without T) but AOGM is not better: cuts of medium tracks at the wrong place cost missed links. The useful part of T on these data is the penalty of short fragments; the long side helps little because merges are mostly between short tracks (end of a spot followed by the appearance of a nearby spot).
 - Maximum gap linking distance often reaches the top of its range (3 µm) when tuned; the frame-to-frame one stays at 0.7.
 - Speed: 88 % of the CPU of the linking stage was the band-pass pre-filter, recomputed at each re-segmentation (Min. Spot Quality change, reference candidates, test evaluations). `ProcessingSteps.segment` now reuses the pre-filtered images when the pre-filters did not change: linking stage 1,355 s → 285 s (same scores, up to a solver tie), a full two-dataset run ≈ 30–60 min instead of 2–5 h. Remaining cost: first pre-filtering of each track, spot segmentation (convolutions), CP-SAT (≈ 17 %).
+
+### Secondary spots, STM objective, spot and link probability models (2026-11-22)
+
+Seed thresholds × 0.7, both long datasets (fluo151127v1-22082017corr, fluo160428), test half unless noted. The short dataset is not used for tracking.
+
+**Linking stage without re-segmentation.** The minimal spot quality is applied by the tracker right after segmentation, so changing it used to segment again. `ProcessingOptimizer.setQualityFilter(specs...)` now segments once at the lowest value and filters the cached candidates by quality at restore (same rule as the tracker). Same scores and parameters as before (fluo151127 5,860, fluo160428 2,212 on the training half), linking stage 1,717 s → 923 s on fluo151127 (lower load too).
+
+**Injection of missed curated spots (training option, flag I).** Curated spots missed by the segmentation are added to the training candidates of the linking stage, taken from a permissive segmentation (seed / propagation thresholds × 0.3) so that their region and quality come from the segmenter. Few spots are missed (fluo151127 training half: 118 of 7,176, 79 injected; fluo160428: 150 of 2,746, 124 injected). Worse: AOGM 10,158.5 (I) / 10,163.5 (DI) vs 9,953.5 / 9,994.5: tuned on near-complete candidates, the linker keeps more false spots in real use. Not kept.
+
+**Where are the curated spots missing from the result (diagnostic `ilp.missedDiag`).** ILPESTDR, fluo151127: 443 missing, of which 9 % inside a track that the result bridges, 16 % inside a broken track, 58 % at a track extremity, 17 % whole tracks; 70 % were segmented but removed by the selection (quality above the minimal quality at extremities: the ILP trims ends). fluo160428: 121 missing, 31 % in broken tracks.
+
+**Secondary spots** (`NestedSpotTracker` Secondary Spots, `ILPLinker` Secondary Objects): spots below the minimal quality, never kept alone. GAP_FILL (Y): kept only if linked on both sides; CONTINUATION (A): linked on at least one side, optional continuation bonus on links of low-quality spots; POST_STEP (B): after the optimization, gaps filled and track ends extended greedily with non-kept spots (no ILP cost: track length, start / end costs and rewards are ignored). Pool size set by a ratio to the spots above the minimal quality (all, or the low-quality ones: M), easier to tune than a quality threshold. On fluo160428 the quality formula is L (laplacian at the center) and the seed laplacian threshold is a floor of the quality: no spot below the minimal quality exists unless the seed thresholds are lowered (W, × 0.7, minimal quality at least the former floor).
+
+| variant (AOGM-tuned) | AOGM | STM errors | FN | FP |
+|---|---|---|---|---|
+| ILPESTDR | 9,953.5 | **2,876** | 564 | 991 |
+| Y / YM (gap fill) | 9,930 / 9,916 | 2,958 / 2,915 | 537 / 549 | 1,107 / 1,042 |
+| A / AM (continuation) | 9,934.5 / 9,933.5 | 2,963 / 2,917 | 536 / 550 | 1,115 / 1,045 |
+| B / BM / BW (post-step) | 9,946 / 9,978 / 9,900.5 | 3,358 / 3,389 / 3,296 | 478 / 477 / 485 | 1,479 / 1,478 / 1,407 |
+
+AOGM improves by at most 0.5 % because it weights a missed object 10 × a false one; STM errors increase in all cases (+1.4 % to +17 %): the spots below the minimal quality are mostly false, and the ILP was right to trim track ends. The continuation bonus is always tuned to 0. Not kept.
+
+**Objective: STM.** From now on the linking stage minimizes the unweighted number of errors of SegmentationAndTrackingMetrics (`-Dilp.objective=STM`; AOGM kept for information; missed / false object cost ratio of the calibration 1). STM tuning keeps far fewer uncertain spots (start cost 0.17, gap cost 0.45, minimal quality 1.0 on fluo151127): STM 2,876 → 2,204, AOGM 9,953.5 → 17,500.5.
+
+**Oracle (flag O).** Quality of each candidate = log-odds of 0.99 if it matches a curated spot, 0.01 otherwise; other parameters tuned as usual. STM 1,077 (selection perfect; remaining: 188 curated spots never segmented and link errors, mostly missing links across gaps): half of the errors of the baseline come from spot classification.
+
+**Spot probability model (flag P).** Logistic regression (`LogisticModel`, IRLS, L2 on standardized features) of P(true | features) fitted on the training candidates (label: matched to a curated spot); its log-odds replace the quality (quality threshold 0, slope 1, minimal quality tuned in log-odds). Features (`SpotFeatures`, `NestedSpotTracker.spotFeatures`), normalized by the background of the bacterium (BackgroundEstimation MODE_FIT): gaussian and laplacian at the center at scales 1, 1.5, 2, 2.5, 3 (Feature Scales), median gaussian and laplacian over the spot, maximal gaussian, log size, blob scale (argmax of s² L(s)); temporal: whether a spot can be linked in the previous / next frame (spine distance within the frame-to-frame distance), the best median gaussian of these spots and the distance to the closest. Neither the segmenter quality (the model replaces it) nor position features.
+
+| spot model, fluo151127 test candidates | log-loss | AUC |
+|---|---|---|
+| segmenter quality alone (logistic) | 0.146 | 0.981 |
+| one scale + edge distance + spots per bacterium | 0.125 | 0.988 |
+| one scale + segmenter quality as a feature | 0.110 | 0.991 |
+| **multi-scale, no quality, no position** | **0.110** | **0.991** |
+
+**Link probability model (flag K).** Logistic regression of P(link | features) on the candidate links of the training tracks (label: the two spots match curated spots linked by curated links, possibly across curated spots missed by the segmentation). Feature sets (Link Features): DISTANCE (spine distance relative to the frame-to-frame maximum, gap penalty included, its square, missing frames), DISTANCE_BRIGHTNESS (+ median gaussian of the two spots), DISTANCE_PROBABILITY (+ log-odds of the two spots from the spot model), DISTANCE_PROBABILITY_VECTOR (+ |difference| of a spot vector: median gaussian / laplacian, max gaussian, log size; a DNN spot model would give its own vector). Test log-loss on fluo151127: distance 0.167 (AUC 0.921), brightness 0.136 (0.946), probability + vector 0.123 (0.953); with the generous fixed distances of Z (134k candidate links): distance 0.100 (0.952), probability 0.079 (0.970).
+
+Two cost forms: added to the distance cost as w × (−log P) (K, PK, PKV): the tuning always sends w to its lower bound (0.05): unused. As log-odds replacing the distance costs (Z): link cost −w × logit P (clipped), distance cost, gap cost and gap distance penalty 0, maximal distances fixed (1.0 / 1.8 µm, the search radius of the candidates): w is used (0.32–0.56) and 5 tuned parameters disappear.
+
+| variant (STM-tuned, both test halves) | STM errors | tuned distance parameters | AOGM |
+|---|---|---|---|
+| LAP | 2,429 | – | 14,580 |
+| ILPESTD (baseline) | 2,204 | 5 | 17,500.5 |
+| ILPESTDK (distance link model, additive) | 2,203 | 5 | 17,189 |
+| **ILPESTKZ (distance link model, log-odds)** | 2,186 | **0** | 16,987 |
+| ILPESTDP (spot model, old features) | 2,168 | 5 | 15,713 |
+| ILPESTDP (spot model, multi-scale) | 2,026 | 5 | 14,322 |
+| ILPESTDPK / PKV (+ link model, additive) | 2,072 / 2,088 | 5 | 13,213.5 / 13,456 |
+| **ILPESTPKZ (spot model + link model, log-odds)** | **2,021** | **0** | 14,178.5 |
+| ILPESTDO (oracle spot probabilities) | 1,077 | 5 | 3,791 |
+
+- The spot model gives −8 % STM errors vs the baseline (−17 % vs LAP) and closes 16 % of the gap to the oracle: a DNN spot classifier (planned: crops of the spot, optional temporal channels, calibrated scalar + vector) has a lot of room.
+- A distance-only link model fitted in seconds from the curated links replaces the distance costs of the tuning (distance cost, gap cost, gap distance penalty, maximal distances) without loss; with the spot log-odds as link features it is the best variant. In the tuning tab it becomes a calibration step at the start of the linking stage (fit, show coefficients / calibration, store), refitted after each curation round in HITL. A distance-only model can also be set by the user as a motion model (logit P = a − d² / (2σ² (1 + gap))), and a default model scales through the frame-to-frame distance.
+- Next: default spot and link models (fitted on both datasets) so that the tracker is usable directly; DNN spot model (separate session, Java side in 2313c06b, Python module `~/Dev/spot_class`); structured learning of the ILP costs.
