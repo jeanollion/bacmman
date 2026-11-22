@@ -280,3 +280,25 @@ Upper bound given the segmentation (`OracleBound`: candidates matching a curated
 About 72 % of the remaining error of the best pipeline (12,863.5) comes from spots never segmented; the minimal spot quality does not change the bound. A more permissive segmentation lowers the bound a lot, but the recovered spots are faint (≈ 5 % of the new candidates are curated on fluo151127), so they can only be kept through track context.
 
 Curated tracks (`CuratedLinkStats`): no splits or merges; 11 % of curated links cross gaps (mostly 1 frame: the annotator skipped frames where the spot is not visible); about 8 spots per track.
+
+### Tracking-only evaluation, selection metric, track length revisited (2026-11-22)
+
+Seed thresholds × 0.7, both long datasets, test half; T_ = AOGM against the DETECTED reference (curated spots detected by the segmentation, links bridged across undetected spots, ≤ 3 missing frames); Sel accuracy = share of the segmenter's candidates (minimal quality 0) rightly kept or removed by the tracker; STM = unweighted errors of SegmentationAndTrackingMetrics.
+
+| variant | AOGM | T_AOGM | STM errors | true candidates kept | false candidates removed | Sel accuracy |
+|---|---|---|---|---|---|---|
+| **ILPESTDR** | **9,953.5** | **7,749.5** | **2,876** | 95.6 % | 94.7 % | 94.95 % |
+| ILPESTD | 9,994.5 | 7,800.5 | 2,926 | 95.6 % | 94.5 % | 94.8 % |
+| ILPESTGD | 10,016 | 7,822 | 2,969 | 95.7 % | 94.1 % | 94.6 % |
+| ILPESTGDR | 10,052 | 7,850.5 | 2,949 | 95.6 % | 94.3 % | 94.7 % |
+| ILPESDR | 10,475 | 8,241 | 2,901 | 94.7 % | 95.1 % | 94.96 % |
+| ILPESD | 10,528.5 | 8,327 | 2,908 | 94.7 % | 94.9 % | 94.8 % |
+| LAP (= LAPR) | 10,759 | 8,557.5 | 3,511 | 96.0 % | 91.1 % | 92.6 % |
+
+- R (linking stage tuned on T_AOGM) gives the same parameters as the curated reference on fluo151127 and slightly better ones on fluo160428: during the linking stage the segmentation is fixed, so the errors due to undetected spots are a constant offset; only the gap credit (linking across an undetected spot is correct) changes the ranking. Decorrelation from segmentation errors is therefore already obtained in the linking stage; R mainly adds the gap credit.
+- STM only scores links between consecutive frames: gap links are neither rewarded nor penalized. AOGM penalized a correct link across an undetected spot (ED); the DETECTED reference fixes this.
+- Curated length estimation: chains (no split / merge, gaps counted) not at a border, excluding chains whose previous / next object is outside the curated scope or that start / end at a split / merge. On these datasets no interior chain touches the scope boundary (one starts at a split): the estimate is unchanged (fluo151127 mode 11, fluo160428 mode 13; about half of the tracks contain a gap).
+- Why T did not cut long tracks: with a gaussian, the optimizer moved the mean to 2 × mode (22) to use the short-track side as a fragment / false-track penalty, so tracks up to 22 frames cost nothing and only tracks above about 44 frames would be split. Composition of the result tracks (fluo151127, ILPESTD): all 22 tracks longer than 2 × mode span ≥ 2 curated tracks, but most merged tracks are shorter (79 of 265 tracks of mode..2 mode, 80 of 655 tracks ≤ mode): a length prior cannot separate them from true tracks.
+- SPLIT_GAUSSIAN (G, short / long sides independent, mean near the mode): tuned to a narrow distribution (fluo151127: mean 12.9, sd 2.3 above, 1.6 below): long tracks are cut (> 2 × mode: 5 instead of 22; 35 without T) but AOGM is not better: cuts of medium tracks at the wrong place cost missed links. The useful part of T on these data is the penalty of short fragments; the long side helps little because merges are mostly between short tracks (end of a spot followed by the appearance of a nearby spot).
+- Maximum gap linking distance often reaches the top of its range (3 µm) when tuned; the frame-to-frame one stays at 0.7.
+- Speed: 88 % of the CPU of the linking stage was the band-pass pre-filter, recomputed at each re-segmentation (Min. Spot Quality change, reference candidates, test evaluations). `ProcessingSteps.segment` now reuses the pre-filtered images when the pre-filters did not change: linking stage 1,355 s → 285 s (same scores, up to a solver tie), a full two-dataset run ≈ 30–60 min instead of 2–5 h. Remaining cost: first pre-filtering of each track, spot segmentation (convolutions), CP-SAT (≈ 17 %).
