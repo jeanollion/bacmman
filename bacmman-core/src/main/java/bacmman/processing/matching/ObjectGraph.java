@@ -239,6 +239,13 @@ public class ObjectGraph<S extends GraphObject<S>> {
         if (s.getFrame()>t.getFrame()) graph.addEdge(t, s);
         else graph.addEdge(s, t);
     }
+    /**
+     * Adds a link with a weight (e.g. its cost). The weight orders links in {@link #setTrackLinks}: lower weight first
+     */
+    public void addEdge(S s, S t, double weight) {
+        addEdge(s, t);
+        graph.setEdgeWeight(s.getFrame()>t.getFrame() ? graph.getEdge(t, s) : graph.getEdge(s, t), weight);
+    }
     public SegmentedObject getSegmentedObject(List<SegmentedObject> candidates, S s) {
         if (graphObjectMapper instanceof GraphObjectMapper.SegmentedObjectMapper.SegmentedObjectMapper) {
             return (SegmentedObject) s;

@@ -62,7 +62,7 @@ import java.util.stream.IntStream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple {
+public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider {
     public static boolean debug = false;
     ArrayNumberParameter scale = new ArrayNumberParameter("Scale", 0, new BoundedNumberParameter("Scale", 1, 2, 1, 10)).setSorted(true).setHint("Scale (in pixels) for Laplacian transform. <br />Configuration hint: determines the <em>Laplacian</em> image displayed in test mode");
     ArrayNumberParameter gaussScale = new ArrayNumberParameter("Smooth Scale", 0, new BoundedNumberParameter("Scale", 1, 1, 0, 10)).setSorted(true).setHint("Scale (in pixels) for gaussian smooth (for a value lower than 0.5 no gaussian smooth)<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
@@ -98,6 +98,16 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
     protected static String toolTipDispImageAdvanced = "<li><em>Seeds</em>: Selected seeds for the seeded-watershed transform</li></ul>";
     protected static String toolTipSimple ="<b>Fluorescence Spot Detection</b>.<br />" +
             "Segments spot-like objects in fluorescence images using a criterion on the Gaussian and the Laplacian transforms. <br />If spot detection is not satisfying try changing the <em>Seed Threshold</em> and/or <em>Seed Laplacian Threshold</em>. If spots are too big or too small, try changing the <em>Propagation Threshold</em> parameter. Note that those values depend on normalization mode. <br/>Set the <em>Scale</em> and <em>Smooth Scale</em> accordingly to spot sizes and image noise.";
+
+    @Override
+    public bacmman.plugins.SegmentationObjective getSegmentationObjective() {
+        return new bacmman.plugins.plugins.optimization.SpotDetectionObjective(); // sensitivity / specificity relaxed by quality
+    }
+
+    @Override
+    public bacmman.plugins.TrackingObjective getTrackingObjective() {
+        return new bacmman.plugins.plugins.optimization.AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false);
+    }
 
     // tool tip interface
     @Override
