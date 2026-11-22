@@ -37,6 +37,9 @@ public class OptimizationRun {
     /** metrics of each stage on the optimization set (train) and on the evaluation set (test), initial and optimized: key e.g. "segmentation stage/train/optimized" */
     public final Map<String, Map<String, Double>> metrics = new LinkedHashMap<>();
     public int evaluations;
+    /** remote execution (see {@link SshOptimizationExecutor}): name of the host, run directory on the host, pid of the runner. Null for a local run */
+    public String remoteHost, remoteRunDir;
+    public long remotePid;
 
     public static Object getValue(Parameter p) {
         if (p instanceof NumberParameter) return ((NumberParameter<?>) p).getDoubleValue();
@@ -93,6 +96,13 @@ public class OptimizationRun {
             res.put("metrics", m);
         }
         res.put("evaluations", evaluations);
+        if (remoteHost != null) {
+            JSONObject r = new JSONObject();
+            r.put("host", remoteHost);
+            r.put("runDir", remoteRunDir);
+            r.put("pid", remotePid);
+            res.put("remote", r);
+        }
         return res;
     }
 
@@ -127,6 +137,12 @@ public class OptimizationRun {
             }
         }
         if (json.containsKey("evaluations")) r.evaluations = ((Number) json.get("evaluations")).intValue();
+        if (json.containsKey("remote")) {
+            JSONObject rem = (JSONObject) json.get("remote");
+            r.remoteHost = (String) rem.get("host");
+            r.remoteRunDir = (String) rem.get("runDir");
+            if (rem.get("pid") != null) r.remotePid = ((Number) rem.get("pid")).longValue();
+        }
         return r;
     }
 

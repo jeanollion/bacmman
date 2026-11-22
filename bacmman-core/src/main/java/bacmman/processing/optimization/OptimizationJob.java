@@ -42,7 +42,9 @@ public class OptimizationJob implements Runnable {
     Consumer<String> log = logger::info;
     boolean cachePreFilteredImages = true;
     volatile ProcessingOptimizer optimizer;
-    volatile boolean cancelled;
+    volatile boolean cancelled, paused;
+    JobControl control;
+    long lastStatus;
     PluginParameter<ProcessingPipeline> current;
 
     /**
@@ -104,8 +106,85 @@ public class OptimizationJob implements Runnable {
 
     public void cancel() {
         cancelled = true;
+        paused = false;
         ProcessingOptimizer o = optimizer;
         if (o != null) o.cancel();
+    }
+
+    /**
+     * Pauses the job after the current evaluation (see {@link #resume})
+     */
+    public void pause() {
+        paused = true;
+    }
+
+    public void resume() {
+        paused = false;
+    }
+
+    public boolean isPaused() {
+        return paused;
+    }
+
+    /**
+     * Applies commands of the control file ({@link JobControl}) and blocks while the job is paused. Called after each evaluation
+     */
+    void checkControl(ProcessingOptimizer.Progress p) {
+        JobControl c = control;
+        if (c == null) return;
+        applyCommand(c.poll());
+        if (paused) {
+            writeStatus("paused", p, true);
+            while (paused && !cancelled) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    cancel();
+                    break;
+                }
+                applyCommand(c.poll());
+            }
+            if (!cancelled) writeStatus("running", p, true);
+        }
+    }
+
+    void applyCommand(JobControl.COMMAND command) {
+        if (command == null) return;
+        log.accept("command: " + command);
+        switch (command) {
+            case cancel:
+                cancel();
+                break;
+            case pause:
+                pause();
+                break;
+            case resume:
+                resume();
+                break;
+        }
+    }
+
+    void writeStatus(String state, ProcessingOptimizer.Progress p, boolean force) {
+        JobControl c = control;
+        if (c == null) return;
+        long now = System.currentTimeMillis();
+        if (!force && now - lastStatus < 1000) return;
+        lastStatus = now;
+        Map<String, Object> progress = new LinkedHashMap<>();
+        if (p != null) {
+            progress.put("stage", p.stage);
+            progress.put("evaluation", p.evaluation);
+            progress.put("stageEvaluation", p.stageEvaluation);
+            progress.put("score", p.score.value);
+            progress.put("bestScore", p.bestScore);
+            progress.put("values", new org.json.simple.JSONObject(p.values));
+        }
+        try {
+            c.writeStatus(state, progress);
+        } catch (IOException e) {
+            logger.debug("could not write status", e);
+        }
     }
 
     public boolean isCancelled() {
@@ -136,6 +215,8 @@ public class OptimizationJob implements Runnable {
             library.writeRun(run);
             library.writeProcessingChain(run, OptimizationLibrary.INITIAL_FILE, chain);
             Path runDir = library.getRunDirectory(run.objectClass, run.name);
+            control = new JobControl(runDir).ignoreExistingCommands();
+            writeStatus("running", null, true);
             history = Files.newBufferedWriter(runDir.resolve(OptimizationLibrary.HISTORY_FILE), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             history.write("evaluation;stage;stageEvaluation;score;bestScore;values;metrics\n");
             // curated data
@@ -184,6 +265,8 @@ public class OptimizationJob implements Runnable {
                     run.evaluations = p.evaluation;
                 }
                 if (progressListener != null) progressListener.accept(p);
+                writeStatus("running", p, false);
+                checkControl(p);
             });
             if (cachePreFilteredImages) {
                 try {
@@ -238,6 +321,7 @@ public class OptimizationJob implements Runnable {
         } finally {
             run.finished = System.currentTimeMillis();
             if (cache != null) cache.close();
+            writeStatus(run.status.name().toLowerCase(), null, true);
             if (history != null) try {
                 history.close();
             } catch (IOException e) { }

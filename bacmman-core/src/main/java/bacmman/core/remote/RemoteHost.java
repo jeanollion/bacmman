@@ -496,6 +496,17 @@ public class RemoteHost {
         }
     }
 
+    /**
+     * Sleeps, restoring the interrupt flag if interrupted
+     */
+    public static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     static void sleep(long ms) throws InterruptedIOException {
         try {
             Thread.sleep(ms);
