@@ -250,8 +250,8 @@ public class BackgroundThresholder implements HintSimple, SimpleThresholder, Thr
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
         return java.util.Arrays.asList(
-                bacmman.processing.optimization.OptimizationHint.of(sigmaFactor).range(0.5, 10).log(true),
-                bacmman.processing.optimization.OptimizationHint.of(finalSigmaFactor).range(0.5, 10).log(true)
+                bacmman.processing.optimization.OptimizationHint.of(sigmaFactor).range(0.5, 10).log(true).selectedByDefault(false), // proposed: plugins that use this thresholder select it if relevant (e.g. seed thresholds, not background estimation)
+                bacmman.processing.optimization.OptimizationHint.of(finalSigmaFactor).range(0.5, 10).log(true).selectedByDefault(false)
         );
     }
 }

@@ -121,7 +121,7 @@ public class OptimizationSettingsTest {
         ProcessingChain pc = watershedChain();
         assertFalse(((JSONObject) pc.toJSONEntry()).containsKey(OptimizationSettings.JSON_KEY));
         OptimizationSettings s = pc.getOptimizationSettings();
-        s.setProblem(new CellSegmentationProblem()).setSearch(new RandomParameterSearch()).setMaxEvaluations(30);
+        s.setProblem(OptimizationHint.STAGE.SEGMENTATION, new CellSegmentationProblem()).setSearch(OptimizationHint.STAGE.SEGMENTATION, new RandomParameterSearch()).setMaxEvaluations(OptimizationHint.STAGE.TRACKING, 30);
         s.setRange(pc, Arrays.asList("Segmentation algorithm", "Local Extrema Radius", "ScaleXY (pix)"), 1.5, 3, null);
         s.setOptimizationParameters(Arrays.asList("Segmentation algorithm"), new bacmman.configuration.parameters.Parameter[]{new bacmman.configuration.parameters.BoundedNumberParameter("Test", 2, 0.5, 0, 1)});
         JSONObject json = (JSONObject) pc.toJSONEntry();
@@ -129,9 +129,12 @@ public class OptimizationSettingsTest {
         ProcessingChain pc2 = new ProcessingChain("Processing Pipeline");
         pc2.initFromJSONEntry(json);
         assertTrue(pc2.getOptimizationSettings().sameContent(s));
-        assertTrue(pc2.getOptimizationSettings().getProblem() instanceof CellSegmentationProblem);
-        assertTrue(pc2.getOptimizationSettings().getSearch() instanceof RandomParameterSearch);
-        assertEquals(Integer.valueOf(30), pc2.getOptimizationSettings().getMaxEvaluations());
+        assertTrue(pc2.getOptimizationSettings().getProblem(OptimizationHint.STAGE.SEGMENTATION) instanceof CellSegmentationProblem);
+        assertNull("stages have separate settings", pc2.getOptimizationSettings().getProblem(OptimizationHint.STAGE.TRACKING));
+        assertTrue(pc2.getOptimizationSettings().getSearch(OptimizationHint.STAGE.SEGMENTATION) instanceof RandomParameterSearch);
+        assertNull(pc2.getOptimizationSettings().getSearch(OptimizationHint.STAGE.TRACKING));
+        assertEquals(Integer.valueOf(30), pc2.getOptimizationSettings().getMaxEvaluations(OptimizationHint.STAGE.TRACKING));
+        assertNull(pc2.getOptimizationSettings().getMaxEvaluations(OptimizationHint.STAGE.SEGMENTATION));
         bacmman.configuration.parameters.BoundedNumberParameter target = new bacmman.configuration.parameters.BoundedNumberParameter("Test", 2, 0.1, 0, 1);
         assertTrue(pc2.getOptimizationSettings().initOptimizationParameters(Arrays.asList("Segmentation algorithm"), new bacmman.configuration.parameters.Parameter[]{target}));
         assertEquals(0.5, target.getDoubleValue(), 1e-9);
@@ -145,6 +148,25 @@ public class OptimizationSettingsTest {
         // JSON without key clears settings
         pc2.initFromJSONEntry(watershedChain().toJSONEntry());
         assertTrue(pc2.getOptimizationSettings().isEmpty());
+    }
+
+    @Test
+    public void defaultProblems() {
+        ProcessingChain spots = new ProcessingChain("Processing Pipeline");
+        spots.setPlugin(new SegmentAndTrack(new NestedSpotTracker()));
+        OptimizationSettings s = spots.getOptimizationSettings();
+        // the nested spot segmenter of the tracker gives the defaults
+        String seg = s.getProblem(spots, OptimizationHint.STAGE.SEGMENTATION).getClass().getSimpleName();
+        String track = s.getProblem(spots, OptimizationHint.STAGE.TRACKING).getClass().getSimpleName();
+        assertTrue(seg, seg.equals("SpotDetectionProblem"));
+        assertEquals("SpotTrackingProblem", track);
+        ProcessingChain cells = watershedChain();
+        assertTrue(cells.getOptimizationSettings().getProblem(cells, OptimizationHint.STAGE.SEGMENTATION) instanceof CellSegmentationProblem);
+        assertEquals("CellTrackingProblem", cells.getOptimizationSettings().getProblem(cells, OptimizationHint.STAGE.TRACKING).getClass().getSimpleName());
+        // a problem set by the user overrides the default
+        s.setProblem(OptimizationHint.STAGE.SEGMENTATION, new CellSegmentationProblem());
+        assertTrue(s.getProblem(spots, OptimizationHint.STAGE.SEGMENTATION) instanceof CellSegmentationProblem);
+        assertEquals("SpotTrackingProblem", s.getProblem(spots, OptimizationHint.STAGE.TRACKING).getClass().getSimpleName());
     }
 
     @Test

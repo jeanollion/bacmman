@@ -3,6 +3,7 @@ package bacmman.processing.optimization;
 import bacmman.configuration.parameters.AbstractChoiceParameter;
 import bacmman.configuration.parameters.NumberParameter;
 import bacmman.configuration.parameters.Parameter;
+import bacmman.configuration.parameters.PluginParameter;
 
 import java.util.Arrays;
 import java.util.List;
@@ -29,6 +30,20 @@ public class OptimizationHint {
 
     public static OptimizationHint of(Parameter parameter) {
         return new OptimizationHint(parameter);
+    }
+
+    /**
+     * Hint on a parameter of a nested plugin (e.g. a parameter of the thresholder of a segmenter), that overrides the hint of the nested plugin
+     * @param pluginParameter plugin parameter of the plugin giving the hint
+     * @param name name of the parameter of the nested plugin
+     * @return the hint, or null if the nested plugin has no numerical / choice parameter with this name
+     */
+    public static OptimizationHint ofNested(PluginParameter<?> pluginParameter, String name) {
+        for (Object c : pluginParameter.getChildren()) {
+            Parameter p = (Parameter) c;
+            if (name.equals(p.getName()) && (p instanceof NumberParameter || p instanceof AbstractChoiceParameter)) return new OptimizationHint(p);
+        }
+        return null;
     }
 
     /** numerical parameter: default optimization range */

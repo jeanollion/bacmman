@@ -1,14 +1,24 @@
 package bacmman.plugins.plugins.optimization;
 
-import bacmman.plugins.Hint;
+import bacmman.configuration.parameters.Parameter;
+import bacmman.configuration.parameters.PluginParameter;
+import bacmman.plugins.*;
 
-public class CellTrackingProblem extends AbstractOptimizationProblem implements Hint {
-    public CellTrackingProblem() {
-        super(new SegmentationAccuracyObjective(), new AOGMObjective());
+public class CellTrackingProblem implements TrackingProblem, Hint {
+    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective(), false).setHint("Objective of the tracking stage (pre-configured for cells: can be adjusted)");
+
+    @Override
+    public TrackingObjective getObjective() {
+        return objective.instantiatePlugin();
+    }
+
+    @Override
+    public Parameter[] getParameters() {
+        return new Parameter[]{objective};
     }
 
     @Override
     public String getHintText() {
-        return "Cell segmentation and tracking: segmentation stage scored by segmentation accuracy, then tracking stage scored by AOGM, cells matched by overlap. When the tracker segments and tracks jointly, a single joint stage is run with the tracking objective";
+        return "Cell tracking: scored by AOGM, cells matched by overlap. The segmentation is fixed (current segmentation parameters), except for a joint segmentation and tracking stage";
     }
 }

@@ -1,25 +1,12 @@
 package bacmman.plugins;
 
+import bacmman.processing.optimization.OptimizationHint;
+
 /**
- * Type of a parameter optimization problem: a preset of the stages of the optimization and of their objectives (e.g. spot detection, cell segmentation and tracking).
- * The search algorithm, its budget, the optimized parameters and the curated data are set independently.
- * <ul>
- *     <li>segmentation stage: segmentation parameters are optimized for the segmentation objective</li>
- *     <li>tracking stage: with the segmentation fixed, tracking parameters are optimized for the tracking objective</li>
- * </ul>
- * When the tracker of the pipeline segments and tracks jointly, a single joint stage is run with the tracking objective.
+ * Type of a parameter optimization problem for one stage of the optimization: preset of the objective of the stage (e.g. spot detection for a segmentation stage, cell tracking for a tracking stage). See {@link SegmentationProblem} and {@link TrackingProblem}.
+ * Each stage of a pipeline (segmentation then tracking, or a single joint stage) has its own problem type, search algorithm and budget, stored in the optimization settings of the processing chain; a run optimizes one stage or both.
+ * Defaults are given by the plugins of the pipeline ({@link OptimizationProblemProvider}).
  */
 public interface OptimizationProblem extends Plugin {
-    boolean segmentationStage();
-    boolean trackingStage();
-
-    /**
-     * @return objective of the segmentation stage, or null: default objective given by the pipeline ({@link OptimizationObjectiveProvider})
-     */
-    SegmentationObjective getSegmentationObjective();
-
-    /**
-     * @return objective of the tracking stage, or null: default objective given by the pipeline ({@link OptimizationObjectiveProvider})
-     */
-    TrackingObjective getTrackingObjective();
+    OptimizationHint.STAGE getStage();
 }

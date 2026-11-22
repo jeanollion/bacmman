@@ -62,7 +62,7 @@ import java.util.stream.IntStream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.Optimizable {
+public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationProblemProvider {
     public static boolean debug = false;
     ArrayNumberParameter scale = new ArrayNumberParameter("Scale", 0, new BoundedNumberParameter("Scale", 1, 2, 1, 10)).setSorted(true).setHint("Scale (in pixels) for Laplacian transform. <br />Configuration hint: determines the <em>Laplacian</em> image displayed in test mode");
     ArrayNumberParameter gaussScale = new ArrayNumberParameter("Smooth Scale", 0, new BoundedNumberParameter("Scale", 1, 1, 0, 10)).setSorted(true).setHint("Scale (in pixels) for gaussian smooth (for a value lower than 0.5 no gaussian smooth)<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
@@ -630,5 +630,11 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
                 bacmman.processing.optimization.OptimizationHint.of(qualityFormula),
                 bacmman.processing.optimization.OptimizationHint.of(minSpotSize).range(1, 50).log(true).selectedByDefault(false)
         );
+    }
+
+    // default problem types of the parameter optimization: spot detection, then spot tracking
+    @Override
+    public bacmman.plugins.SegmentationProblem getSegmentationProblem() {
+        return new bacmman.plugins.plugins.optimization.SpotDetectionProblem();
     }
 }

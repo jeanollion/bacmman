@@ -14,7 +14,7 @@ import java.util.stream.Collectors;
  * Settings of the parameter optimization of a processing chain (stored in the processing chain, see {@link bacmman.configuration.experiment.ProcessingChain}, so that they are copied together with the processing configuration, e.g. by the configuration library).
  * Only what differs from the defaults is stored, and nothing is written when the settings are empty:
  * <ul>
- *     <li>problem type ({@link OptimizationProblem}: stages and objectives), search algorithm ({@link ParameterSearch}) and number of evaluations</li>
+ *     <li>for each stage (segmentation, tracking; a joint segmentation and tracking stage uses the tracking settings): problem type ({@link OptimizationProblem}: objective of the stage), search algorithm ({@link ParameterSearch}) and number of evaluations. Unset problem types default to those given by the plugins of the pipeline ({@link #getProblem(Parameter, OptimizationHint.STAGE)})</li>
  *     <li>parameter entries, identified by their path in the processing chain: overrides of the hints of the plugins ({@link OptimizationHints}), or parameters without hint added by the user</li>
  *     <li>values of the optimization parameters of plugins ({@link bacmman.plugins.Optimizable#getOptimizationParameters()}), identified by the path of the plugin parameter</li>
  * </ul>
@@ -88,49 +88,133 @@ public class OptimizationSettings {
         }
     }
 
-    JSONObject problem, search; // plugin parameter JSON
-    Integer maxEvaluations;
+    /**
+     * Settings of one stage: null fields are defaults
+     */
+    public static class StageSettings {
+        JSONObject problem, search; // plugin parameter JSON
+        Integer maxEvaluations;
+
+        public boolean isEmpty() {
+            return problem == null && search == null && maxEvaluations == null;
+        }
+
+        JSONObject toJSONEntry() {
+            JSONObject res = new JSONObject();
+            if (problem != null) res.put("problem", problem);
+            if (search != null) res.put("search", search);
+            if (maxEvaluations != null) res.put("maxEvaluations", maxEvaluations);
+            return res;
+        }
+
+        static StageSettings fromJSONEntry(JSONObject o) {
+            StageSettings s = new StageSettings();
+            s.problem = (JSONObject) o.get("problem");
+            s.search = (JSONObject) o.get("search");
+            if (o.containsKey("maxEvaluations")) s.maxEvaluations = ((Number) o.get("maxEvaluations")).intValue();
+            return s;
+        }
+    }
+
+    final Map<OptimizationHint.STAGE, StageSettings> stages = new EnumMap<>(OptimizationHint.STAGE.class);
     final Map<List<String>, Entry> entries = new LinkedHashMap<>();
     /** key: path of the plugin parameter, value: JSON of the optimization parameters of the plugin */
     final Map<List<String>, JSONArray> optimizationParameters = new LinkedHashMap<>();
 
     public boolean isEmpty() {
-        return problem == null && search == null && maxEvaluations == null && entries.isEmpty() && optimizationParameters.isEmpty();
+        return stages.values().stream().allMatch(StageSettings::isEmpty) && entries.isEmpty() && optimizationParameters.isEmpty();
     }
 
-    // ---------- problem, search, budget ----------
+    // ---------- stages: problem, search, budget ----------
 
-    public OptimizationSettings setProblem(OptimizationProblem problem) {
-        this.problem = problem == null ? null : pluginJSON("Problem Type", OptimizationProblem.class, problem);
+    /** the joint stage uses the settings of the tracking stage */
+    static OptimizationHint.STAGE key(OptimizationHint.STAGE stage) {
+        return stage == OptimizationHint.STAGE.ANY ? OptimizationHint.STAGE.TRACKING : stage;
+    }
+
+    StageSettings stage(OptimizationHint.STAGE stage) {
+        return stages.computeIfAbsent(key(stage), s -> new StageSettings());
+    }
+
+    /**
+     * @param problem null: default (see {@link #getProblem(Parameter, OptimizationHint.STAGE)})
+     */
+    public OptimizationSettings setProblem(OptimizationHint.STAGE stage, OptimizationProblem problem) {
+        stage(stage).problem = problem == null ? null : pluginJSON("Problem Type", OptimizationProblem.class, problem);
         return this;
     }
 
     /**
-     * @return the problem type, or null if not set
+     * @return the problem type set for {@param stage}, or null
      */
-    public OptimizationProblem getProblem() {
-        return instantiate("Problem Type", OptimizationProblem.class, problem);
+    public OptimizationProblem getProblem(OptimizationHint.STAGE stage) {
+        StageSettings s = stages.get(key(stage));
+        return s == null ? null : instantiate("Problem Type", OptimizationProblem.class, s.problem);
     }
 
-    public OptimizationSettings setSearch(ParameterSearch search) {
-        this.search = search == null ? null : pluginJSON("Search", ParameterSearch.class, search);
+    /**
+     * @param pipeline processing chain (to compute defaults)
+     * @return the problem type of {@param stage}: set in these settings, otherwise the default given by the plugins of the pipeline ({@link bacmman.plugins.OptimizationProblemProvider}, then {@link bacmman.plugins.OptimizationObjectiveProvider}), otherwise cell segmentation / tracking
+     */
+    public OptimizationProblem getProblem(Parameter pipeline, OptimizationHint.STAGE stage) {
+        OptimizationProblem p = getProblem(stage);
+        if (p != null) return p;
+        return defaultProblem(pipeline, stage);
+    }
+
+    public static OptimizationProblem defaultProblem(Parameter pipeline, OptimizationHint.STAGE stage) {
+        boolean seg = key(stage) == OptimizationHint.STAGE.SEGMENTATION;
+        List<Plugin> plugins = new ArrayList<>();
+        collectPlugins(pipeline, plugins);
+        bacmman.plugins.SegmentationProblem segProblem = null;
+        for (Plugin pl : plugins) {
+            if (!(pl instanceof bacmman.plugins.OptimizationProblemProvider)) continue;
+            bacmman.plugins.OptimizationProblemProvider pp = (bacmman.plugins.OptimizationProblemProvider) pl;
+            if (seg) {
+                if (pp.getSegmentationProblem() != null) return pp.getSegmentationProblem();
+            } else {
+                if (pp.getTrackingProblem() != null) return pp.getTrackingProblem();
+                if (segProblem == null) segProblem = pp.getSegmentationProblem();
+            }
+        }
+        if (segProblem != null && segProblem.getDefaultTrackingProblem() != null) return segProblem.getDefaultTrackingProblem();
+        return seg ? new bacmman.plugins.plugins.optimization.CellSegmentationProblem() : new bacmman.plugins.plugins.optimization.CellTrackingProblem();
+    }
+
+    /**
+     * instances of the plugins of the tree, depth-first (enclosing plugins before nested ones)
+     */
+    static void collectPlugins(Parameter p, List<Plugin> res) {
+        if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet()) {
+            try {
+                Plugin pl = ((PluginParameter<?>) p).instantiatePlugin();
+                if (pl != null) res.add(pl);
+            } catch (RuntimeException e) { }
+        }
+        if (p instanceof ContainerParameter) for (Object c : ((ContainerParameter<?, ?>) p).getChildren()) collectPlugins((Parameter) c, res);
+    }
+
+    public OptimizationSettings setSearch(OptimizationHint.STAGE stage, ParameterSearch search) {
+        stage(stage).search = search == null ? null : pluginJSON("Search", ParameterSearch.class, search);
         return this;
     }
 
     /**
-     * @return the search algorithm, or null if not set (default of the optimizer)
+     * @return the search algorithm of {@param stage}, or null if not set (default of the optimizer)
      */
-    public ParameterSearch getSearch() {
-        return instantiate("Search", ParameterSearch.class, search);
+    public ParameterSearch getSearch(OptimizationHint.STAGE stage) {
+        StageSettings s = stages.get(key(stage));
+        return s == null ? null : instantiate("Search", ParameterSearch.class, s.search);
     }
 
-    public OptimizationSettings setMaxEvaluations(Integer maxEvaluations) {
-        this.maxEvaluations = maxEvaluations;
+    public OptimizationSettings setMaxEvaluations(OptimizationHint.STAGE stage, Integer maxEvaluations) {
+        stage(stage).maxEvaluations = maxEvaluations;
         return this;
     }
 
-    public Integer getMaxEvaluations() {
-        return maxEvaluations;
+    public Integer getMaxEvaluations(OptimizationHint.STAGE stage) {
+        StageSettings s = stages.get(key(stage));
+        return s == null ? null : s.maxEvaluations;
     }
 
     static <T extends Plugin> JSONObject pluginJSON(String name, Class<T> type, T instance) {
@@ -351,9 +435,11 @@ public class OptimizationSettings {
 
     public JSONObject toJSONEntry() {
         JSONObject res = new JSONObject();
-        if (problem != null) res.put("problem", problem);
-        if (search != null) res.put("search", search);
-        if (maxEvaluations != null) res.put("maxEvaluations", maxEvaluations);
+        JSONObject st = new JSONObject();
+        stages.forEach((k, v) -> {
+            if (!v.isEmpty()) st.put(k.name(), v.toJSONEntry());
+        });
+        if (!st.isEmpty()) res.put("stages", st);
         if (!entries.isEmpty()) {
             JSONArray a = new JSONArray();
             entries.values().forEach(e -> a.add(e.toJSONEntry()));
@@ -376,9 +462,14 @@ public class OptimizationSettings {
         clear();
         if (!(json instanceof JSONObject)) return this;
         JSONObject o = (JSONObject) json;
-        problem = (JSONObject) o.get("problem");
-        search = (JSONObject) o.get("search");
-        if (o.containsKey("maxEvaluations")) maxEvaluations = ((Number) o.get("maxEvaluations")).intValue();
+        if (o.containsKey("stages")) {
+            JSONObject st = (JSONObject) o.get("stages");
+            for (Object k : st.keySet()) {
+                try {
+                    stages.put(OptimizationHint.STAGE.valueOf((String) k), StageSettings.fromJSONEntry((JSONObject) st.get(k)));
+                } catch (IllegalArgumentException e) { }
+            }
+        }
         if (o.containsKey("parameters")) for (Object e : (JSONArray) o.get("parameters")) {
             Entry en = Entry.fromJSONEntry((JSONObject) e);
             entries.put(en.path, en);
@@ -391,9 +482,7 @@ public class OptimizationSettings {
     }
 
     public void clear() {
-        problem = null;
-        search = null;
-        maxEvaluations = null;
+        stages.clear();
         entries.clear();
         optimizationParameters.clear();
     }

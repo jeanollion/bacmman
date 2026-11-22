@@ -8,6 +8,7 @@ import java.util.*;
 /**
  * Collects the optimization hints of the plugins of a configuration tree (e.g. a processing pipeline, see {@link Optimizable}) and converts them to {@link ParameterSpec}s of this tree.
  * <p>Default range of a numerical parameter, in order: range of the hint, bounds of the parameter ({@link BoundedNumberParameter} with both bounds, linear scale), otherwise no range: the range must be set by the user, or the automatic range of {@link ParameterSpec#tunable} ([value / 4, value × 4]) is used.</p>
+ * <p>A plugin can give hints on parameters of its nested plugins ({@link OptimizationHint#ofNested}): they override the hints of the nested plugins (enclosing plugins are visited first).</p>
  * <p>Default stage: stage of the hint, otherwise the stage of the closest enclosing plugin: segmentation for segmenters, pre-filters and post-filters, tracking for trackers.</p>
  */
 public class OptimizationHints {
@@ -57,8 +58,10 @@ public class OptimizationHints {
                     if (hints != null) {
                         OptimizationHint.STAGE pluginStage = stage(root, pp);
                         for (OptimizationHint h : hints) {
+                            if (h == null) continue;
                             ParameterSpec spec = toSpec(root, instance, path, h);
                             if (spec == null) continue;
+                            if (res.stream().anyMatch(e -> e.spec.getPath().equals(spec.getPath()))) continue; // hint of an enclosing plugin overrides the hint of a nested plugin
                             res.add(new Entry(spec, h, h.stage == OptimizationHint.STAGE.ANY ? pluginStage : h.stage, pp.getPluginName(), new ArrayList<>(path)));
                         }
                     }

@@ -40,18 +40,42 @@ public class ParameterTuningPanel {
     final JPanel mainPanel = new JPanel(new BorderLayout());
     final JComboBox<String> objectClass = new JComboBox<>();
     // settings
-    final PluginParameter<OptimizationProblem> problem = new PluginParameter<>("Problem Type", OptimizationProblem.class, true).setHint("Stages of the optimization and their objectives. No selection: segmentation then tracking stage, objectives given by the pipeline");
-    final PluginParameter<ParameterSearch> search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, true).setHint("No selection: compass search");
-    final BoundedNumberParameter maxEvaluations = new BoundedNumberParameter("Evaluations per Combination", 0, 60, 1, null).setHint("Maximal number of evaluations of the search, for each combination of choice parameters");
+    /** settings of one stage of the optimization (segmentation, tracking, or joint) */
+    static class StageParameters {
+        PluginParameter problem;
+        PluginParameter<ParameterSearch> search;
+        BoundedNumberParameter evaluations;
+    }
+    final Map<OptimizationHint.STAGE, StageParameters> stageParameters = new EnumMap<>(OptimizationHint.STAGE.class);
+    final JComboBox<String> stageChoice = new JComboBox<>();
+    static final String STAGE_SEG = "Segmentation stage", STAGE_TRACK = "Tracking stage", STAGE_BOTH = "Segmentation then tracking", STAGE_JOINT = "Joint segmentation and tracking";
+    final JEditorPane hint = new JEditorPane("text/html", "");
     final JComboBox<String> executor = new JComboBox<>(new String[]{LOCAL});
-    final BooleanParameter cache = new BooleanParameter("Cache Pre-Filtered Images", true).setHint("Pre-filtered images are written to the cache directory of the optimization library and deleted when the optimization stops");
-    final GroupParameter settingsRoot = new GroupParameter("Settings", problem, search, maxEvaluations, cache);
+    BooleanParameter cache = cacheParameter(true);
+    GroupParameter settingsRoot;
     ConfigurationTreeGenerator settingsTree;
     final JScrollPane settingsScroll = new JScrollPane();
     boolean updatingSettings;
     // parameters
     final ParameterTableModel parameterModel = new ParameterTableModel();
-    final JTable parameterTable = new JTable(parameterModel);
+    final JTable parameterTable = new JTable(parameterModel) {
+        @Override
+        public javax.swing.table.TableCellEditor getCellEditor(int row, int column) {
+            if (column == 3 && row < parameterModel.rows.size()) {
+                ParameterSpec s = parameterModel.rows.get(row).spec;
+                ProcessingChain pc = chain();
+                if (pc != null && s.isActive(pc) && s.isChoice(pc)) return new DefaultCellEditor(new JComboBox<>(s.getChoices(pc).toArray(new String[0]))); // value among the selected choices
+            }
+            return super.getCellEditor(row, column);
+        }
+
+        @Override
+        public String getToolTipText(java.awt.event.MouseEvent e) {
+            int row = rowAtPoint(e.getPoint());
+            if (row < 0 || row >= parameterModel.rows.size()) return null;
+            return parameterHint(parameterModel.rows.get(row));
+        }
+    };
     final JLabel staleLabel = new JLabel();
     // curated sets
     final CuratedSetTableModel setModel = new CuratedSetTableModel();
@@ -132,7 +156,23 @@ public class ParameterTuningPanel {
         sets.add(setButtons, BorderLayout.SOUTH);
         JSplitPane paramSets = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(params, "Parameters (hints of the plugins; edits are stored in the processing chain)"), titled(sets, "Curated data"));
         paramSets.setResizeWeight(0.65);
-        left.add(paramSets, BorderLayout.CENTER);
+        hint.setEditable(false);
+        JScrollPane hintScroll = new JScrollPane(hint);
+        hintScroll.setPreferredSize(new Dimension(380, 90));
+        JSplitPane withHint = new JSplitPane(JSplitPane.VERTICAL_SPLIT, paramSets, titled(hintScroll, "Help"));
+        withHint.setResizeWeight(0.85);
+        left.add(withHint, BorderLayout.CENTER);
+        parameterTable.getSelectionModel().addListSelectionListener(e -> {
+            int r = parameterTable.getSelectedRow();
+            if (!e.getValueIsAdjusting() && r >= 0 && r < parameterModel.rows.size()) showHint(parameterHint(parameterModel.rows.get(r)).replace("<html>", "").replace("</html>", ""));
+        });
+        parameterTable.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                int row = parameterTable.rowAtPoint(e.getPoint()), col = parameterTable.columnAtPoint(e.getPoint());
+                if (e.getClickCount() == 2 && col == 7 && row >= 0) editChoices(row);
+            }
+        });
 
         // right: run + library
         JPanel right = new JPanel(new BorderLayout());
@@ -141,6 +181,9 @@ public class ParameterTuningPanel {
         run.addActionListener(e -> startRun());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
+        runButtons.add(new JLabel("Optimize:"));
+        stageChoice.setToolTipText("Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations). When only the tracking stage is optimized, the segmentation uses the current parameters");
+        runButtons.add(stageChoice);
         runButtons.add(run);
         runButtons.add(pause);
         runButtons.add(cancel);
@@ -196,8 +239,16 @@ public class ParameterTuningPanel {
         return mainPanel;
     }
 
+    /** dataset of the tab (default: dataset opened in the GUI) */
+    java.util.function.Supplier<MasterDAO<?, ?>> dbSupplier = GUI::getDBConnection;
+
+    public ParameterTuningPanel setDatasetSupplier(java.util.function.Supplier<MasterDAO<?, ?>> dbSupplier) {
+        this.dbSupplier = dbSupplier;
+        return this;
+    }
+
     MasterDAO<?, ?> db() {
-        return GUI.getDBConnection();
+        return dbSupplier.get();
     }
 
     int objectClassIdx() {
@@ -251,26 +302,59 @@ public class ParameterTuningPanel {
         objectClass.setSelectedItem(db.getExperiment().getStructure(objectClassIdx).getName());
     }
 
+    static BooleanParameter cacheParameter(boolean value) {
+        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images are written to the cache directory of the optimization library and deleted when the optimization stops");
+    }
+
+    /**
+     * Settings tree: one group per stage of the pipeline (segmentation / tracking, or joint), with problem type (default given by the plugins of the pipeline), search algorithm and evaluations
+     */
     void loadObjectClass() {
         ProcessingChain pc = chain();
+        stageParameters.clear();
+        List<Parameter> groups = new ArrayList<>();
+        bacmman.data_structure.ProcessingSteps.MODE mode = null;
+        try {
+            if (pc != null && pc.isOnePluginSet()) mode = bacmman.data_structure.ProcessingSteps.getMode(pc.instantiatePlugin());
+        } catch (RuntimeException e) {
+            logger.debug("mode", e);
+        }
+        List<String> stages = new ArrayList<>();
         updatingSettings = true;
         try {
-            OptimizationSettings s = pc == null ? null : pc.getOptimizationSettings();
-            OptimizationProblem p = s == null ? null : s.getProblem();
-            if (p != null) problem.setPlugin(p);
-            else problem.setPlugin((OptimizationProblem) null);
-            ParameterSearch ps = s == null ? null : s.getSearch();
-            if (ps != null) search.setPlugin(ps);
-            else search.setPlugin((ParameterSearch) null);
-            maxEvaluations.setValue(s != null && s.getMaxEvaluations() != null ? s.getMaxEvaluations() : 60);
+            if (mode == bacmman.data_structure.ProcessingSteps.MODE.SEGMENT_THEN_TRACK || mode == bacmman.data_structure.ProcessingSteps.MODE.SEGMENT_ONLY) {
+                groups.add(stageGroup(pc, OptimizationHint.STAGE.SEGMENTATION, "Segmentation Stage"));
+                stages.add(STAGE_SEG);
+            }
+            if (mode == bacmman.data_structure.ProcessingSteps.MODE.SEGMENT_THEN_TRACK) {
+                groups.add(stageGroup(pc, OptimizationHint.STAGE.TRACKING, "Tracking Stage"));
+                stages.add(STAGE_TRACK);
+                stages.add(STAGE_BOTH);
+            }
+            if (mode == bacmman.data_structure.ProcessingSteps.MODE.JOINT) {
+                groups.add(stageGroup(pc, OptimizationHint.STAGE.TRACKING, "Joint Segmentation and Tracking Stage"));
+                stages.add(STAGE_JOINT);
+            }
+            cache = cacheParameter(cache.getSelected());
+            groups.add(cache);
         } finally {
             updatingSettings = false;
         }
+        String selStage = (String) stageChoice.getSelectedItem();
+        stageChoice.removeAllItems();
+        stages.forEach(stageChoice::addItem);
+        if (selStage != null && stages.contains(selStage)) stageChoice.setSelectedItem(selStage);
+        if (pc != null && mode == null) showHint("<b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments");
+        settingsRoot = new GroupParameter("Settings", groups);
         if (settingsTree != null) settingsTree.flush();
-        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, s -> {}, null, null).rootVisible(false);
-        settingsTree.expandAll();
+        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, this::showHint, null, null).rootVisible(false);
+        settingsTree.expandAll(1); // stages and their settings; details of the objectives are collapsed
+        settingsTree.getTree().addTreeSelectionListener(e -> {
+            Object o = e.getPath() == null ? null : e.getPath().getLastPathComponent();
+            if (o instanceof Parameter) showHint(hintOf((Parameter) o));
+        });
         settingsScroll.setViewportView(settingsTree.getTree());
-        if (pc != null && setModel.objectClass != objectClassIdx()) { // default curated set: none
+        if (pc != null && setModel.objectClass != objectClassIdx()) { // curated sets are specific to an object class
             setModel.sets.clear();
             setModel.objectClass = objectClassIdx();
             setModel.fireTableDataChanged();
@@ -279,15 +363,75 @@ public class ParameterTuningPanel {
         refreshLibrary();
     }
 
+    GroupParameter stageGroup(ProcessingChain pc, OptimizationHint.STAGE stage, String name) {
+        OptimizationSettings s = pc.getOptimizationSettings();
+        StageParameters sp = new StageParameters();
+        boolean seg = stage == OptimizationHint.STAGE.SEGMENTATION;
+        sp.problem = seg ? new PluginParameter<>("Problem Type", bacmman.plugins.SegmentationProblem.class, false) : new PluginParameter<>("Problem Type", bacmman.plugins.TrackingProblem.class, false);
+        sp.problem.setHint("Type of problem of the " + (seg ? "segmentation" : "tracking") + " stage: objective that is minimized (adjustable). The default is given by the plugins of the pipeline (e.g. a spot segmenter: spot detection, then spot tracking)");
+        sp.problem.setPlugin(s.getProblem(pc, stage));
+        sp.search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, false).setHint("Algorithm that explores the values of the numerical parameters (choice parameters are enumerated: one search per combination of choices)");
+        ParameterSearch ps = s.getSearch(stage);
+        sp.search.setPlugin(ps != null ? ps : new bacmman.plugins.plugins.optimization.CompassParameterSearch());
+        Integer max = s.getMaxEvaluations(stage);
+        sp.evaluations = new BoundedNumberParameter("Evaluations per Combination", 0, max == null ? 60 : max, 1, null).setHint("Maximal number of evaluations of the search, for each combination of choice parameters");
+        stageParameters.put(stage, sp);
+        return new GroupParameter(name, sp.problem, sp.search, sp.evaluations).setHint("Settings of the " + name.toLowerCase() + ", stored in the processing chain. They are kept when another stage is optimized");
+    }
+
     void storeSettings() {
         if (updatingSettings) return;
         ProcessingChain pc = chain();
         if (pc == null) return;
         OptimizationSettings s = pc.getOptimizationSettings();
-        s.setProblem(problem.isOnePluginSet() ? problem.instantiatePlugin() : null);
-        s.setSearch(search.isOnePluginSet() ? search.instantiatePlugin() : null);
-        s.setMaxEvaluations(maxEvaluations.getIntValue() == 60 ? null : maxEvaluations.getIntValue());
+        stageParameters.forEach((stage, sp) -> { // only values that differ from the defaults are stored
+            OptimizationProblem p = sp.problem.isOnePluginSet() ? (OptimizationProblem) sp.problem.instantiatePlugin() : null;
+            OptimizationProblem def = OptimizationSettings.defaultProblem(pc, stage);
+            s.setProblem(stage, p == null || sameJSON(p, def) ? null : p);
+            ParameterSearch search = sp.search.isOnePluginSet() ? sp.search.instantiatePlugin() : null;
+            s.setSearch(stage, search == null || sameJSON(search, new bacmman.plugins.plugins.optimization.CompassParameterSearch()) ? null : search);
+            s.setMaxEvaluations(stage, sp.evaluations.getIntValue() == 60 ? null : sp.evaluations.getIntValue());
+        });
         updateButtons();
+    }
+
+    static boolean sameJSON(bacmman.plugins.Plugin a, bacmman.plugins.Plugin b) {
+        if (a == null || b == null) return a == b;
+        return new PluginParameter<>("p", bacmman.plugins.Plugin.class, a, true).toJSONEntry().toString().equals(new PluginParameter<>("p", bacmman.plugins.Plugin.class, b, true).toJSONEntry().toString());
+    }
+
+    // ---------- hints ----------
+
+    void showHint(String html) {
+        hint.setText("<html><body style='font-family:sans-serif;font-size:10px'>" + (html == null ? "" : html) + "</body></html>");
+        hint.setCaretPosition(0);
+    }
+
+    static String hintOf(Parameter p) {
+        StringBuilder sb = new StringBuilder("<b>").append(p.getName()).append("</b>");
+        if (p.getHintText() != null) sb.append("<br>").append(p.getHintText());
+        if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet()) {
+            try {
+                bacmman.plugins.Plugin pl = ((PluginParameter<?>) p).instantiatePlugin();
+                if (pl instanceof bacmman.plugins.Hint && ((bacmman.plugins.Hint) pl).getHintText() != null) sb.append("<br><br><b>").append(((PluginParameter<?>) p).getPluginName()).append("</b>: ").append(((bacmman.plugins.Hint) pl).getHintText());
+            } catch (RuntimeException e) { }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * @return hint of a parameter of the table: hint of the parameter and of its plugin, stage and range of the optimization
+     */
+    String parameterHint(OptimizationSettings.Resolved r) {
+        ProcessingChain pc = chain();
+        Parameter p = pc == null ? null : r.spec.get(pc);
+        StringBuilder sb = new StringBuilder("<html><b>").append(String.join(" / ", r.spec.getPath())).append("</b>");
+        if (r.hint != null) sb.append("<br>hint of plugin <b>").append(r.hint.pluginName).append("</b>");
+        else sb.append("<br>parameter without optimization hint (added by the user)");
+        sb.append(", ").append(r.stage.name().toLowerCase()).append(" stage");
+        if (r.spec.isDerived()) sb.append("<br>derived: ").append(r.spec);
+        if (p != null && p.getHintText() != null) sb.append("<br><br>").append(p.getHintText());
+        return sb.append("</html>").toString();
     }
 
     // ---------- parameters ----------
@@ -337,7 +481,8 @@ public class ParameterTuningPanel {
             ParameterSpec s = rows.get(r).spec;
             if (s.isDerived()) return false;
             boolean num = s.isActive(chain()) && !s.isChoice(chain());
-            return c == 0 || (num && (c == 4 || c == 5 || c == 6));
+            boolean active = s.isActive(chain());
+            return c == 0 || (active && c == 3) || (num && (c == 4 || c == 5 || c == 6));
         }
 
         @Override
@@ -363,7 +508,7 @@ public class ParameterTuningPanel {
                     return Boolean.TRUE.equals(logScale(s));
                 default:
                     if (s.isDerived()) return s.toString();
-                    if (s.isChoice(pc)) return String.join(", ", s.getChoices(pc));
+                    if (s.isChoice(pc)) return String.join(", ", s.getChoices(pc)) + "  (double-click to edit)";
                     return "";
             }
         }
@@ -379,6 +524,13 @@ public class ParameterTuningPanel {
                     case 0:
                         settings.setSelected(pc, s.getPath(), (Boolean) value);
                         break;
+                    case 3: { // value of the parameter in the processing chain
+                        Parameter p = s.get(pc);
+                        if (p instanceof NumberParameter) ((NumberParameter<?>) p).setValue(Double.parseDouble(((String) value).trim()));
+                        else if (p instanceof AbstractChoiceParameter && value != null) ((AbstractChoiceParameter<?, ?>) p).setSelectedItem((String) value);
+                        if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+                        break;
+                    }
                     case 4:
                     case 5: {
                         double[] range = range(s);
@@ -397,6 +549,39 @@ public class ParameterTuningPanel {
             }
             refreshParameters();
         }
+    }
+
+    /**
+     * Edits the choices tried for a choice parameter (at least one); the current value is set to a tried choice
+     */
+    void editChoices(int row) {
+        ProcessingChain pc = chain();
+        if (pc == null || row >= parameterModel.rows.size()) return;
+        ParameterSpec s = parameterModel.rows.get(row).spec;
+        if (!s.isActive(pc) || !s.isChoice(pc)) return;
+        AbstractChoiceParameter<?, ?> cp = s.resolveChoice(pc);
+        List<String> current = s.getChoices(pc);
+        JPanel p = new JPanel(new GridLayout(0, 1));
+        List<JCheckBox> boxes = new ArrayList<>();
+        for (String c : cp.getChoiceList()) {
+            JCheckBox b = new JCheckBox(c, current.contains(c));
+            boxes.add(b);
+            p.add(b);
+        }
+        if (JOptionPane.showConfirmDialog(mainPanel, new JScrollPane(p), "Choices tried for " + s.getName(), JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        List<String> sel = boxes.stream().filter(JCheckBox::isSelected).map(JCheckBox::getText).collect(Collectors.toList());
+        if (sel.isEmpty()) {
+            JOptionPane.showMessageDialog(mainPanel, "Select at least one choice");
+            return;
+        }
+        OptimizationSettings.Entry e = pc.getOptimizationSettings().getOrCreateEntry(pc, s.getPath());
+        e.choices = sel.size() == cp.getChoiceList().length ? null : sel;
+        if (!sel.contains(cp.getSelectedItem())) {
+            cp.setSelectedItem(sel.get(0));
+            if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+        }
+        pc.getOptimizationSettings().removeEmptyEntries();
+        refreshParameters();
     }
 
     double[] range(ParameterSpec s) {
@@ -567,6 +752,9 @@ public class ParameterTuningPanel {
                     plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
                     status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
                 }));
+        String st = (String) stageChoice.getSelectedItem();
+        if (STAGE_SEG.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
+        else if (STAGE_TRACK.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.TRACKING);
         String exec = (String) executor.getSelectedItem();
         if (LOCAL.equals(exec)) {
             remoteRun = null;

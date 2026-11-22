@@ -50,7 +50,7 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationObjectiveProvider {
+public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.OptimizationProblemProvider {
     public static boolean debug = false;
     public final static Logger logger = LoggerFactory.getLogger(SpotSegmenterRS.class);
     // scales
@@ -505,13 +505,16 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     // optimization hints: thresholds are given by the thresholder plugins (e.g. sigma factors of BackgroundThresholder)
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
-        return java.util.Arrays.asList(
+        return java.util.stream.Stream.of(
                 bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4),
                 bacmman.processing.optimization.OptimizationHint.of(typicalSigma).range(1, 4),
                 bacmman.processing.optimization.OptimizationHint.of(minOverlap).selectedByDefault(false),
                 bacmman.processing.optimization.OptimizationHint.of(quality),
-                bacmman.processing.optimization.OptimizationHint.of(localMaxMode).selectedByDefault(false)
-        );
+                bacmman.processing.optimization.OptimizationHint.of(localMaxMode).selectedByDefault(false),
+                // seed thresholds (nested thresholders): selected
+                bacmman.processing.optimization.OptimizationHint.ofNested(symmetryThreshold, "Sigma factor"),
+                bacmman.processing.optimization.OptimizationHint.ofNested(intensityThreshold, "Sigma factor")
+        ).filter(java.util.Objects::nonNull).map(h -> !h.parameter.getName().equals("Sigma factor") ? h : h.range(0.5, 10).log(true)).collect(java.util.stream.Collectors.toList());
     }
 
     @Override
@@ -522,5 +525,11 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     @Override
     public bacmman.plugins.TrackingObjective getTrackingObjective() {
         return new bacmman.plugins.plugins.optimization.AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false);
+    }
+
+    // default problem types of the parameter optimization: spot detection, then spot tracking
+    @Override
+    public bacmman.plugins.SegmentationProblem getSegmentationProblem() {
+        return new bacmman.plugins.plugins.optimization.SpotDetectionProblem();
     }
 }
