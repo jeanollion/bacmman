@@ -6,6 +6,7 @@ import bacmman.configuration.parameters.*;
 import bacmman.core.Core;
 import bacmman.core.remote.RemoteHost;
 import bacmman.core.remote.RemoteHosts;
+import bacmman.core.remote.RemoteInstaller;
 import bacmman.data_structure.Selection;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.plugins.OptimizationProblem;
@@ -26,6 +27,7 @@ import java.text.SimpleDateFormat;
 import java.util.List;
 import java.util.*;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
@@ -761,50 +763,205 @@ public class ParameterTuningPanel {
 
     // ---------- hosts ----------
 
+    /**
+     * Dialog listing the remote hosts: add, edit (also by double-click), install bacmman, check, remove
+     */
     void editHosts() {
-        List<RemoteHost> hosts = RemoteHosts.list();
-        String[] options = hosts.stream().map(RemoteHost::getName).toArray(String[]::new);
-        String[] actions = {"Add…", "Edit…", "Test", "Remove", "Close"};
-        JList<String> list = new JList<>(options);
-        while (true) {
-            int a = JOptionPane.showOptionDialog(mainPanel, new JScrollPane(list), "Remote hosts (ssh, key authentication)", JOptionPane.DEFAULT_OPTION, JOptionPane.PLAIN_MESSAGE, null, actions, actions[4]);
-            String sel = list.getSelectedValue();
-            if (a == 0) {
-                RemoteHost h = editHost(null);
-                if (h != null) RemoteHosts.save(h);
-            } else if (a == 1 && sel != null) {
-                RemoteHost h = editHost(RemoteHosts.get(sel));
-                if (h != null) RemoteHosts.save(h);
-            } else if (a == 2 && sel != null) {
-                RemoteHost h = RemoteHosts.get(sel);
+        JDialog d = new JDialog(SwingUtilities.getWindowAncestor(mainPanel), "Remote hosts (ssh, key authentication)", Dialog.ModalityType.APPLICATION_MODAL);
+        DefaultListModel<RemoteHost> model = new DefaultListModel<>();
+        Runnable reload = () -> {
+            model.clear();
+            RemoteHosts.list().forEach(model::addElement);
+        };
+        reload.run();
+        JList<RemoteHost> list = new JList<>(model);
+        list.setCellRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> l, Object value, int index, boolean isSelected, boolean cellHasFocus) {
+                RemoteHost h = (RemoteHost) value;
+                String text = h.getName() + "  (" + h.getDestination() + ", " + h.getWorkDir() + ")" + (h.getClasspath() == null ? "  — bacmman not installed" : "");
+                return super.getListCellRendererComponent(l, text, index, isSelected, cellHasFocus);
+            }
+        });
+        JTextArea out = new JTextArea(8, 60);
+        out.setEditable(false);
+        JButton add = new JButton("Add…"), edit = new JButton("Edit…"), install = new JButton("Install bacmman"), check = new JButton("Check"), remove = new JButton("Remove"), close = new JButton("Close");
+        install.setToolTipText("Copies to the host the libraries of this application needed by the open dataset (core, database module, modules of its plugins and their dependencies; only missing or changed jars), sets the classpath of the host, then checks that the classes load on the host");
+        check.setToolTipText("Checks ssh, work directory, java, docker, and the bacmman installation (missing or changed libraries are listed and can be synchronized)");
+        Runnable enable = () -> {
+            boolean sel = list.getSelectedValue() != null;
+            edit.setEnabled(sel);
+            install.setEnabled(sel);
+            check.setEnabled(sel);
+            remove.setEnabled(sel);
+        };
+        list.addListSelectionListener(e -> enable.run());
+        Runnable doEdit = () -> {
+            RemoteHost h = list.getSelectedValue();
+            if (h == null) return;
+            RemoteHost e = editHost(h);
+            if (e != null) RemoteHosts.save(e);
+            reload.run();
+        };
+        list.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() == 2) doEdit.run();
+            }
+        });
+        add.addActionListener(e -> {
+            RemoteHost h = editHost(null);
+            if (h != null) RemoteHosts.save(h);
+            reload.run();
+        });
+        edit.addActionListener(e -> doEdit.run());
+        remove.addActionListener(e -> {
+            RemoteHost h = list.getSelectedValue();
+            if (h != null && JOptionPane.showConfirmDialog(d, "Remove host " + h.getName() + "? (nothing is deleted on the host)", "Remove host", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) RemoteHosts.remove(h.getName());
+            reload.run();
+        });
+        Consumer<String> print = s -> SwingUtilities.invokeLater(() -> {
+            out.append(s + "\n");
+            out.setCaretPosition(out.getDocument().getLength());
+        });
+        java.util.function.BiConsumer<String, Runnable> background = (what, task) -> {
+            for (JButton b : new JButton[]{add, edit, install, check, remove, close}) b.setEnabled(false);
+            print.accept(what + "…");
+            Thread t = new Thread(() -> {
+                try {
+                    task.run();
+                } catch (RuntimeException ex) {
+                    print.accept("error: " + ex.getMessage());
+                } finally {
+                    SwingUtilities.invokeLater(() -> {
+                        add.setEnabled(true);
+                        close.setEnabled(true);
+                        reload.run();
+                        enable.run();
+                    });
+                }
+            }, "RemoteHostTask");
+            t.setDaemon(true);
+            t.start();
+        };
+        // installation: minimal set of libraries for the open dataset, verified by loading its classes on the host
+        java.util.function.BiConsumer<RemoteHost, Boolean> sync = (h, askFirst) -> {
+            RemoteInstaller.LocalClasspath cp = RemoteInstaller.collect();
+            RemoteInstaller.Required req = RemoteInstaller.required(cp, db());
+            if (db() == null) print.accept("  no dataset open: only bacmman core and its dependencies are considered");
+            RemoteInstaller.Diff diff;
+            try {
+                diff = RemoteInstaller.diff(h, req);
+            } catch (IOException ex) {
+                print.accept("  could not read the installation: " + ex.getMessage());
+                return;
+            }
+            print.accept("  libraries needed" + (db() == null ? "" : " for dataset " + db().getDBName()) + ": " + req + "; installation: " + diff);
+            diff.missing.forEach(j -> print.accept("    missing: " + j.getFileName()));
+            diff.changed.forEach(j -> print.accept("    changed: " + j.getFileName()));
+            boolean doInstall = !diff.upToDate() || h.getClasspath() == null;
+            if (doInstall && askFirst) doInstall = confirm(d, "Synchronize " + h.getName() + ": " + diff + "?");
+            try {
+                if (doInstall) {
+                    RemoteInstaller.install(h, req, print);
+                    RemoteHosts.save(h);
+                }
+                if (h.getClasspath() == null) return;
+                print.accept("  verifying that bacmman and the plugins of the dataset load on " + h.getName() + "…");
+                List<String> errors = RemoteInstaller.verify(h, req);
+                if (errors.isEmpty()) {
+                    print.accept("  OK: " + req.classes.size() + " classes loaded");
+                    return;
+                }
+                errors.forEach(err -> print.accept("    " + err));
+                if (confirm(d, errors.size() + " class(es) could not be loaded on " + h.getName() + " (a dependency is missing from the minimal installation).\nInstall all the libraries of this application (" + cp + ")?")) {
+                    RemoteInstaller.Required all = RemoteInstaller.all(cp, req);
+                    RemoteInstaller.install(h, all, print);
+                    RemoteHosts.save(h);
+                    List<String> errors2 = RemoteInstaller.verify(h, all);
+                    print.accept(errors2.isEmpty() ? "  OK after full installation" : "  still not loaded: " + errors2);
+                }
+            } catch (IOException ex) {
+                print.accept("  installation failed: " + ex.getMessage());
+            }
+        };
+        check.addActionListener(e -> {
+            RemoteHost h = list.getSelectedValue();
+            if (h == null) return;
+            background.accept("checking " + h.getName(), () -> {
                 Map<String, String> res = h.check();
-                JOptionPane.showMessageDialog(mainPanel, res.entrySet().stream().map(e -> e.getKey() + ": " + (e.getValue() == null ? "OK" : e.getValue())).collect(Collectors.joining("\n")), "Check of " + sel, JOptionPane.INFORMATION_MESSAGE);
-            } else if (a == 3 && sel != null) {
-                if (JOptionPane.showConfirmDialog(mainPanel, "Remove host " + sel + "?", "Remove host", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION) RemoteHosts.remove(sel);
-            } else break;
-            list.setListData(RemoteHosts.list().stream().map(RemoteHost::getName).toArray(String[]::new));
-        }
+                res.forEach((k, v) -> print.accept("  " + k + ": " + (v == null ? "OK" : v)));
+                if (res.get("ssh") == null) sync.accept(h, true);
+            });
+        });
+        install.addActionListener(e -> {
+            RemoteHost h = list.getSelectedValue();
+            if (h == null) return;
+            background.accept("installing bacmman on " + h.getName(), () -> sync.accept(h, true));
+        });
+        close.addActionListener(e -> d.dispose());
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        for (JButton b : new JButton[]{add, edit, install, check, remove, close}) buttons.add(b);
+        JPanel content = new JPanel(new BorderLayout(4, 4));
+        content.add(new JScrollPane(list), BorderLayout.NORTH);
+        content.add(buttons, BorderLayout.CENTER);
+        content.add(new JScrollPane(out), BorderLayout.SOUTH);
+        d.setContentPane(content);
+        enable.run();
+        d.pack();
+        d.setLocationRelativeTo(mainPanel);
+        d.setVisible(true);
         focusGained();
     }
 
+    /**
+     * Confirmation from a background thread (shown on the event dispatch thread)
+     */
+    static boolean confirm(Component parent, String message) {
+        boolean[] res = new boolean[1];
+        try {
+            SwingUtilities.invokeAndWait(() -> res[0] = JOptionPane.showConfirmDialog(parent, message, "Remote host", JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION);
+        } catch (Exception e) {
+            return false;
+        }
+        return res[0];
+    }
+
     RemoteHost editHost(RemoteHost h) {
-        JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "bacmman-remote" : h.getWorkDir()),
+        JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "" : h.getWorkDir()),
                 java = new JTextField(h == null ? "java" : h.getJavaCommand()), opts = new JTextField(h == null ? "-Xmx16g" : (h.getJavaOptions() == null ? "" : h.getJavaOptions())), cp = new JTextField(h == null || h.getClasspath() == null ? "" : h.getClasspath(), 30);
+        work.setToolTipText("Directory on the host where datasets and runs are copied, e.g. ~/bacmman-remote or /storage/bacmman-remote (relative paths are relative to the home directory)");
+        cp.setToolTipText("Classpath of a bacmman installation on the host, of the same version as this one, e.g. ~/bacmman-remote/lib/*. Leave empty and use Install bacmman to copy the libraries of this application");
         JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
-        p.add(new JLabel("Name"));
+        p.add(new JLabel("Name *"));
         p.add(name);
-        p.add(new JLabel("ssh destination (alias or user@host)"));
+        p.add(new JLabel("ssh destination (alias or user@host) *"));
         p.add(dest);
-        p.add(new JLabel("Work directory on the host"));
+        p.add(new JLabel("Work directory on the host *"));
         p.add(work);
         p.add(new JLabel("Java command"));
         p.add(java);
         p.add(new JLabel("Java options"));
         p.add(opts);
-        p.add(new JLabel("bacmman classpath on the host (e.g. ~/bacmman/lib/*)"));
+        p.add(new JLabel("bacmman classpath on the host (set by Install bacmman)"));
         p.add(cp);
-        if (JOptionPane.showConfirmDialog(mainPanel, p, h == null ? "Add remote host" : "Edit remote host", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return null;
-        if (name.getText().trim().isEmpty() || dest.getText().trim().isEmpty()) return null;
+        while (true) {
+            if (JOptionPane.showConfirmDialog(mainPanel, p, h == null ? "Add remote host" : "Edit remote host", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return null;
+            List<String> missing = new ArrayList<>();
+            if (name.getText().trim().isEmpty()) missing.add("name");
+            if (dest.getText().trim().isEmpty()) missing.add("ssh destination");
+            if (work.getText().trim().isEmpty()) missing.add("work directory");
+            if (java.getText().trim().isEmpty()) java.setText("java");
+            if (!missing.isEmpty()) {
+                JOptionPane.showMessageDialog(mainPanel, "Required: " + String.join(", ", missing), "Remote host", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            if (h == null && RemoteHosts.get(name.getText().trim()) != null) {
+                JOptionPane.showMessageDialog(mainPanel, "A host named " + name.getText().trim() + " already exists", "Remote host", JOptionPane.WARNING_MESSAGE);
+                continue;
+            }
+            break;
+        }
         if (h != null && !h.getName().equals(name.getText().trim())) RemoteHosts.remove(h.getName());
         return new RemoteHost(name.getText().trim(), dest.getText().trim()).setWorkDir(work.getText().trim()).setJava(java.getText().trim(), opts.getText().trim().isEmpty() ? null : opts.getText().trim(), cp.getText().trim().isEmpty() ? null : cp.getText().trim());
     }

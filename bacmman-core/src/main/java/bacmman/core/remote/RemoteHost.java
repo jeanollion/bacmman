@@ -284,7 +284,7 @@ public class RemoteHost {
         boolean delete;
         final List<String> excludes = new ArrayList<>(), includes = new ArrayList<>();
         boolean tolerateOwnership = true;
-        boolean checksum;
+        boolean checksum, copyLinks;
 
         /** files absent from the source are deleted from the destination */
         public Sync delete(boolean delete) {
@@ -301,6 +301,12 @@ public class RemoteHost {
         /** rsync include patterns (applied before excludes), e.g. to transfer a single file of a directory: include("manifest.json").exclude("*") */
         public Sync include(String... patterns) {
             includes.addAll(Arrays.asList(patterns));
+            return this;
+        }
+
+        /** symbolic links of the source are copied as the files they point to */
+        public Sync copyLinks(boolean copyLinks) {
+            this.copyLinks = copyLinks;
             return this;
         }
 
@@ -323,6 +329,7 @@ public class RemoteHost {
             if (tolerateOwnership) res.addAll(Arrays.asList("--no-owner", "--no-group", "--chmod=u+rw"));
             if (delete) res.add("--delete");
             if (checksum) res.add("--checksum");
+            if (copyLinks) res.add("--copy-links");
             for (String i : includes) res.add("--include=" + i);
             for (String e : excludes) res.add("--exclude=" + e);
             return res;
