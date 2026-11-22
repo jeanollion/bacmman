@@ -271,9 +271,9 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         int gtClass = groundTruth.values().stream().flatMap(Collection::stream).mapToInt(SegmentedObject::getStructureIdx).findAny().orElse(objectClassIdx);
         this.groundTruth.setSelectedClassIdx(gtClass);
         this.objectClass.setSelectedClassIdx(objectClassIdx);
-        Map<Integer, Set<SegmentedObject>> noExclusion = new HashMapGetCreate.HashMapGetCreateRedirected<>(i -> Collections.emptySet());
+        Map<Integer, Set<SegmentedObject>> excludedGT = excludedObjects(groundTruth, gtClass), excludedPred = excludedObjects(prediction, objectClassIdx);
         OverlapMatcher<SegmentedObject> matcher = new OverlapMatcher<>(OverlapMatcher.segmentedObjectOverlap());
-        double absoluteOverlap = useCellSizeProportion.getSelected() ? sizeProportion.getDoubleValue() * ArrayUtil.median(groundTruth.values().stream().flatMap(Collection::stream).mapToDouble(o -> o.getRegion().size()).toArray()) : minOverlap.getDoubleValue();
+        double absoluteOverlap = useCellSizeProportion.getSelected() ? sizeProportion.getDoubleValue() * ArrayUtil.median(groundTruth.values().stream().flatMap(Collection::stream).filter(o -> !excludedGT.get(o.getFrame()).contains(o)).mapToDouble(o -> o.getRegion().size()).toArray()) : minOverlap.getDoubleValue();
         switch (matchingMode.getSelectedEnum()) {
             case OVERLAP_ABSOLUTE:
                 OverlapMatcher.filterLowOverlap(matcher, absoluteOverlap);
@@ -288,7 +288,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                 OverlapMatcher.filterLowOverlapAbsoluteAndProportionSegmentedObject(matcher, minOverlapProp.getDoubleValue(), absoluteOverlap, true);
                 break;
         }
-        ObjectGraph graph = new ObjectGraph(matcher, groundTruth, prediction, noExclusion, noExclusion, false);
+        ObjectGraph graph = new ObjectGraph(matcher, groundTruth, prediction, excludedGT, excludedPred, false);
         boolean tracking = trackingMetrics.getSelected();
         Map<String, Double> res = new LinkedHashMap<>();
         for (String k : new String[]{"GtCount", "PredictionCount", "FalsePositive", "FalseNegative", "OverSegmentation", "UnderSegmentationInter", "UnderSegmentationIntra", "Intersection", "Union"}) res.put(k, 0.);
@@ -296,9 +296,12 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         Set<Integer> frames = new TreeSet<>(groundTruth.keySet());
         frames.addAll(prediction.keySet());
         for (int f : frames) {
-            List<SegmentedObject> G = groundTruth.getOrDefault(f, Collections.emptyList()), P = prediction.getOrDefault(f, Collections.emptyList());
-            res.merge("GtCount", (double) G.size(), Double::sum);
-            res.merge("PredictionCount", (double) P.size(), Double::sum);
+            Set<SegmentedObject> exG = excludedGT.get(f), exP = excludedPred.get(f);
+            // excluded objects (Filter Objects), and objects matching an excluded object, are not counted (as in the measurement)
+            List<SegmentedObject> G = groundTruth.getOrDefault(f, Collections.emptyList()).stream().filter(g -> !exG.contains(g) && graph.getAllMatching(g, true).noneMatch(exP::contains)).collect(Collectors.toList());
+            List<SegmentedObject> P = prediction.getOrDefault(f, Collections.emptyList()).stream().filter(p -> !exP.contains(p) && graph.getAllMatching(p, false).noneMatch(exG::contains)).collect(Collectors.toList());
+            res.merge("GtCount", (double) groundTruth.getOrDefault(f, Collections.emptyList()).stream().filter(g -> !exG.contains(g)).count(), Double::sum);
+            res.merge("PredictionCount", (double) prediction.getOrDefault(f, Collections.emptyList()).stream().filter(p -> !exP.contains(p)).count(), Double::sum);
             for (SegmentedObject g : G) {
                 long n = graph.getAllMatching(g, true).count();
                 if (n == 0) res.merge("FalseNegative", 1., Double::sum);
@@ -311,7 +314,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                 else if (n > 1) res.merge(match.stream().map(SegmentedObject::getTrackHead).distinct().count() > 1 ? "UnderSegmentationInter" : "UnderSegmentationIntra", n - 1., Double::sum);
             }
             double inter = 0, union = 0;
-            for (SegmentedObject g : G) for (SegmentedObject p : graph.getAllMatching(g, true).collect(Collectors.toList())) {
+            for (SegmentedObject g : G) for (SegmentedObject p : graph.getAllMatching(g, true).filter(p -> !exP.contains(p)).collect(Collectors.toList())) {
                 double o = graph.getOverlap(g, p);
                 inter += o;
                 union += g.getRegion().size() + p.getRegion().size() - o;
@@ -335,7 +338,8 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         int[] tol = mitosisFrameTolerance.getArrayInt();
         if (tracking && tol.length > 0) {
             Collection<List<SegmentedObject>> gtTracks = groundTruth.values().stream().flatMap(Collection::stream).sorted(Comparator.comparingInt(SegmentedObject::getFrame))
-                    .collect(Collectors.groupingBy(SegmentedObject::getTrackHead, LinkedHashMap::new, Collectors.toList())).values();
+                    .collect(Collectors.groupingBy(SegmentedObject::getTrackHead, LinkedHashMap::new, Collectors.toList())).values()
+                    .stream().filter(t -> t.stream().noneMatch(o -> excludedGT.get(o.getFrame()).contains(o))).collect(Collectors.toList()); // exclude tracks with at least one excluded object
             res.put("TrackCount", (double) gtTracks.size());
             for (int i : tol) res.put("CompleteTrackCount_" + i, (double) gtTracks.stream().filter(t -> trackMatch(graph, t, i, firstFrame)).count());
         }
@@ -346,7 +350,41 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
      * @return parameters used by {@link #compute} (object matching and tracking metrics)
      */
     public Parameter[] getMatchingParameters() {
-        return new Parameter[]{matchingModeCond, trackingMetricsCond};
+        return new Parameter[]{matchingModeCond, removeObjects, trackingMetricsCond};
+    }
+
+    /**
+     * @param filters filters selecting the objects that are included (e.g. {@link FeatureFilter} on {@link bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact}: objects not in contact with edges), applied to ground truth and predicted objects; replaces the current filters
+     */
+    public SegmentationAndTrackingMetrics setObjectFilters(PostFilterFeature... filters) {
+        removeObjects.removeAll();
+        if (filters.length > 0) removeObjects.add(filters);
+        return this;
+    }
+
+    /**
+     * @return objects (by frame) removed by the filters of {@link #removeObjects}, computed on the population of the objects of each frame (they must have the same parent)
+     */
+    Map<Integer, Set<SegmentedObject>> excludedObjects(Map<Integer, List<SegmentedObject>> objects, int objectClassIdx) {
+        Map<Integer, Set<SegmentedObject>> res = new HashMapGetCreate.HashMapGetCreateRedirected<>(i -> new HashSet<>());
+        if (removeObjects.getActivatedChildCount() == 0) return res;
+        PostFilterSequence filters = new PostFilterSequence("").add(removeObjects.get());
+        objects.forEach((f, objs) -> {
+            if (objs == null || objs.isEmpty()) return;
+            SegmentedObject parent = objs.get(0).getParent();
+            Map<Region, SegmentedObject> dup = new IdentityHashMap<>(); // regions compared by identity
+            List<Region> regions = new ArrayList<>();
+            for (SegmentedObject o : objs) {
+                Region r = o.getRegion().duplicate();
+                dup.put(r, o);
+                regions.add(r);
+            }
+            RegionPopulation pop = filters.filter(new RegionPopulation(regions, parent.getMaskProperties()), objectClassIdx, parent);
+            Set<SegmentedObject> excluded = new HashSet<>(objs);
+            for (Region r : pop.getRegions()) excluded.remove(dup.get(r));
+            res.put(f, excluded);
+        });
+        return res;
     }
 
     public SegmentationAndTrackingMetrics setTrackingMetrics(boolean tracking) {

@@ -369,7 +369,7 @@ public class DiSTNet2DLinkingBenchmark {
             }
             if (withPP) setPostProcessing(pp, true, configuredPP);
             ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setMinRelativeImprovement(Double.parseDouble(System.getProperty("dn.minImprovement", "0.003"))).setLogger(m -> log(v + " " + m));
-            if (System.getProperty("dn.objective", "AOGM").equals("STM")) opt.setTrackingObjective(new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective());
+            if (System.getProperty("dn.objective", "AOGM").equals("STM")) opt.setTrackingObjective(stmObjective(true));
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
             if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
                 setChoice(p, "Object Reward", "PROBABILITY");
@@ -606,15 +606,90 @@ public class DiSTNet2DLinkingBenchmark {
     /**
      * Tracks with the current parameters of {@param p} (segmentation restored), then: tracking time, AOGM (CTC weights, unweighted counts), STM (SegmentationAndTrackingMetrics, unweighted), divisions (curated, result, matched with tolerance 0 and 1 frame)
      */
+    /** dn.edgeContact: objects whose contact with the image edges, normalized by their Feret diameter, is at least this value are not evaluated by STM (negative: no filter) */
+    static double edgeContactThreshold() {
+        return Double.parseDouble(System.getProperty("dn.edgeContact", "0.25"));
+    }
+
+    /** STM objective; with {@param edgeFilter}: objects touching the image edges over {@link #edgeContactThreshold()} of their Feret diameter excluded (ground truth and result) */
+    static bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective stmObjective(boolean edgeFilter) {
+        bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective o = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective();
+        if (edgeFilter && edgeContactThreshold() >= 0) {
+            bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact ec = new bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact().setNormalization(bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact.NORMALIZATION.FERET_DIAMETER);
+            o.setObjectFilters(new bacmman.plugins.plugins.post_filters.FeatureFilter(ec, edgeContactThreshold(), false, true)); // keep contact / feret < threshold
+        }
+        return o;
+    }
+
+    /** curated object with the largest overlap with {@param r}, if it covers at least half of {@param r} */
+    static bacmman.data_structure.Region mainOverlap(bacmman.data_structure.Region r, List<bacmman.data_structure.Region> others) {
+        bacmman.data_structure.Region best = null;
+        double bestO = 0;
+        for (bacmman.data_structure.Region o : others) {
+            double ov = r.getOverlapArea(o);
+            if (ov > bestO) { bestO = ov; best = o; }
+        }
+        return bestO >= 0.5 * r.size() ? best : null;
+    }
+
+    /**
+     * Merges and splits made by tracking, relative to the segmentation (before tracking): a result object containing (more than half of) several segmented objects is a merge, correct if they all belong to the same curated object (largest overlap, more than half of the object) as the result object;
+     * a segmented object containing several result objects is a split, correct if the parts belong to distinct curated objects. Also counted: curated objects segmented in several pieces (over-segmentation), segmented objects containing several curated objects (under-segmentation)
+     * @return correct merges, merges, over-segmented curated objects, correct splits, splits, under-segmented objects
+     */
+    static int[] splitMergeCorrections(List<Map<Integer, List<bacmman.data_structure.Region>>> segmented, List<bacmman.processing.optimization.CuratedSample> samples) {
+        int[] res = new int[6];
+        for (int i = 0; i < samples.size(); ++i) {
+            bacmman.processing.optimization.CuratedSample cs = samples.get(i);
+            for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                List<bacmman.data_structure.Region> G = new ArrayList<>(), S = segmented.get(i).getOrDefault(e.getKey(), Collections.emptyList()), R = new ArrayList<>();
+                e.getValue().forEach(o -> G.add(o.getRegion()));
+                cs.result.getOrDefault(e.getKey(), Collections.emptyList()).forEach(o -> R.add(o.getRegion()));
+                Map<bacmman.data_structure.Region, bacmman.data_structure.Region> sMain = new HashMap<>();
+                for (bacmman.data_structure.Region s : S) sMain.put(s, mainOverlap(s, G));
+                Map<bacmman.data_structure.Region, Integer> pieces = new HashMap<>();
+                sMain.values().stream().filter(Objects::nonNull).forEach(g -> pieces.merge(g, 1, Integer::sum));
+                res[2] += (int) pieces.values().stream().filter(n -> n > 1).count();
+                for (bacmman.data_structure.Region s : S) if (G.stream().filter(g -> s.getOverlapArea(g) >= 0.5 * g.size()).count() > 1) res[5]++;
+                for (bacmman.data_structure.Region r : R) { // merges
+                    List<bacmman.data_structure.Region> inside = new ArrayList<>();
+                    for (bacmman.data_structure.Region s : S) if (r.getOverlapArea(s) >= 0.5 * s.size()) inside.add(s);
+                    if (inside.size() < 2) continue;
+                    res[1]++;
+                    bacmman.data_structure.Region g = mainOverlap(r, G);
+                    if (g != null && inside.stream().allMatch(s -> sMain.get(s) == g)) res[0]++;
+                }
+                for (bacmman.data_structure.Region s : S) { // splits
+                    List<bacmman.data_structure.Region> parts = new ArrayList<>();
+                    for (bacmman.data_structure.Region r : R) if (s.getOverlapArea(r) >= 0.5 * r.size()) parts.add(r);
+                    if (parts.size() < 2) continue;
+                    res[4]++;
+                    List<bacmman.data_structure.Region> mains = new ArrayList<>();
+                    for (bacmman.data_structure.Region r : parts) mains.add(mainOverlap(r, G));
+                    if (mains.stream().allMatch(Objects::nonNull) && new HashSet<>(mains).size() == mains.size()) res[3]++;
+                }
+            }
+        }
+        return res;
+    }
+
     static String evaluate(PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> tracks) {
         ProcessingOptimizer opt = new ProcessingOptimizer(p, oc, tracks);
+        // segmentation before tracking (regions copied: tracking may modify the objects)
+        List<Map<Integer, List<bacmman.data_structure.Region>>> segmented = new ArrayList<>();
+        for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
+            Map<Integer, List<bacmman.data_structure.Region>> byFrame = new HashMap<>();
+            cs.result.forEach((f, l) -> byFrame.put(f, l.stream().map(o -> o.getRegion().duplicate()).collect(java.util.stream.Collectors.toList())));
+            segmented.add(byFrame);
+        }
         opt.evaluateTracking(tracks); // segmentation (from the cache) + tracking, not timed
         long t0 = System.currentTimeMillis();
         ObjectiveScore aogm = opt.evaluateTracking(tracks);
         long time = System.currentTimeMillis() - t0;
         List<bacmman.processing.optimization.CuratedSample> samples = new ArrayList<>();
         for (CuratedTracks.Track t : tracks) samples.add(t.sample(oc));
-        ObjectiveScore stm = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective().evaluate(samples);
+        ObjectiveScore stm = stmObjective(false).evaluate(samples);
+        ObjectiveScore stmEdge = edgeContactThreshold() >= 0 ? stmObjective(true).evaluate(samples) : null;
         bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
         int[] div = new int[5];
         for (int tol = 0; tol <= 1; ++tol) {
@@ -628,6 +703,7 @@ public class DiSTNet2DLinkingBenchmark {
                 div[2 + tol] += r.getMatchedDivisions();
             }
         }
-        return String.format("tracking time %.1fs | AOGM: %s | STM: %s | divisions: curated %d, result %d, matched %d (±1 frame: %d)", time / 1000., aogm, stm, div[0], div[1], div[2], div[3]);
+        int[] sm = splitMergeCorrections(segmented, samples);
+        return String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret: %s |", edgeContactThreshold(), stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3]);
     }
 }
