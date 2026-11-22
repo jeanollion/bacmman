@@ -37,12 +37,22 @@ public class ProcessingSteps {
         if (parentTrack.isEmpty()) return;
         TrackerSegmenterSteps tracker = steps(pipeline);
         parentTrack.forEach(p -> p.setChildren(new ArrayList<>(), objectClassIdx));
+        bacmman.configuration.parameters.TrackPreFilterSequence preFilters = pipeline.getTrackPreFilters(true);
+        // pre-filtered images kept from a previous call with the same pre-filters are reused (pre-filters are often the most expensive part of the segmentation)
+        String key = objectClassIdx + ":" + preFilters.toJSONEntry();
+        SegmentedObject head = parentTrack.get(0);
+        boolean reuse = !preFilters.isEmpty() && key.equals(PRE_FILTERED.get(head)) && parentTrack.stream().allMatch(p -> p.preFilteredImagesS.get(objectClassIdx) != null);
+        PRE_FILTERED.remove(head);
         try {
-            tracker.segment(objectClassIdx, parentTrack, pipeline.getTrackPreFilters(true), pipeline.getPostFilters(), new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+            tracker.segment(objectClassIdx, parentTrack, reuse ? new bacmman.configuration.parameters.TrackPreFilterSequence("Track Pre-Filters") : preFilters, pipeline.getPostFilters(), new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+            if (!flushPreFilteredImages && !preFilters.isEmpty()) PRE_FILTERED.put(head, key);
         } finally {
             if (flushPreFilteredImages) parentTrack.forEach(p -> p.flushImages(false, true));
         }
     }
+
+    /** pre-filters (configuration) of the pre-filtered images currently set to each parent track (key: first parent), when they were not flushed */
+    static final Map<SegmentedObject, String> PRE_FILTERED = Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * Tracking step of the tracker, applied to objects created by {@link #segment} or {@link #restore}: links objects, and may remove some (e.g. object selection)
