@@ -40,6 +40,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     double distanceUnit = 1;
     final List<List<S>> coverGroups = new ArrayList<>();
     ToDoubleFunction<S> rewardScale, objectCostOffset;
+    ToDoubleBiFunction<S, S> linkCostOffset;
 
     /**
      * @param mapper contains all objects of the problem with their regions
@@ -208,6 +209,18 @@ public class LinkingProblem<S extends GraphObject<S>> {
         this.rewardScale = rewardScale;
         this.objectCostOffset = costOffset;
         return this;
+    }
+
+    /**
+     * @param linkCost additional cost of a link from a source object to a later target object (e.g. calibrated evidence of the link), added to the distance cost of the solver. null: 0
+     */
+    public LinkingProblem<S> setLinkCostOffset(ToDoubleBiFunction<S, S> linkCost) {
+        this.linkCostOffset = linkCost;
+        return this;
+    }
+
+    public double getLinkCostOffset(S source, S target) {
+        return linkCostOffset == null ? 0 : linkCostOffset.applyAsDouble(source, target);
     }
 
     public double getRewardScale(S object) {

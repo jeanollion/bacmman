@@ -342,7 +342,7 @@ public class DiSTNet2DLinkingBenchmark {
                 }
                 continue;
             }
-            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, M merges allowed, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
+            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, M merges allowed, L calibrated link evidence, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
             boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
             String flags = (ilp ? v.substring(3) : v.substring(1));
             if (withPP) flags = flags.substring(0, flags.length() - 2);
@@ -357,6 +357,10 @@ public class DiSTNet2DLinkingBenchmark {
                 }
                 if (center) setChoice(pp, "Link Distance", "CENTER");
                 if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true); // merges (e.g. under-segmented objects), cost from the predicted probability of several backward links
+                if (ilp && flags.contains("L")) {
+                    setBool(pp, "Calibrated Link Evidence", true);
+                    set(pp, "Distance Cost", 0);
+                }
                 if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
             }
             if (withPP) setPostProcessing(pp, true, configuredPP);
@@ -367,6 +371,7 @@ public class DiSTNet2DLinkingBenchmark {
                 log(v + " " + opt.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher()));
             }
             if (alternatives && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrateAlternatives", "true"))) calibrateAlternatives(v, opt, p, processedOC, train);
+            if (ilp && flags.contains("L") && tunedBase == null) calibrateLinks(v, opt, p, processedOC, train);
             if (tuned) {
                 List<ParameterSpec> specs = new ArrayList<>();
                 if (ilp) {
@@ -405,6 +410,28 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     /**
+     * Calibration of the link evidence on the training tracks (current segmentation): logistic regression of curated links on candidate links, see {@link bacmman.plugins.plugins.trackers.DiSTNet2D#linkCalibrationData}
+     */
+    static void calibrateLinks(String v, ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
+        List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train);
+        bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
+        double maxDist = ParameterSpec.find(p, "Maximum Linking Distance (FTF)").getDoubleValue();
+        List<double[]> x = new ArrayList<>();
+        List<Integer> y = new ArrayList<>();
+        for (int i = 0; i < train.size(); ++i) for (double[] r : dn.linkCalibrationData(oc, train.get(i).parentTrack, samples.get(i).groundTruth, maxDist)) {
+            x.add(Arrays.copyOf(r, r.length - 1));
+            y.add((int) r[r.length - 1]);
+        }
+        bacmman.processing.optimization.LogisticRegression lr = bacmman.processing.optimization.LogisticRegression.fit(x, y, 1e-3);
+        log(v + " link calibration (features: pointing distance, logit single FW, logit single BW): " + lr);
+        if (lr == null) return;
+        set(p, "Pointing Distance Coefficient", lr.weights[0]);
+        set(p, "Forward Single-Link Coefficient", lr.weights[1]);
+        set(p, "Backward Single-Link Coefficient", lr.weights[2]);
+        set(p, "Link Intercept", lr.weights[3]);
+    }
+
+    /**
      * Pipeline of a variant (see run), without calibration / tuning
      */
     static PluginParameter<ProcessingPipeline> variantPipeline(String v, PluginParameter<ProcessingPipeline> pipeline, Object configuredPP) {
@@ -419,6 +446,10 @@ public class DiSTNet2DLinkingBenchmark {
         }
         if (ilp && flags.contains("C")) setChoice(pp, "Link Distance", "CENTER");
         if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true);
+        if (ilp && flags.contains("L")) {
+            setBool(pp, "Calibrated Link Evidence", true);
+            set(pp, "Distance Cost", 0); // the pointing distance is in the calibrated evidence
+        }
         if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
         if (withPP) setPostProcessing(pp, true, configuredPP);
         return pp;
