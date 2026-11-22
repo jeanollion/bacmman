@@ -332,7 +332,7 @@ Test `…cropx32y256f300` (trained on `New-04_sub10_00`):
 
 Divisions on `…cropx32y256f300` (17 curated): greedy 14, ILP untuned 14, ILP tuned on `New-04` (no division) 0.
 
-### Conclusions (DiSTNet2D)
+### Conclusions of the first iteration (DiSTNet2D)
 
 - **The ILP does not beat DiSTNet2D's greedy matching + post-processing in a meaningful way.** Untuned with calibrated rewards it is marginally better on one test position (−0.5 % AOGM: 5 fewer false nuclei, 12 fewer wrong links) and equal on the other (1,019.5 vs 1,019; tuned greedy 1,016.5). Without object selection it reproduces the greedy result (nuclei and bacteria). The greedy matching is already near the optimum of the linking model built from the same predictions: when the displacement predictions are good, a mutual "translated center falls into the object" test leaves few ambiguities, and the post-processing changes almost nothing (≤ 14 AOGM).
 - **The segmentation limits the score, not the linking**: the oracle is 7.5 % (New-04) / 6 % (crop) below greedy, i.e. a linker could at most save 385 / 62.5 AOGM; 408 / 82 curated nuclei are never segmented (FN × 10 = 80 % / 80 % of the AOGM), and most EA are links of these nuclei. Linking-only errors that are reachable: ED ≈ 150–170 and part of the EA on New-04, ≈ 25 on the crop.
@@ -353,6 +353,53 @@ Divisions on `…cropx32y256f300` (17 curated): greedy 14, ILP untuned 14, ILP t
 Shared lessons: calibrated object rewards (PROBABILITY, missed / false ratio from the AOGM weights) are a safe default; compass search on few curated tracks overfits; the oracle given the segmentation tells whether a linker can help at all and should be computed first.
 
 Next steps for DiSTNet2D: more permissive segmentation (lower *Min Max EDM Threshold* / *EDM Threshold*) with ILP object selection to recover the never-segmented nuclei (the spot case suggests this is where an ILP helps), and segmentation alternatives (split / merge hypotheses from the EDM) in the ILP instead of the SOLVE_SPLIT_MERGE post-processing.
+
+### Second iteration: object states (split / merge), calibrated evidences, STM
+
+What was missing in the first iteration: the ILP could only keep or discard the objects of the segmentation, while the greedy SOLVE_SPLIT_MERGE post-processing changes the segmentation; tuning on one movie and testing on the other did not transfer; only AOGM was reported.
+
+New in the framework:
+- **Object states as exclusive alternatives** (`LinkingProblem.addCoverGroup`, `setObjectCostModifiers`): an object can be absent, present as segmented, split into parts, or merged with a neighbor. A cover group is a minimal region (an atom: a part of a split object, or an unsplit object) with all the objects that contain it; at most one object of each group is kept (exactly one without object selection). Reward scale per object (a merge covers two objects, a part a fraction of one) so that alternatives covering the same region get comparable rewards; cost offset per object (cost of the hypothesis). Components contain whole groups; components with groups are solved with SCIP (CP-SAT fallback). Unit test `ILPLinkerTest.segmentationAlternatives`.
+- **The tracker asks the segmenter** whether a split / merge is possible and its cost (`SegmenterSplitAndMerge`; `EDMCellSegmenter.splitInterfaceValue` / `mergeInterfaceValue`: raw normalized EDM interface value, 1 = inside a cell). DiSTNet2D *Segmentation Alternatives*: after a first linking, hypotheses around objects with a split, merge, track start or end: split of the object by the segmenter, merges with connected objects (objects in contact by the *Contact Criterion* but separated by background: the segmenter is asked to split their union), merges of the objects linked to a split / merge object; plus the **displacement split**: the pixels of an object grouped by the previous object their backward displacement points into (an under-segmented object made of two cells points into two objects; the daughters of a division all point into the mother). Rounds until no hypothesis is chosen.
+- **Calibrated costs** (estimated on the training frames, `QualityCalibration` logistic fit): hypothesis cost = *Alternative Cost* − *Segmenter Cost Weight* × log-odds(correct | interface value) for splits / merges, | fraction of the smallest part for displacement splits; correct = the parts mostly overlap distinct curated objects (split), both objects overlap the same curated object (merge).
+- **Calibrated link evidence** (DiSTNet2D *Calibrated Link Evidence*, `LinkingProblem.setLinkCostOffset`, `LogisticRegression` in core): P(curated link | candidate) logistic in the smallest pointing distance and the logits of the predicted single-link probabilities (forward of the source, backward of the target), fitted on candidate links of the training frames; each link costs −w·log P (never a reward: with log-odds, links became rewards and the solver added divisions and cut objects to collect them: 22 divisions for 11 curated, 17 over-segmentations). It replaces the single-link event costs; no-link / several-links probabilities remain event costs.
+- **Link distance CENTER** (translated center to the center of the other object): no better than MIN here.
+- Benchmark: STM metrics (`SegmentationAndTrackingMetricsObjective`, from the bacmman-ilp checkout), division precision / recall (±0 / 1 frame), tracking time, **frame split** (`CuratedTracks.splitFrames`: first halves of both movies to calibrate / tune, second halves to test), `ORACLE`, `DIFF` and `STMDIFF` diagnostics (links realized by one variant and not the other, per frame for STM).
+- `CompassSearch.setMinRelativeImprovement` (0.3 %): a move must beat the noise level of the evaluation.
+
+Findings (test = second halves of both movies, 7,125 curated nuclei, 11 divisions):
+- **Segmentation first**: *EDM Threshold* 1 → 0 lowers the AOGM of both linkers by 20 % (greedy 2,774 → 2,232; oracle 2,606 → 2,121): objects are larger and match the curated ones (FN 225 → 184). *Min Max EDM*, *Laplacian Threshold*, *Min Object Size* have no effect.
+- **Links**: greedy and ILP realize the same curated links but 3 (`DIFF`). The STM link difference comes from frames where the predicted link multiplicity says "no link" while the displacement points into an object: the greedy matching links (it explicitly overrides the multiplicity), the ILP paid −log P(single) on both sides and ended the tracks. The link calibration shows that, given the pointing distance, the single-link probabilities carry no information (coefficients 0.003 vs −2.0 per pixel of distance): continuations should be decided by the displacement, the multiplicity is useful for events (without its weight, no division is made).
+- **Under-segmentation**: ~9 places where two nuclei are one object for a frame; the displacement split repairs about half (UnderSegmentationInter 9 → 4); the segmenter's EDM split rarely applies (single EDM maximum: 6 / 46 proposed splits correct); there is no over-segmentation to merge in these movies (merge calibration: no positive).
+
+Untuned (calibrations only), test halves:
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC | STM errors | complete tracks | divisions correct / made | tracking time |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| greedy + post-processing (EDM Threshold 0) | 2,232 | 0.9726 | 184 | 15 | 9 | 19 | 195 | 20 | 198 | 168 | 9 / 14 | 2–5 s |
+| ILP, no selection | 2,221 | 0.9728 | 184 | 15 | 8 | 15 | 203 | 6 | 203 | 170 | 9 / 11 | 3–7 s |
+| ILP + alternatives + merges + calibrated links, no selection (ILPANML) | 2,232 | 0.9726 | 186 | 19 | 4 | 24 | 202 | 6 | **195** | **171** | 9 / 10 | 19 s |
+
+Tuned on the first halves (compass search, 40 evaluations, minimal relative improvement 0.3 %), test halves:
+| method | tuning objective | AOGM | STM errors | STM false negative links | complete tracks | divisions correct / made |
+|---|---|---|---|---|---|---|
+| greedy + post-processing | – | 2,232 | 198 | 10 | 168 | 9 / 14 |
+| greedy, tolerance tuned | AOGM / STM | 2,232 / 2,231 | 198 / 198 | 10 / 11 | 168 | 9 / 14 |
+| ILPANML | – (2 runs) | 2,230 / 2,232 | 193 / 195 | 12 / 13 | 172 / 171 | 9 / 10 |
+| ILPANML tuned | AOGM | 2,232 (defaults kept) | 195 | 13 | 171 | 9 / 10 |
+| ILPANML tuned | STM | 2,234 (Track End Cost 0.55 → 3.1) | **193** | **9** | 170 | 9 / 10 |
+| ILPANML tuned + post-processing | AOGM / STM | same as tuned | | | | |
+
+The same configuration differs by ±2 AOGM / STM between runs (time-limited solves of large components): this is the noise level of the comparison.
+
+### Conclusions of the second iteration (DiSTNet2D)
+
+- With object states (split / merge alternatives asked to the segmenter and to the displacement maps, calibrated on curated data) and calibrated link evidence, the ILP **beats greedy matching + post-processing on STM** (193–195 vs 198 errors; under-segmentations 4 vs 9; complete tracks 170–172 vs 168; division precision 9 / 10 vs 9 / 14, same recall) and **ties it on AOGM** (2,230–2,234 vs 2,232, within the noise). The post-processing is not needed after the ILP (no change).
+- The remaining error is the segmentation (184 never-segmented nuclei: 82 % of the AOGM; oracle 2,121): a linker can at most save ~110 AOGM on these movies, and the ILP already saves the reachable link errors (ED 19 → 24 / EC 20 → 6 / EA 195 → 202, NS 9 → 4).
+- Tuning: with a minimal relative improvement, tuned = untuned when the objective is flat (AOGM), and a real gain is found when it is not (STM: higher track end cost). Without it, compass search moved parameters on noise and tuned was worse than untuned.
+- Use of the predicted maps: displacement for links (calibrated pointing distance), for under-segmentation splits (pixel votes); link multiplicity for events only (divisions need it; for continuations it is uninformative given the displacement and, where it says "no link" against the displacement, it breaks tracks); EDM for the segmenter's split / merge interface values and the object quality.
+- Speed: greedy 2–5 s, ILP 3–8 s, ILP with alternatives 8–20 s per evaluation of both test halves (2 rounds of hypotheses + SCIP on components with groups).
+- Object selection is not useful here (98–99 % of the candidates are true; it removes a few small true objects that STM matches) — unlike spots.
+- Next: recover the never-segmented nuclei (more permissive EDM segmentation + selection by track context, or alternatives from the EDM below the segmentation threshold); divisions into 3 (one curated case; Max. Children 2).
 
 ### Preliminary: mother machine, phase contrast (stopped; the user chose the nuclei dataset)
 
