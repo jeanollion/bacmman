@@ -237,6 +237,10 @@ public class DiSTNet2DLinkingBenchmark {
                 log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
                 continue;
             }
+            if (v.equals("MISSED")) { // curated objects matched by no candidate (all frames): distance to the parent border, curated neighbors in contact, cluster of touching curated objects, overlap with candidates; compared with the matched curated objects
+                missed(pipeline, processedOC, all);
+                continue;
+            }
             if (v.startsWith("STMDIFF")) { // STMDIFF:A:B frames where B has more STM false negative links than A; links (object centers) of A absent from B there, and conversely
                 String[] ab = v.split(":");
                 Map<String, Map<Integer, Double>> fnByFrame = new HashMap<>();
@@ -414,7 +418,117 @@ public class DiSTNet2DLinkingBenchmark {
     /**
      * Calibration of the link evidence on the training tracks (current segmentation): logistic regression of curated links on candidate links, see {@link bacmman.plugins.plugins.trackers.DiSTNet2D#linkCalibrationData}
      */
-    static void calibrateLinks(String v, ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
+    static long key(int x, int y) {
+        return ((long) x << 32) ^ (y & 0xffffffffL);
+    }
+
+    static Set<bacmman.data_structure.Voxel> absoluteVoxels(bacmman.data_structure.SegmentedObject o, boolean contour) {
+        bacmman.data_structure.Region r = o.getRegion();
+        Set<bacmman.data_structure.Voxel> vox = contour ? r.getContour() : r.getVoxels();
+        if (r.isAbsoluteLandMark() || o.getParent() == null) return vox;
+        bacmman.image.BoundingBox pb = o.getParent().getBounds();
+        Set<bacmman.data_structure.Voxel> res = new HashSet<>();
+        for (bacmman.data_structure.Voxel v : vox) res.add(new bacmman.data_structure.Voxel(v.x + pb.xMin(), v.y + pb.yMin(), v.z));
+        return res;
+    }
+
+    /** curated objects matched by no candidate: are they at the border, in aggregates of touching nuclei, absorbed by a candidate (under-segmentation)? */
+    static void missed(PluginParameter<ProcessingPipeline> pipeline, int oc, List<CuratedTracks.Track> tracks) {
+        ProcessingOptimizer opt = new ProcessingOptimizer(pipeline, oc, tracks);
+        bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+        int contactDist = Integer.parseInt(System.getProperty("dn.contact", "2")), edgeDist = Integer.parseInt(System.getProperty("dn.edge", "2"));
+        // per group (matched / missed): count, at the border, contacts 0 / 1 / 2 / 3+, cluster size 1 / 2 / 3-4 / 5+, overlap with candidates: none (<10%) / partial / absorbed (>=50% inside a candidate matched by another curated object)
+        String[] groups = {"matched", "missed"};
+        Map<String, double[]> stats = new LinkedHashMap<>();
+        for (String g : groups) stats.put(g, new double[13]);
+        List<Double> sizeMatched = new ArrayList<>(), sizeMissed = new ArrayList<>();
+        List<String> details = new ArrayList<>();
+        for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
+            for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                List<bacmman.data_structure.SegmentedObject> gt = e.getValue(), res = cs.result.getOrDefault(e.getKey(), Collections.emptyList());
+                Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> g2r = new HashMap<>();
+                Map<bacmman.data_structure.SegmentedObject, Integer> rMatches = new HashMap<>();
+                for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> match : m.match(gt, res, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) {
+                    g2r.put(match.groundTruth, match.result);
+                    rMatches.merge(match.result, 1, Integer::sum);
+                }
+                // label maps
+                Map<Long, Integer> gtLabel = new HashMap<>(), resLabel = new HashMap<>();
+                List<Set<bacmman.data_structure.Voxel>> gtVox = new ArrayList<>();
+                for (int i = 0; i < gt.size(); ++i) {
+                    Set<bacmman.data_structure.Voxel> vs = absoluteVoxels(gt.get(i), false);
+                    gtVox.add(vs);
+                    for (bacmman.data_structure.Voxel v : vs) gtLabel.put(key(v.x, v.y), i);
+                }
+                for (int i = 0; i < res.size(); ++i) for (bacmman.data_structure.Voxel v : absoluteVoxels(res.get(i), false)) resLabel.put(key(v.x, v.y), i);
+                // contacts between curated objects, clusters (union-find)
+                int[] uf = new int[gt.size()];
+                for (int i = 0; i < uf.length; ++i) uf[i] = i;
+                java.util.function.IntUnaryOperator find = new java.util.function.IntUnaryOperator() {
+                    public int applyAsInt(int i) { while (uf[i] != i) { uf[i] = uf[uf[i]]; i = uf[i]; } return i; }
+                };
+                List<Set<Integer>> contacts = new ArrayList<>();
+                for (int i = 0; i < gt.size(); ++i) {
+                    Set<Integer> c = new HashSet<>();
+                    for (bacmman.data_structure.Voxel v : absoluteVoxels(gt.get(i), true)) for (int dx = -contactDist; dx <= contactDist; ++dx) for (int dy = -contactDist; dy <= contactDist; ++dy) {
+                        Integer j = gtLabel.get(key(v.x + dx, v.y + dy));
+                        if (j != null && j != i) c.add(j);
+                    }
+                    contacts.add(c);
+                    for (int j : c) uf[find.applyAsInt(i)] = find.applyAsInt(j);
+                }
+                Map<Integer, Integer> clusterSize = new HashMap<>();
+                for (int i = 0; i < gt.size(); ++i) clusterSize.merge(find.applyAsInt(i), 1, Integer::sum);
+                for (int i = 0; i < gt.size(); ++i) {
+                    bacmman.data_structure.SegmentedObject g = gt.get(i);
+                    boolean miss = !g2r.containsKey(g);
+                    double[] s = stats.get(miss ? "missed" : "matched");
+                    s[0]++;
+                    bacmman.image.BoundingBox b = g.getBounds(), pb = g.getParent().getBounds();
+                    if (!g.getRegion().isAbsoluteLandMark()) b = new bacmman.image.SimpleBoundingBox(b).translate(pb);
+                    int border = Math.min(Math.min(b.xMin() - pb.xMin(), pb.xMax() - b.xMax()), Math.min(b.yMin() - pb.yMin(), pb.yMax() - b.yMax()));
+                    if (border <= edgeDist) s[1]++;
+                    int nc = contacts.get(i).size();
+                    s[2 + Math.min(nc, 3)]++;
+                    int cl = clusterSize.get(find.applyAsInt(i));
+                    s[6 + (cl == 1 ? 0 : cl == 2 ? 1 : cl <= 4 ? 2 : 3)]++;
+                    (miss ? sizeMissed : sizeMatched).add((double) gtVox.get(i).size());
+                    if (!miss) continue;
+                    Map<Integer, Integer> ov = new HashMap<>();
+                    for (bacmman.data_structure.Voxel v : gtVox.get(i)) {
+                        Integer r = resLabel.get(key(v.x, v.y));
+                        if (r != null) ov.merge(r, 1, Integer::sum);
+                    }
+                    int best = -1, bestOv = 0;
+                    for (Map.Entry<Integer, Integer> o : ov.entrySet()) if (o.getValue() > bestOv) { best = o.getKey(); bestOv = o.getValue(); }
+                    double frac = bestOv / (double) gtVox.get(i).size();
+                    String state;
+                    if (frac < 0.1) { s[10]++; state = "none"; }
+                    else if (frac >= 0.5 && rMatches.getOrDefault(res.get(best), 0) > 0) { s[12]++; state = "absorbed"; }
+                    else { s[11]++; state = "partial"; }
+                    details.add(String.format("MISSED %s f=%d center=%s size=%d border=%d contacts=%d cluster=%d overlap=%.2f %s", g.getPositionName(), g.getFrame(), g.getRegion().getGeomCenter(false), gtVox.get(i).size(), border, nc, cl, frac, state));
+                }
+            }
+        }
+        if (Boolean.parseBoolean(System.getProperty("dn.missed.details", "true"))) details.forEach(DiSTNet2DLinkingBenchmark::log);
+        for (String g : groups) {
+            double[] s = stats.get(g);
+            double n = Math.max(1, s[0]);
+            log(String.format("MISSED %s: n=%.0f border(<=%dpx)=%.1f%% contacts 0/1/2/3+=%.1f/%.1f/%.1f/%.1f%% cluster 1/2/3-4/5+=%.1f/%.1f/%.1f/%.1f%%%s median size=%.0f",
+                    g, s[0], edgeDist, 100 * s[1] / n, 100 * s[2] / n, 100 * s[3] / n, 100 * s[4] / n, 100 * s[5] / n, 100 * s[6] / n, 100 * s[7] / n, 100 * s[8] / n, 100 * s[9] / n,
+                    g.equals("missed") ? String.format(" overlap none/partial/absorbed=%.0f/%.0f/%.0f", s[10], s[11], s[12]) : "",
+                    median(g.equals("missed") ? sizeMissed : sizeMatched)));
+        }
+    }
+
+    static double median(List<Double> l) {
+        if (l.isEmpty()) return Double.NaN;
+        List<Double> c = new ArrayList<>(l);
+        Collections.sort(c);
+        return c.get(c.size() / 2);
+    }
+
+    static void calibrateLinks(String v,ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
         List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train);
         bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
         double maxDist = ParameterSpec.find(p, "Maximum Linking Distance (FTF)").getDoubleValue();
