@@ -41,6 +41,18 @@
             <version>${bacmman.version}</version>
             <scope>test</scope>
         </dependency>
+        <dependency> <!-- spot classifier DNN: HDF5 dataset writer, PreviousLinks (export), DL engines (inference) -->
+            <groupId>com.github.jeanollion.bacmman</groupId>
+            <artifactId>bacmman-dl</artifactId>
+            <version>${bacmman.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.github.jeanollion.bacmman</groupId>
+            <artifactId>bacmman-tf2</artifactId>
+            <version>${bacmman.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>junit</groupId>
             <artifactId>junit</artifactId>

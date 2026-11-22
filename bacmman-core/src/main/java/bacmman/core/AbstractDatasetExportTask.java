@@ -33,6 +33,13 @@ public abstract class AbstractDatasetExportTask<T extends AbstractDatasetExportT
     }
 
     /**
+     * Sets the output file (for subclasses outside this package)
+     */
+    protected void setOutputFile(String outputFile) {
+        this.outputFile = outputFile;
+    }
+
+    /**
      * @return true if the exported samples are time-lapse sequences
      */
     public boolean isTimelapse() {
