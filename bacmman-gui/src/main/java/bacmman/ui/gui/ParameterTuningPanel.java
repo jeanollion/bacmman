@@ -147,7 +147,7 @@ public class ParameterTuningPanel {
         JButton addSel = new JButton("Add selection…"), addPos = new JButton("Add positions…"), addOther = new JButton("Add from other dataset…"), removeSet = new JButton("Remove");
         addSel.setToolTipText("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>");
         addPos.setToolTipText("Adds positions of the dataset whose objects are all curated");
-        addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>The object class is matched by name; the dataset is read in place (read-only)</html>");
+        addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>Object classes of the other dataset are mapped to those of this dataset, and the curated tracks are extracted<br>(objects, links and images of the curated frames only) to a small dataset in Optimization/training_sets</html>");
         removeSet.setToolTipText("Removes the selected curated data from the list (nothing is deleted)");
         setTable.setToolTipText("<html>Curated data. <em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation).<br><em>Role</em>: TRAIN (parameters are optimized on it), TEST (only evaluated), SPLIT (tracks alternate between optimization and evaluation)</html>");
         addSel.addActionListener(e -> addSelection());
@@ -680,30 +680,109 @@ public class ParameterTuningPanel {
         updateButtons();
     }
 
+    /**
+     * Curated data of another dataset: extracted as a subset dataset with the object classes of this dataset ({@link bacmman.data_structure.SubsetDatasetExtractor}), after the user maps the object classes needed by the processing chain to object classes of the other dataset
+     */
     void addOtherDataset() {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        if (db == null || oc < 0 || db.getDatasetDir() == null) return;
         JFileChooser fc = new JFileChooser();
         fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
         fc.setDialogTitle("Dataset directory (additional curated data)");
         if (fc.showOpenDialog(mainPanel) != JFileChooser.APPROVE_OPTION) return;
         Path dir = fc.getSelectedFile().toPath();
-        MasterDAO<?, ?> other = null;
+        MasterDAO<?, ?> other;
         try {
             other = bacmman.data_structure.MasterDAOFactory.getDAO(dir);
             if (other == null) throw new IOException("not a dataset");
-            List<String> options = new ArrayList<>();
-            options.add("(all positions)");
-            if (other.getSelectionDAO() != null) other.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().forEach(options::add);
-            String s = (String) JOptionPane.showInputDialog(mainPanel, "Curated selection of " + other.getDBName() + " (the object class is matched by name)", "Add curated data from another dataset", JOptionPane.PLAIN_MESSAGE, null, options.toArray(), options.get(0));
-            if (s == null) return;
-            CuratedSetReference ref = s.equals(options.get(0)) ? CuratedSetReference.ofPositions(Collections.emptyList(), CuratedSetReference.ROLE.TRAIN) : CuratedSetReference.ofSelection(s, CuratedSetReference.ROLE.TRAIN);
-            ref.setDataset(dir);
-            setModel.sets.add(ref);
-            setModel.fireTableDataChanged();
-            updateButtons();
         } catch (Exception e) {
             JOptionPane.showMessageDialog(mainPanel, "Could not open dataset " + dir + ": " + e.getMessage());
-        } finally {
-            if (other != null) other.clearCache(true, true, true);
+            return;
+        }
+        Experiment target = db.getExperiment(), source = other.getExperiment();
+        // dialog: selection + object class mapping + name
+        List<Integer> required = bacmman.data_structure.SubsetDatasetExtractor.requiredObjectClasses(target, oc);
+        Map<Integer, Integer> defaults = bacmman.data_structure.SubsetDatasetExtractor.mappingByName(target, source, required);
+        String[] sourceClasses = new String[source.getStructureCount() + 1];
+        sourceClasses[0] = "(none)";
+        for (int i = 0; i < source.getStructureCount(); ++i) sourceClasses[i + 1] = source.getStructure(i).getName();
+        JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
+        List<String> selOptions = new ArrayList<>();
+        selOptions.add("(all positions)");
+        if (other.getSelectionDAO() != null) other.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().forEach(selOptions::add);
+        JComboBox<String> selection = new JComboBox<>(selOptions.toArray(new String[0]));
+        selection.setToolTipText("Curated selection of the other dataset: whole parent tracks, or objects of a class containing the curated objects");
+        p.add(new JLabel("Curated data of " + other.getDBName()));
+        p.add(selection);
+        Map<Integer, JComboBox<String>> combos = new LinkedHashMap<>();
+        for (int t : required) {
+            JComboBox<String> c = new JComboBox<>(sourceClasses);
+            Integer d = defaults.get(t);
+            c.setSelectedIndex(d == null ? 0 : d + 1);
+            c.setToolTipText("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + (t == oc ? " (curated objects)" : " (needed by the processing chain: parent, segmentation parent or referenced by a plugin)"));
+            combos.put(t, c);
+            p.add(new JLabel(target.getStructure(t).getName() + (t == oc ? " (curated)" : "") + " ←"));
+            p.add(c);
+        }
+        JTextField name = new JTextField(OptimizationLibrarySafe.name(other.getDBName()));
+        name.setToolTipText("Name of the extracted training set (sub-folder of Optimization/training_sets of this dataset)");
+        p.add(new JLabel("Training set name"));
+        p.add(name);
+        JComboBox<String> role = new JComboBox<>(new String[]{"TRAIN", "TEST", "SPLIT"});
+        role.setToolTipText("TRAIN: parameters are optimized on it; TEST: only evaluated; SPLIT: tracks alternate between optimization and evaluation");
+        p.add(new JLabel("Role"));
+        p.add(role);
+        Map<Integer, Integer> mapping = new LinkedHashMap<>();
+        while (true) {
+            if (JOptionPane.showConfirmDialog(mainPanel, p, "Extract curated data of another dataset", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) {
+                other.clearCache(true, true, true);
+                return;
+            }
+            mapping.clear();
+            combos.forEach((t, c) -> mapping.put(t, c.getSelectedIndex() == 0 ? null : c.getSelectedIndex() - 1));
+            List<String> errors = new ArrayList<>(bacmman.data_structure.SubsetDatasetExtractor.validate(target, source, mapping));
+            if (name.getText().trim().isEmpty()) errors.add("name is required");
+            Path out = db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(TRAINING_SETS).resolve(OptimizationLibrarySafe.name(name.getText().trim()));
+            if (java.nio.file.Files.exists(out)) errors.add("a training set named " + name.getText().trim() + " already exists");
+            if (errors.isEmpty()) break;
+            JOptionPane.showMessageDialog(mainPanel, String.join("\n", errors), "Extract curated data", JOptionPane.WARNING_MESSAGE);
+        }
+        Path out = db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(TRAINING_SETS).resolve(OptimizationLibrarySafe.name(name.getText().trim()));
+        String sel = selection.getSelectedIndex() == 0 ? null : (String) selection.getSelectedItem();
+        CuratedSetReference.ROLE r = CuratedSetReference.ROLE.valueOf((String) role.getSelectedItem());
+        String daoType = db.getClass().getSimpleName().toLowerCase().contains("mapdb") ? "MapDB" : "ObjectBox";
+        log("extracting curated data of " + other.getDBName() + " to " + out + " …");
+        Thread t = new Thread(() -> {
+            MasterDAO<?, ?> subset = null;
+            try {
+                Selection s = sel == null ? null : other.getSelectionDAO().getSelections().stream().filter(x -> x.getName().equals(sel)).findFirst().orElse(null);
+                subset = bacmman.data_structure.SubsetDatasetExtractor.extract(other, s, Collections.emptyList(), target, mapping, out, daoType, m -> SwingUtilities.invokeLater(() -> log(m)));
+                CuratedSetReference ref = sel == null ? CuratedSetReference.ofPositions(Collections.emptyList(), r) : CuratedSetReference.ofSelection(sel, r);
+                ref.setDataset(out);
+                SwingUtilities.invokeLater(() -> {
+                    setModel.sets.add(ref);
+                    setModel.fireTableDataChanged();
+                    updateButtons();
+                    log("training set extracted: " + out);
+                });
+            } catch (Throwable e) {
+                logger.error("Extraction failed", e);
+                SwingUtilities.invokeLater(() -> log("extraction failed: " + e.getMessage()));
+            } finally {
+                if (subset != null) subset.clearCache(true, true, true);
+                other.clearCache(true, true, true);
+            }
+        }, "TrainingSetExtraction");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static final String TRAINING_SETS = "training_sets";
+
+    static class OptimizationLibrarySafe {
+        static String name(String n) {
+            return n.replaceAll("[\\\\/:*?\"<>|]", "_");
         }
     }
 

@@ -1,0 +1,217 @@
+package bacmman.data_structure;
+
+import bacmman.configuration.experiment.Experiment;
+import bacmman.configuration.experiment.Position;
+import bacmman.configuration.parameters.ContainerParameter;
+import bacmman.configuration.parameters.ObjectClassParameterAbstract;
+import bacmman.configuration.parameters.Parameter;
+import bacmman.data_structure.dao.LocalTIFImageDAO;
+import bacmman.data_structure.dao.MasterDAO;
+import bacmman.data_structure.dao.ObjectDAO;
+import bacmman.image.Image;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
+
+/**
+ * Extracts curated data of a dataset into a small, self-contained dataset (subset) whose object classes are those of a target configuration, e.g. to use curated data of another experiment for the parameter optimization of the current one (or to freeze curated data, or to run an optimization remotely).
+ * <ul>
+ *     <li>the subset has the configuration of the target experiment (object classes, channels, processing chains), so that the processing chain of the target runs on it unchanged</li>
+ *     <li>object classes of the source are mapped to those of the target ({@link #requiredObjectClasses}: curated class, its parents and segmentation parents, classes referenced by the processing chain): class names and indices may differ between datasets. The hierarchy must match: the parent of a mapped source class is the source class mapped to the target parent class</li>
+ *     <li>only the curated tracks are copied: the selected objects, their ancestors and their descendants of mapped classes, with links, in the frames of the selected objects. Regions are copied as stored (contours)</li>
+ *     <li>pre-processed images of these frames are copied for the channels of the mapped classes (channel of a target class ← channel of the mapped source class)</li>
+ *     <li>the curated selection is recreated in the subset (same name)</li>
+ * </ul>
+ */
+public class SubsetDatasetExtractor {
+    static final Logger logger = LoggerFactory.getLogger(SubsetDatasetExtractor.class);
+
+    /**
+     * @return object classes of {@param target} needed to run the processing chain of {@param objectClassIdx}: the class, its parents and segmentation parents, and the classes referenced by parameters of its processing chain (with their parents), in hierarchical order
+     */
+    public static List<Integer> requiredObjectClasses(Experiment target, int objectClassIdx) {
+        Set<Integer> res = new HashSet<>();
+        Deque<Integer> queue = new ArrayDeque<>();
+        queue.add(objectClassIdx);
+        Set<Integer> referenced = new HashSet<>();
+        collectReferencedClasses(target.getStructure(objectClassIdx).getProcessingPipelineParameter(), referenced);
+        queue.addAll(referenced);
+        while (!queue.isEmpty()) {
+            int oc = queue.poll();
+            if (oc < 0 || !res.add(oc)) continue;
+            queue.add(target.experimentStructure.getParentObjectClassIdx(oc));
+            queue.add(target.experimentStructure.getSegmentationParentObjectClassIdx(oc));
+        }
+        int[] order = target.experimentStructure.getStructuresInHierarchicalOrderAsArray();
+        return Arrays.stream(order).filter(res::contains).boxed().collect(Collectors.toList());
+    }
+
+    static void collectReferencedClasses(Parameter p, Set<Integer> res) {
+        if (p instanceof ObjectClassParameterAbstract) for (int i : ((ObjectClassParameterAbstract<?>) p).getSelectedIndices()) if (i >= 0) res.add(i);
+        if (p instanceof ContainerParameter) for (Object c : ((ContainerParameter<?, ?>) p).getChildren()) collectReferencedClasses((Parameter) c, res);
+    }
+
+    /**
+     * Default mapping: source class of the same name, or null
+     */
+    public static Map<Integer, Integer> mappingByName(Experiment target, Experiment source, Collection<Integer> targetClasses) {
+        Map<Integer, Integer> res = new LinkedHashMap<>();
+        for (int t : targetClasses) {
+            int s = source.getStructureIdx(target.getStructure(t).getName());
+            res.put(t, s >= 0 ? s : null);
+        }
+        return res;
+    }
+
+    /**
+     * @return errors of a mapping (missing classes, hierarchy that does not match), empty if valid
+     */
+    public static List<String> validate(Experiment target, Experiment source, Map<Integer, Integer> mapping) {
+        List<String> errors = new ArrayList<>();
+        mapping.forEach((t, s) -> {
+            String tn = target.getStructure(t).getName();
+            if (s == null || s < 0) {
+                errors.add("no source object class for " + tn);
+                return;
+            }
+            int tp = target.experimentStructure.getParentObjectClassIdx(t), sp = source.experimentStructure.getParentObjectClassIdx(s);
+            Integer expected = tp < 0 ? Integer.valueOf(-1) : mapping.get(tp);
+            if (expected == null || expected != sp) errors.add(tn + " ← " + source.getStructure(s).getName() + ": its parent (" + (sp < 0 ? "root" : source.getStructure(sp).getName()) + ") must be the class mapped to " + (tp < 0 ? "root" : target.getStructure(tp).getName()));
+        });
+        if (new HashSet<>(mapping.values()).size() != mapping.size()) errors.add("a source object class is mapped to several target classes");
+        return errors;
+    }
+
+    /**
+     * @param source dataset of the curated data
+     * @param selection curated selection of the source (whole parent tracks, or objects of a class containing the curated objects), or null: all objects of {@param positions}
+     * @param positions positions of the source (used when {@param selection} is null; empty: all positions)
+     * @param target configuration of the subset (e.g. the current experiment): object classes, channels, processing chains
+     * @param mapping target object class → source object class (see {@link #requiredObjectClasses}, {@link #validate})
+     * @param subset directory of the subset dataset (must not exist or be empty)
+     * @param daoType type of the database of the subset (e.g. "ObjectBox")
+     * @return the subset dataset (configuration read-only; the caller closes it)
+     */
+    public static MasterDAO<?, ?> extract(MasterDAO<?, ?> source, Selection selection, Collection<String> positions, Experiment target, Map<Integer, Integer> mapping, Path subset, String daoType, Consumer<String> log) throws Exception {
+        List<String> errors = validate(target, source.getExperiment(), mapping);
+        if (!errors.isEmpty()) throw new IllegalArgumentException("Invalid object class mapping: " + String.join("; ", errors));
+        if (Files.exists(subset)) {
+            try (java.util.stream.Stream<Path> s = Files.list(subset)) {
+                if (s.findAny().isPresent()) throw new IOException("Directory is not empty: " + subset);
+            }
+        }
+        Files.createDirectories(subset);
+        MasterDAO<?, ?> db = MasterDAOFactory.getDAO(subset, daoType);
+        if (db == null) throw new IOException("Could not create dataset in " + subset);
+        db.setConfigurationReadOnly(false);
+        Experiment xp = target.duplicate();
+        xp.clearPositions();
+        xp.setPath(subset);
+        xp.setOutputDirectory(subset.resolve("Output").toString());
+        xp.setOutputImageDirectory(subset.resolve("Output").toString());
+        Collection<String> pos = selection != null ? selection.getAllPositions() : (positions == null || positions.isEmpty() ? Arrays.asList(source.getExperiment().getPositionsAsString()) : positions);
+        for (String p : pos) xp.createPosition(p);
+        db.setExperiment(xp, true);
+        Map<Integer, Integer> channels = new HashMap<>(); // target channel → source channel
+        mapping.forEach((t, s) -> channels.putIfAbsent(xp.getStructure(t).getChannelImage(), source.getExperiment().getStructure(s).getChannelImage()));
+        int[] order = xp.experimentStructure.getStructuresInHierarchicalOrderAsArray();
+        List<Integer> targetClasses = Arrays.stream(order).filter(mapping::containsKey).boxed().collect(Collectors.toList());
+        Selection subsetSelection = selection == null ? null : new Selection(selection.getName(), targetClassOf(mapping, selection.getObjectClassIdx()), db);
+        try {
+            db.lockPositions(pos.toArray(new String[0]));
+            for (String p : pos) {
+                ObjectDAO<?> sdao = source.getDao(p);
+                ObjectDAO<?> tdao = db.getDao(p);
+                // scope: selected objects, their ancestors and descendants
+                List<SegmentedObject> selected = selection == null ? null : selection.getElements(p).stream().collect(Collectors.toList());
+                Set<SegmentedObject> ancestors = new HashSet<>();
+                Set<Integer> frames = new TreeSet<>();
+                if (selected != null) {
+                    for (SegmentedObject o : selected) {
+                        frames.add(o.getFrame());
+                        for (SegmentedObject a = o; a != null; a = a.isRoot() ? null : a.getParent()) ancestors.add(a);
+                    }
+                }
+                List<SegmentedObject> roots = sdao.getRoots().stream().filter(r -> selected == null || frames.contains(r.getFrame())).collect(Collectors.toList());
+                if (selected == null) roots.forEach(r -> frames.add(r.getFrame()));
+                Set<SegmentedObject> selectedSet = selected == null ? null : new HashSet<>(selected);
+                // roots
+                Map<SegmentedObject, SegmentedObject> dup = new HashMap<>();
+                Map<Object, Object> ids = new HashMap<>();
+                for (SegmentedObject r : roots) {
+                    SegmentedObject d = r.duplicate(tdao, null, true, false, false, false);
+                    dup.put(r, d);
+                    ids.put(r.getId(), d.getId());
+                }
+                dup.forEach((s, d) -> d.setLinks(ids, s));
+                tdao.store(dup.values());
+                int count = 0;
+                for (int t : targetClasses) {
+                    int s = mapping.get(t);
+                    List<SegmentedObject> objects = SegmentedObjectUtils.getAllChildrenAsStream(roots.stream(), s)
+                            .filter(o -> selectedSet == null || inScope(o, selectedSet, ancestors))
+                            .collect(Collectors.toList());
+                    Map<SegmentedObject, SegmentedObject> cur = new LinkedHashMap<>();
+                    ids.clear();
+                    for (SegmentedObject o : objects) {
+                        SegmentedObject parent = dup.get(o.getParent());
+                        if (parent == null) continue; // parent out of scope
+                        SegmentedObject d = new SegmentedObject(o.getFrame(), t, o.getIdx(), o.getRegion() == null ? null : o.getRegion().duplicate(), parent); // ID generated for the target class
+                        if (o.attributes != null && !o.attributes.isEmpty()) {
+                            d.attributes = new HashMap<>(o.attributes.size());
+                            SegmentedObjectUtils.deepCopyAttributes(o.attributes, d.attributes);
+                        }
+                        cur.put(o, d);
+                        ids.put(o.getId(), d.getId());
+                    }
+                    cur.forEach((so, d) -> d.setLinks(ids, so));
+                    tdao.store(cur.values());
+                    dup.putAll(cur);
+                    count += cur.size();
+                    if (subsetSelection != null && selection.getObjectClassIdx() == s) subsetSelection.addElements(selected.stream().map(dup::get).filter(Objects::nonNull).collect(Collectors.toList()));
+                }
+                // images of the copied frames
+                Position sp = source.getExperiment().getPosition(p);
+                LocalTIFImageDAO images = new LocalTIFImageDAO(p, xp.getOutputImageDirectory(), c -> false);
+                int nImages = 0;
+                for (int f : frames) {
+                    for (Map.Entry<Integer, Integer> c : channels.entrySet()) {
+                        Image im = sp.getImageDAO().openPreProcessedImage(c.getValue(), f);
+                        if (im == null) throw new IOException("Missing pre-processed image: position " + p + " channel " + c.getValue() + " frame " + f);
+                        images.writePreProcessedImage(im, c.getKey(), f);
+                        ++nImages;
+                    }
+                }
+                log.accept(String.format("position %s: %d frames, %d objects, %d images", p, frames.size(), count + roots.size(), nImages));
+                sdao.clearCache();
+                tdao.clearCache();
+            }
+            if (subsetSelection != null) db.getSelectionDAO().store(subsetSelection);
+            db.storeExperiment();
+        } finally {
+            db.unlockPositions();
+            db.unlockConfiguration();
+        }
+        return db;
+    }
+
+    /**
+     * @return whether {@param o} is in the curated scope: a selected object, an ancestor of one, or a descendant of one
+     */
+    static boolean inScope(SegmentedObject o, Set<SegmentedObject> selected, Set<SegmentedObject> ancestors) {
+        if (ancestors.contains(o)) return true;
+        for (SegmentedObject a = o; a != null; a = a.isRoot() ? null : a.getParent()) if (selected.contains(a)) return true;
+        return false;
+    }
+
+    static int targetClassOf(Map<Integer, Integer> mapping, int sourceClass) {
+        for (Map.Entry<Integer, Integer> e : mapping.entrySet()) if (e.getValue() != null && e.getValue() == sourceClass) return e.getKey();
+        throw new IllegalArgumentException("The object class of the selection must be mapped to an object class of the target");
+    }
+}
