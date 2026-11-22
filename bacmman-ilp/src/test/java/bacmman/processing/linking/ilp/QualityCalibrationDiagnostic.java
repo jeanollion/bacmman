@@ -81,7 +81,8 @@ public class QualityCalibrationDiagnostic {
                                     List<SegmentedObject> gt = s.groundTruth.get(e.getKey());
                                     Set<SegmentedObject> matched = new HashSet<>();
                                     if (gt != null) for (ObjectMatcher.Match<SegmentedObject, SegmentedObject> match : m.match(gt, e.getValue(), SegmentedObject::getRegion, SegmentedObject::getRegion)) matched.add(match.result);
-                                    for (SegmentedObject o : e.getValue()) data.add(new double[]{o.getRegion().getQuality(), matched.contains(o) ? 1 : 0});
+                                    List<SegmentedObject> prev = s.result.get(e.getKey() - 1), next = s.result.get(e.getKey() + 1);
+                                    for (SegmentedObject o : e.getValue()) data.add(new double[]{o.getRegion().getQuality(), matched.contains(o) ? 1 : 0, Math.min(maxQualityNear(o, prev), maxQualityNear(o, next))});
                                 }
                             }
                             return new ObjectiveScore(0);
@@ -93,11 +94,39 @@ public class QualityCalibrationDiagnostic {
                     new ProcessingOptimizer(pp, oc, tracks).setSegmentationObjective(collect).evaluateSegmentation(tracks);
                     log(label, "curated spots: " + curatedCount[0]);
                     report(label, data);
+                    double q50 = -fit(data, false)[0] / fit(data, false)[1];
+                    contextReport(label, data, q50, q50 + 0.5);
                 }
             } finally {
                 db.unlockConfiguration();
                 db.clearCache(false, false, true);
             }
+        }
+    }
+
+    static double contextRadius = Double.parseDouble(System.getProperty("ilp.contextRadius", "5"));
+
+    /** @return maximal quality of the objects of {@param others} whose center is within the context radius (pixels) of the center of {@param o}, -infinity if none */
+    static double maxQualityNear(SegmentedObject o, List<SegmentedObject> others) {
+        if (others == null) return Double.NEGATIVE_INFINITY;
+        bacmman.utils.geom.Point c = o.getRegion().getCenterOrGeomCenter();
+        double res = Double.NEGATIVE_INFINITY;
+        for (SegmentedObject n : others) if (n.getRegion().getCenterOrGeomCenter().distSq(c) <= contextRadius * contextRadius) res = Math.max(res, n.getRegion().getQuality());
+        return res;
+    }
+
+    /** P(curated) by quality bin, for objects between two objects (previous and next frames, within the context radius) whose quality is at least {@param ctxQuality}, and for the others */
+    static void contextReport(String name, List<double[]> data, double ctxQuality, double qMax) {
+        double[] edges = new double[]{0, 1, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 1e9};
+        for (int b = 0; b + 1 < edges.length && edges[b] < qMax; ++b) {
+            int[] n = new int[2], p = new int[2];
+            for (double[] d : data) {
+                if (d[0] < edges[b] || d[0] >= edges[b + 1]) continue;
+                int c = d[2] >= ctxQuality ? 1 : 0;
+                ++n[c];
+                if (d[1] == 1) ++p[c];
+            }
+            log(name, String.format("quality [%.2f; %.2f): between two objects of quality ≥ %.2f: n=%d P(curated)=%.3f | others: n=%d P(curated)=%.3f", edges[b], edges[b + 1], ctxQuality, n[1], n[1] == 0 ? Double.NaN : (double) p[1] / n[1], n[0], n[0] == 0 ? Double.NaN : (double) p[0] / n[0]));
         }
     }
 

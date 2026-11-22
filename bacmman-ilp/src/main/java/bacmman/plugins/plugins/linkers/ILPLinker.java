@@ -45,6 +45,20 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
                 .setSplitAndMerge(allowSplitting.getSelected(), allowMerging.getSelected())
                 .setSplitMergeDistance(splitMergeDistance.getDoubleValue() > 0 ? splitMergeDistance.getDoubleValue() * u : Double.NaN)
                 .setQualityThreshold(qualityThreshold.getDoubleValue());
+        switch (lengthBorder.getSelectedEnum()) {
+            case FRAMES:
+                problem.setTrackLengthBorderInfo(new bacmman.processing.linking.BorderInfo<S>() { // evaluated lazily: objects may be added after configuration
+                    @Override public boolean isStartBorder(S object) {return problem.getBorderInfo().isStartBorder(object);}
+                    @Override public boolean isEndBorder(S object) {return problem.getBorderInfo().isEndBorder(object);}
+                });
+                break;
+            case NONE:
+                problem.setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.none());
+                break;
+            case TRACKER:
+            default:
+                break;
+        }
     }
 
     BoundedNumberParameter distanceWeight = new BoundedNumberParameter("Distance Cost", 3, 1, 0, null).setEmphasized(true).setHint("Cost of a link between successive frames at the maximal linking distance. A link at distance d costs this value × (d / maximal distance)². It is the unit of all other costs");
@@ -65,29 +79,35 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
             "For LOG_ODDS and PROBABILITY, the probability that an object is true is logistic in its quality: log-odds = <em>Quality Slope</em> × (quality - <em>Quality Threshold</em>), the quality threshold being the quality at which an object is as likely true as false. Quality threshold and slope can be estimated on curated data (logistic regression, see the processing optimization)");
     BoundedNumberParameter qualitySlope = new BoundedNumberParameter("Quality Slope", 4, 2, 0, null).setHint("Increase of the log-odds that an object is a true object per unit of quality (calibration of the quality, can be estimated on curated data). E.g. with a slope of 2, an object whose quality is 1 above the quality threshold is e² ≈ 7 times more likely true than false");
     BoundedNumberParameter missedObjectCostRatio = new BoundedNumberParameter("Missed Object Cost Ratio", 3, 1, 0.001, null).setHint("Cost of missing a true object relative to the cost of keeping a false object. An isolated object is kept if P(true) &gt; 1 / (1 + ratio), e.g. 0.5 for a ratio of 1, 0.09 for a ratio of 10 (Cell Tracking Challenge weights)");
+    BoundedNumberParameter contextBonus = new BoundedNumberParameter("Context Bonus", 3, 0, 0, null).setHint("Log-odds added to an object that lies between two high-quality objects (quality at least the quality threshold) that it can be linked to, in the previous and in the next frame: a faint object inside a track is much more likely true than an isolated faint object of the same quality (e.g. ≈ 2.5 on curated spots, i.e. 12 times more likely). 0: no bonus");
     BoundedNumberParameter logOddsWeight = new BoundedNumberParameter("Object Reward Weight", 3, 1, 0, null).setHint("Weight of the object rewards relative to the costs of links and tracks" + UNIT);
     BoundedNumberParameter maxLogOdds = new BoundedNumberParameter("Max. Log-Odds", 3, 5, 0, null).setHint("Rewards are clipped to ± this value × <em>Object Reward Weight</em> (e.g. 5: probabilities between 0.007 and 0.993), so that very bright or very faint objects do not dominate the costs of their tracks");
     ConditionalParameter<ILPCosts.ObjectReward> objectRewardCond = new ConditionalParameter<>(objectReward)
             .setActionParameters(ILPCosts.ObjectReward.QUALITY, selectionReward, qualityWeight)
-            .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, logOddsWeight, maxLogOdds)
-            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, logOddsWeight);
+            .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight, maxLogOdds)
+            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight);
     ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, objectRewardCond);
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
     // track length
     static final String TRACK_DEF = "<br />A track is a sequence of linked objects without split or merge (gaps allowed); its length is counted in frames, gaps included. A track ends at a split or merge, and a new one starts after it";
-    BoundedNumberParameter minTrackLength = new BoundedNumberParameter("Min. Track Length", 0, 0, 0, null).setHint("Hard minimal track length (frames). 0: no limit.<br />Not applied to tracks that start at the first frame of the parent track, or end at its last frame (objects may exist before / after). Only applied if <em>Select Objects</em> is set" + TRACK_DEF);
+    BoundedNumberParameter minTrackLength = new BoundedNumberParameter("Min. Track Length", 0, 0, 0, null).setHint("Hard minimal track length (frames). 0: no limit.<br />Not applied to tracks that start at a start border or end at an end border (objects may exist before / after, see <em>Length Borders</em>). Only applied if <em>Select Objects</em> is set" + TRACK_DEF);
     BoundedNumberParameter maxTrackLength = new BoundedNumberParameter("Max. Track Length", 0, 0, 0, null).setHint("Hard maximal track length (frames). 0: no limit. Applied to all tracks" + TRACK_DEF);
-    public enum LENGTH_DISTRIBUTION {NONE, GAUSSIAN, LOG_NORMAL, GAMMA}
-    EnumChoiceParameter<LENGTH_DISTRIBUTION> lengthDistribution = new EnumChoiceParameter<>("Expected Track Length", LENGTH_DISTRIBUTION.values(), LENGTH_DISTRIBUTION.NONE).setHint("Soft cost on track lengths: a track of length L costs weight × (-log p(L) + log p(most likely length)), where p is the chosen distribution. For instance, with an expected length of 20 frames, a track of 40 frames is likely to be split in two.<br />Tracks that start at the first frame of the parent track, or end at its last frame, are only penalized for being too long<ul><li>GAUSSIAN: symmetric</li><li>LOG_NORMAL, GAMMA: right-skewed (long tracks are less penalized than short ones), e.g. cell-cycle durations</li></ul>" + TRACK_DEF);
+    public enum LENGTH_DISTRIBUTION {NONE, GAUSSIAN, LOG_NORMAL, GAMMA, SPLIT_GAUSSIAN}
+    EnumChoiceParameter<LENGTH_DISTRIBUTION> lengthDistribution = new EnumChoiceParameter<>("Expected Track Length", LENGTH_DISTRIBUTION.values(), LENGTH_DISTRIBUTION.NONE).setHint("Soft cost on track lengths: a track of length L costs weight × (-log p(L) + log p(most likely length)), where p is the chosen distribution. For instance, with an expected length of 20 frames, a track of 40 frames is likely to be split in two.<br />Tracks that start at a start border, or end at an end border, are only penalized for being too long (see <em>Length Borders</em>)<ul><li>GAUSSIAN: symmetric</li><li>SPLIT_GAUSSIAN: gaussian with a different standard deviation below and above the mean: the penalty of short tracks (fragments) and of long tracks (tracks that should be split) are set independently</li><li>LOG_NORMAL, GAMMA: right-skewed (long tracks are less penalized than short ones), e.g. cell-cycle durations</li></ul>" + TRACK_DEF);
     BoundedNumberParameter lengthMean = new BoundedNumberParameter("Mean Length", 1, 20, 1, null).setHint("Mean track length (frames)");
-    BoundedNumberParameter lengthSD = new BoundedNumberParameter("Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation of the track length (frames)");
+    BoundedNumberParameter lengthSD = new BoundedNumberParameter("Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation of the track length (frames). SPLIT_GAUSSIAN: standard deviation above the mean (tracks longer than the mean)");
+    BoundedNumberParameter lengthSDShort = new BoundedNumberParameter("Short-Side Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation below the mean (tracks shorter than the mean), in frames: larger values penalize short tracks less");
     BoundedNumberParameter lengthWeight = new BoundedNumberParameter("Weight", 3, 1, 0, null).setHint("Weight of the track-length cost" + UNIT);
-    BoundedNumberParameter lengthMaxCost = new BoundedNumberParameter("Max. Cost", 3, 10, 0, null).setHint("The track-length cost of a track is capped to this value" + UNIT);
+    BoundedNumberParameter lengthMaxCost = new BoundedNumberParameter("Max. Cost", 3, 10, 0, null).setHint("The track-length cost of a track is capped to this value" + UNIT + " (in units of the start + end costs if <em>Weight Relative to Start / End Costs</em> is set)");
+    BooleanParameter lengthWeightRelative = new BooleanParameter("Weight Relative to Start / End Costs", false).setHint("If set, the weight (and the max. cost) are in units of the start + end costs: the cost is scaled so that a track of twice the most likely length costs weight × (start cost + end cost) more than two tracks of the most likely length. Thus with a weight larger than 1, such a track is split near its middle whatever the start and end costs (e.g. most likely length 20: a track of 40 frames is split in two tracks of about 20 frames), and short tracks are penalized in the same unit.<br />If not set, the weight is in units of the distance cost: high start / end costs can then prevent long tracks from being split");
     ConditionalParameter<LENGTH_DISTRIBUTION> lengthDistributionCond = new ConditionalParameter<>(lengthDistribution)
-            .setActionParameters(LENGTH_DISTRIBUTION.GAUSSIAN, lengthMean, lengthSD, lengthWeight, lengthMaxCost)
-            .setActionParameters(LENGTH_DISTRIBUTION.LOG_NORMAL, lengthMean, lengthSD, lengthWeight, lengthMaxCost)
-            .setActionParameters(LENGTH_DISTRIBUTION.GAMMA, lengthMean, lengthSD, lengthWeight, lengthMaxCost);
-    GroupParameter trackLengthParameters = new GroupParameter("Track Length", minTrackLength, maxTrackLength, lengthDistributionCond).setHint("Constraints and costs on the length of tracks" + TRACK_DEF);
+            .setActionParameters(LENGTH_DISTRIBUTION.GAUSSIAN, lengthMean, lengthSD, lengthWeight, lengthWeightRelative, lengthMaxCost)
+            .setActionParameters(LENGTH_DISTRIBUTION.LOG_NORMAL, lengthMean, lengthSD, lengthWeight, lengthWeightRelative, lengthMaxCost)
+            .setActionParameters(LENGTH_DISTRIBUTION.GAMMA, lengthMean, lengthSD, lengthWeight, lengthWeightRelative, lengthMaxCost)
+            .setActionParameters(LENGTH_DISTRIBUTION.SPLIT_GAUSSIAN, lengthMean, lengthSDShort, lengthSD, lengthWeight, lengthWeightRelative, lengthMaxCost);
+    public enum LENGTH_BORDER {TRACKER, FRAMES, NONE}
+    EnumChoiceParameter<LENGTH_BORDER> lengthBorder = new EnumChoiceParameter<>("Length Borders", LENGTH_BORDER.values(), LENGTH_BORDER.TRACKER).setHint("Where the minimal track length and the expected track length are relaxed: a track that starts at a start border, or ends at an end border, may be longer than observed, so it is not penalized for being too short (only for being too long)<ul><li>TRACKER: borders defined by the tracker (e.g. for spots: the bacterium containing the spot has no previous bacterium (start) / no next bacterium (end), divisions included, or first / last frame), otherwise first and last frames</li><li>FRAMES: first and last frames of the parent track</li><li>NONE: no relaxation (symmetric constraint)</li></ul>");
+    GroupParameter trackLengthParameters = new GroupParameter("Track Length", minTrackLength, maxTrackLength, lengthDistributionCond, lengthBorder).setHint("Constraints and costs on the length of tracks" + TRACK_DEF);
     // track quality rules
     BoundedNumberParameter minHQObjects = new BoundedNumberParameter("Min. High-Quality Objects", 0, 0, 0, null).setHint("Each track must contain at least this number of high-quality objects (quality at least equal to the quality threshold of the tracker). 0: no rule. Only applied if <em>Select Objects</em> is set");
     BooleanParameter useMinMeanQuality = new BooleanParameter("Min. Mean Quality", false).setHint("If set, the mean quality of the objects of each track must be at least the given value. Only applied if <em>Select Objects</em> is set");
@@ -124,6 +144,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         qualityWeight.setValue(c.qualityWeight);
         objectReward.setSelectedEnum(c.objectReward);
         missedObjectCostRatio.setValue(c.missedObjectCostRatio);
+        contextBonus.setValue(c.contextBonus);
         qualitySlope.setValue(c.qualitySlope);
         logOddsWeight.setValue(c.objectProbabilityWeight);
         maxLogOdds.setValue(c.maxLogOdds);
@@ -131,6 +152,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         minTrackLength.setValue(c.minTrackLength);
         maxTrackLength.setValue(c.maxTrackLength);
         lengthWeight.setValue(c.trackLengthWeight);
+        lengthWeightRelative.setSelected(false); // costs hold absolute values
         lengthMaxCost.setValue(c.maxTrackLengthCost);
         if (c.trackLength == null) lengthDistribution.setSelectedEnum(LENGTH_DISTRIBUTION.NONE);
         minHQObjects.setValue(c.minHighQualityObjects);
@@ -159,6 +181,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
             case GAUSSIAN: return TrackLengthDistribution.gaussian(mean, sd, maxL);
             case LOG_NORMAL: return TrackLengthDistribution.logNormal(mean, sd, maxL);
             case GAMMA: return TrackLengthDistribution.gamma(mean, sd, maxL);
+            case SPLIT_GAUSSIAN: return TrackLengthDistribution.splitGaussian(mean, lengthSDShort.getDoubleValue(), sd, maxL);
             case NONE:
             default: return null;
         }
@@ -184,6 +207,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.qualityWeight = qualityWeight.getDoubleValue();
         c.objectReward = objectReward.getSelectedEnum();
         c.missedObjectCostRatio = missedObjectCostRatio.getDoubleValue();
+        c.contextBonus = contextBonus.getDoubleValue();
         c.qualitySlope = qualitySlope.getDoubleValue();
         c.objectProbabilityWeight = logOddsWeight.getDoubleValue();
         c.maxLogOdds = maxLogOdds.getDoubleValue();
@@ -193,6 +217,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.trackLength = getTrackLengthDistribution();
         c.trackLengthWeight = lengthWeight.getDoubleValue();
         c.maxTrackLengthCost = lengthMaxCost.getDoubleValue();
+        if (lengthWeightRelative.getSelected()) c.setTrackLengthWeightRelativeToStartEnd(lengthWeight.getDoubleValue(), lengthMaxCost.getDoubleValue());
         c.minHighQualityObjects = minHQObjects.getIntValue();
         c.minMeanQuality = useMinMeanQuality.getSelected() ? minMeanQuality.getDoubleValue() : Double.NaN;
         c.forbidLowQualityGapExtremities = forbidLQGapExtremities.getSelected();

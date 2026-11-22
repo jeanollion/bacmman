@@ -111,12 +111,13 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         return edgeCost[e] + eventCost(ed.source, true, SINGLE, ed.frameDiff) + eventCost(ed.target, false, SINGLE, ed.frameDiff);
     }
 
+    // borders of track-length rules and costs
     boolean startBorder(int v) {
-        return problem.getBorderInfo().isStartBorder(graph.nodes.get(v));
+        return problem.getTrackLengthBorderInfo().isStartBorder(graph.nodes.get(v));
     }
 
     boolean endBorder(int v) {
-        return problem.getBorderInfo().isEndBorder(graph.nodes.get(v));
+        return problem.getTrackLengthBorderInfo().isEndBorder(graph.nodes.get(v));
     }
 
     boolean hq(int v) {

@@ -60,6 +60,30 @@ public class ILPTrackLevelTest {
     }
 
     @Test
+    public void relativeLengthWeightSplitsLongInteriorTrack() {
+        List<Pt> t = track(0, 10, 49, 1); // interior track of 40 frames (borders at frames 0 and 59)
+        List<Pt> all = new ArrayList<>(t);
+        all.addAll(borders(0, 59));
+        ILPCosts costs = new ILPCosts();
+        costs.startCost = 5;
+        costs.endCost = 5;
+        costs.selectObjects = false;
+        costs.trackLength = TrackLengthDistribution.gaussian(20, 5, 100);
+        // absolute weight 1: splitting costs start + end = 10, more than the length cost of 40 frames (8): not split
+        assertEquals(0, countBreaks(run(problem(all, 1, 0), costs), t));
+        // relative weight > 1: split in two tracks of about 20 frames, whatever the start / end costs
+        costs.setTrackLengthWeightRelativeToStartEnd(1.2, 10);
+        Linker.LinkingResult<Pt> res = run(problem(all, 1, 0), costs);
+        assertEquals(1, countBreaks(res, t));
+        int breakIdx = -1;
+        for (int i = 1; i < t.size(); ++i) if (!t.get(i - 1).equals(res.graph.getPrevious(t.get(i)))) breakIdx = i;
+        assertTrue("split near the middle: " + breakIdx, Math.abs(breakIdx - 20) <= 1);
+        // relative weight < 1: not split
+        costs.setTrackLengthWeightRelativeToStartEnd(0.8, 10);
+        assertEquals(0, countBreaks(run(problem(all, 1, 0), costs), t));
+    }
+
+    @Test
     public void shortInteriorTrack() {
         List<Pt> t = track(0, 10, 19, 1); // interior track of 10 frames
         List<Pt> all = new ArrayList<>(t);
@@ -79,6 +103,38 @@ public class ILPTrackLevelTest {
         costs.selectObjects = false;
         Linker.LinkingResult<Pt> noSel = run(problem(all, 1, 0), costs);
         for (Pt p : t) assertTrue(noSel.isSelected(p));
+    }
+
+    @Test
+    public void trackLengthBorders() {
+        // interior track of 10 frames, min length 15: discarded with the default borders (first / last frames)
+        List<Pt> t = track(0, 10, 19, 1);
+        List<Pt> all = new ArrayList<>(t);
+        all.addAll(borders(0, 59));
+        ILPCosts costs = new ILPCosts();
+        costs.minTrackLength = 15;
+        for (Pt p : t) assertFalse(run(problem(all, 1, 0), costs).isSelected(p));
+        // its first object is at a track-length start border (e.g. the bacterium containing it has no previous bacterium): kept
+        LinkingProblem<Pt> pb = problem(all, 1, 0);
+        pb.setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.or(pb.getBorderInfo(), new bacmman.processing.linking.BorderInfo<Pt>() {
+            public boolean isStartBorder(Pt o) {return o == t.get(0);}
+            public boolean isEndBorder(Pt o) {return false;}
+        }));
+        Linker.LinkingResult<Pt> resB = run(pb, costs);
+        for (Pt p : t) assertTrue(resB.isSelected(p));
+        assertEquals(0, countBreaks(resB, t));
+        // a track at the first frame, with no relaxation (symmetric constraint): discarded
+        List<Pt> tb = track(0, 0, 9, 1);
+        List<Pt> allB = new ArrayList<>(tb);
+        allB.addAll(borders(0, 59));
+        LinkingProblem<Pt> pn = problem(allB, 1, 0).setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.none());
+        for (Pt p : tb) assertFalse(run(pn, costs).isSelected(p));
+        // soft cost: only the too-short part is relaxed at a border
+        costs.minTrackLength = 0;
+        costs.trackLength = TrackLengthDistribution.gaussian(20, 3, 60);
+        assertTrue(ILPSolverTestUtils.cost(costs, 10, false) > 1);
+        assertEquals(0, ILPSolverTestUtils.cost(costs, 10, true), 1e-9);
+        assertTrue(ILPSolverTestUtils.cost(costs, 40, true) > 1);
     }
 
     @Test

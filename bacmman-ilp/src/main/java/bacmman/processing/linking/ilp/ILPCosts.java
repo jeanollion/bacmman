@@ -39,6 +39,8 @@ public class ILPCosts {
     public ObjectReward objectReward = ObjectReward.QUALITY;
     /** cost of a missed true object relative to the cost of a kept false object (LOG_ODDS, PROBABILITY): objects are kept alone if P(true) &gt; 1 / (1 + ratio), before track costs */
     public double missedObjectCostRatio = 1;
+    /** log-odds added to an object that can be linked (successive frames) to a high-quality object (quality ≥ quality threshold) both in the previous and in the next frame (LOG_ODDS, PROBABILITY): such objects are more likely true than isolated objects of the same quality */
+    public double contextBonus = 0;
     /** log-odds per unit of quality (calibration) */
     public double qualitySlope = 1;
     /** cost of one unit of log-odds */
@@ -70,6 +72,23 @@ public class ILPCosts {
     /** a track cannot start with a low-quality object followed by a gap, nor end with a gap followed by a low-quality object */
     public boolean forbidLowQualityGapExtremities = false;
 
+    /**
+     * Sets the weight and the cap of the soft track-length cost in units of the start + end costs, so that the cost applies to long tracks whatever the start / end costs:
+     * the weight is scaled so that a track of twice the most likely length costs {@param relativeWeight} × (start cost + end cost) more than two tracks of the most likely length.
+     * Thus with a relative weight larger than 1, such a track is split near its middle (splitting also removes a link, whose cost makes splitting easier). Requires {@link #trackLength}, start and end costs to be set
+     * @param relativeWeight weight in units of the start + end costs
+     * @param relativeMaxCost cap of the track-length cost of a track, in units of the start + end costs
+     */
+    public ILPCosts setTrackLengthWeightRelativeToStartEnd(double relativeWeight, double relativeMaxCost) {
+        if (trackLength == null) return this;
+        double unit = startCost + endCost;
+        int mode = trackLength.getMode();
+        double splitGain = trackLength.cost(2 * mode) - 2 * trackLength.cost(mode); // cost(mode) = 0
+        trackLengthWeight = unit <= 0 || splitGain <= 0 ? 0 : relativeWeight * unit / splitGain;
+        maxTrackLengthCost = relativeMaxCost * unit;
+        return this;
+    }
+
     public boolean hasTrackLevelTerms() {
         return minTrackLength > 1 || maxTrackLength > 0 || (trackLength != null && trackLengthWeight != 0) || minHighQualityObjects > 0 || !Double.isNaN(minMeanQuality) || forbidLowQualityGapExtremities;
     }
@@ -89,6 +108,7 @@ public class ILPCosts {
         c.qualityWeight = qualityWeight;
         c.objectReward = objectReward;
         c.missedObjectCostRatio = missedObjectCostRatio;
+        c.contextBonus = contextBonus;
         c.qualitySlope = qualitySlope;
         c.objectProbabilityWeight = objectProbabilityWeight;
         c.maxLogOdds = maxLogOdds;

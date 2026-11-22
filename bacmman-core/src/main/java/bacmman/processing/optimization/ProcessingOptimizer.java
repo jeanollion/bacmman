@@ -33,6 +33,9 @@ public class ProcessingOptimizer {
     final Set<ParameterSpec> resegment = new HashSet<>();
     final Map<CuratedTracks.Track, Map<SegmentedObject, List<Region>>> candidates = new HashMap<>();
     String candidatesKey;
+    /** values of segmentation parameters of the reference candidates (see {@link #setReferenceCandidates}) */
+    final Map<ParameterSpec, Double> referenceOverrides = new LinkedHashMap<>();
+    final Map<CuratedTracks.Track, Map<Integer, List<SegmentedObject>>> referenceCandidates = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * @param pipeline processing pipeline of the object class: a copy is optimized
@@ -135,6 +138,7 @@ public class ProcessingOptimizer {
      */
     public List<CompassSearch.Evaluation> optimizeSegmentation(List<ParameterSpec> specs) {
         candidates.clear();
+        referenceCandidates.clear();
         OptimizationContext.start();
         try {
             return search(specs, "segmentation stage", () -> evaluateSegmentation(tracks));
@@ -144,6 +148,31 @@ public class ProcessingOptimizer {
     }
 
     // ---------- linking stage ----------
+
+    /**
+     * Candidate objects attached to the evaluated samples (see {@link CuratedSample#getCandidates()}), which allow tracking objectives to evaluate the tracking step alone (e.g. {@link AOGMObjective} with reference DETECTED) and the selection of objects.
+     * By default, candidates are the objects given to the tracking step. With {@param overrides}, candidates are segmented once (per track, until the segmentation stage is run again) with these values of segmentation-step parameters: e.g. a minimal quality of 0, so that objects removed by the minimal quality count as selection errors of the tracking step
+     */
+    public ProcessingOptimizer setReferenceCandidates(Map<ParameterSpec, Double> overrides) {
+        referenceOverrides.clear();
+        referenceOverrides.putAll(overrides);
+        referenceCandidates.clear();
+        return this;
+    }
+
+    /**
+     * Must be called within a lock on {@param t}. Objects of the track are modified when reference candidates are segmented
+     * @return reference candidates of {@param t} (in scope), null if no reference overrides are set
+     */
+    Map<Integer, List<SegmentedObject>> referenceCandidates(CuratedTracks.Track t, boolean flush) {
+        if (referenceOverrides.isEmpty()) return null;
+        return referenceCandidates.computeIfAbsent(t, tt -> {
+            PluginParameter<ProcessingPipeline> ref = pipeline.duplicate();
+            referenceOverrides.forEach((spec, v) -> spec.resolve(ref).setValue(v));
+            ProcessingSteps.segment(ref.instantiatePlugin(), objectClassIdx, t.parentTrack, flush);
+            return t.result(objectClassIdx);
+        });
+    }
 
     /**
      * Declares linking-stage parameters that change the segmentation step (e.g. a minimal quality applied after segmentation): the tracks are segmented again when their values change
@@ -187,8 +216,11 @@ public class ProcessingOptimizer {
         boolean flush = flushPreFilteredImages();
         return score(tracks, t -> {
             ProcessingPipeline pp = pipeline.instantiatePlugin();
+            Map<Integer, List<SegmentedObject>> ref = referenceCandidates(t, flush);
             ProcessingSteps.segment(pp, objectClassIdx, t.parentTrack, flush);
+            Map<Integer, List<SegmentedObject>> cand = ref != null ? ref : t.result(objectClassIdx);
             ProcessingSteps.track(pp, objectClassIdx, t.parentTrack);
+            return cand;
         });
     }
 
@@ -197,10 +229,14 @@ public class ProcessingOptimizer {
      */
     public ObjectiveScore evaluateTracking(List<CuratedTracks.Track> tracks) {
         ensureCandidates(tracks);
+        boolean flush = flushPreFilteredImages();
         return score(tracks, t -> {
             ProcessingPipeline pp = pipeline.instantiatePlugin();
+            Map<Integer, List<SegmentedObject>> ref = referenceCandidates(t, flush);
             ProcessingSteps.restore(candidates.get(t), objectClassIdx);
+            Map<Integer, List<SegmentedObject>> cand = ref != null ? ref : t.result(objectClassIdx);
             ProcessingSteps.track(pp, objectClassIdx, t.parentTrack);
+            return cand;
         });
     }
 
@@ -252,11 +288,14 @@ public class ProcessingOptimizer {
         }
     }
 
-    ObjectiveScore score(List<CuratedTracks.Track> tracks, Consumer<CuratedTracks.Track> process) {
+    /**
+     * @param process processes a track and returns its candidate objects (see {@link CuratedSample#getCandidates()}), or null
+     */
+    ObjectiveScore score(List<CuratedTracks.Track> tracks, java.util.function.Function<CuratedTracks.Track, Map<Integer, List<SegmentedObject>>> process) {
         List<CuratedSample> samples = tracks.parallelStream().map(t -> {
             synchronized (t) {
-                process.accept(t);
-                return t.sample(objectClassIdx);
+                Map<Integer, List<SegmentedObject>> cand = process.apply(t);
+                return t.sample(objectClassIdx).setCandidates(cand);
             }
         }).collect(Collectors.toList());
         return getTrackingObjective().evaluate(samples);

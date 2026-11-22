@@ -51,6 +51,9 @@ public class QualityCalibration {
      * @param data (quality, 1 if true object else 0)
      */
     public static QualityCalibration fit(List<double[]> data) {
+        List<double[]> finite = new ArrayList<>(data.size());
+        for (double[] d : data) if (Double.isFinite(d[0])) finite.add(d);
+        data = finite;
         int pos = 0;
         for (double[] d : data) if (d[1] == 1) ++pos;
         if (pos == 0 || pos == data.size()) return null;

@@ -1,6 +1,7 @@
 package bacmman.processing.linking;
 
 import bacmman.data_structure.SegmentedObject;
+import bacmman.data_structure.SegmentedObjectEditor;
 
 import java.util.function.Function;
 
@@ -24,25 +25,58 @@ public interface BorderInfo<S> {
     }
 
     /**
-     * Border relative to a parent object class, as in bacmman: an object is a start border if its parent of class {@param borderObjectClassIdx} has no previous object, an end border if it has no next object.
+     * Border relative to a parent object class, as in bacmman: an object is a start border if its parent of class {@param borderObjectClassIdx} has no previous object, an end border if it has no next object (divisions and merges included, see {@link #parentEdges}).
      * @param toSegmentedObject maps a graph object to its segmented object
      * @param borderObjectClassIdx object class of the reference parent (must be a parent of the object class of the objects)
      */
     static <S> BorderInfo<S> parentObjectClass(Function<S, SegmentedObject> toSegmentedObject, int borderObjectClassIdx) {
-        Function<S, SegmentedObject> getParent = s -> {
+        return parentEdges(s -> {
             SegmentedObject o = toSegmentedObject.apply(s);
-            if (o == null) return null;
-            return o.getParent(borderObjectClassIdx);
-        };
+            return o == null ? null : o.getParent(borderObjectClassIdx);
+        });
+    }
+
+    /**
+     * Border defined by edges of a reference parent object (e.g. the bacterium containing a spot): an object is a start border if its reference parent has no previous object, an end border if it has no next object (or if it has no reference parent). Previous / next objects include divisions and merges ({@link SegmentedObjectEditor#getPrevious}, {@link SegmentedObjectEditor#getNext}): a dividing bacterium is not an edge
+     * @param getReferenceParent reference parent of a graph object
+     */
+    static <S> BorderInfo<S> parentEdges(Function<S, SegmentedObject> getReferenceParent) {
         return new BorderInfo<S>() {
             @Override public boolean isStartBorder(S object) {
-                SegmentedObject p = getParent.apply(object);
-                return p == null || p.getPrevious() == null;
+                SegmentedObject p = getReferenceParent.apply(object);
+                return p == null || !SegmentedObjectEditor.getPrevious(p).findAny().isPresent();
             }
             @Override public boolean isEndBorder(S object) {
-                SegmentedObject p = getParent.apply(object);
-                return p == null || p.getNext() == null;
+                SegmentedObject p = getReferenceParent.apply(object);
+                return p == null || !SegmentedObjectEditor.getNext(p).findAny().isPresent();
             }
+        };
+    }
+
+    /**
+     * @return border if the object is a border for at least one of {@param borders}
+     */
+    @SafeVarargs
+    static <S> BorderInfo<S> or(BorderInfo<S>... borders) {
+        return new BorderInfo<S>() {
+            @Override public boolean isStartBorder(S object) {
+                for (BorderInfo<S> b : borders) if (b.isStartBorder(object)) return true;
+                return false;
+            }
+            @Override public boolean isEndBorder(S object) {
+                for (BorderInfo<S> b : borders) if (b.isEndBorder(object)) return true;
+                return false;
+            }
+        };
+    }
+
+    /**
+     * No object is at a border
+     */
+    static <S> BorderInfo<S> none() {
+        return new BorderInfo<S>() {
+            @Override public boolean isStartBorder(S object) {return false;}
+            @Override public boolean isEndBorder(S object) {return false;}
         };
     }
 }

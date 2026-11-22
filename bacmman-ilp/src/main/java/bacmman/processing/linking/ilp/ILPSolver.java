@@ -692,7 +692,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * On a chain, this is a shortest-path problem over (object, age) states, whose linear relaxation is integral.
      */
     void addTrackLengthStates(CpModel model, LinearExprBuilder obj, int[] nodes, List<Integer> edgeIdx, Map<Integer, BoolVar> x, Map<Integer, BoolVar> c, Map<Integer, BoolVar> t) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = problem.getTrackLengthBorderInfo();
         int minF = Integer.MAX_VALUE, maxF = Integer.MIN_VALUE;
         for (int v : nodes) {
             int f = graph.nodes.get(v).getFrame();

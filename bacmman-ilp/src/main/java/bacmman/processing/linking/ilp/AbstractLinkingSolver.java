@@ -46,6 +46,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         edgeCost = new double[graph.edges.size()];
         for (int e = 0; e < edgeCost.length; ++e) edgeCost[e] = edgeCost(graph.edges.get(e));
         nodeCost = new double[graph.nodes.size()];
+        betweenHighQuality = betweenHighQuality();
         for (int v = 0; v < nodeCost.length; ++v) nodeCost[v] = nodeCost(v);
     }
 
@@ -87,10 +88,32 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         return distCost + costs.gapCost * (e.frameDiff - 1);
     }
 
+    final boolean[] betweenHighQuality;
+
+    /**
+     * @return for each object, whether it can be linked (successive frames) to a high-quality object both in the previous and in the next frame; null if not used
+     */
+    boolean[] betweenHighQuality() {
+        if (costs.contextBonus == 0 || ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward) || !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold())) return null;
+        int n = graph.nodes.size();
+        boolean[] hqPrev = new boolean[n], hqNext = new boolean[n], hq = new boolean[n];
+        for (int v = 0; v < n; ++v) hq[v] = problem.getQuality(graph.nodes.get(v)) >= problem.getQualityThreshold();
+        for (CandidateGraph.Edge e : graph.edges) {
+            if (e.frameDiff != 1 || e.eventOnly) continue;
+            if (hq[e.source]) hqPrev[e.target] = true;
+            if (hq[e.target]) hqNext[e.source] = true;
+        }
+        boolean[] res = new boolean[n];
+        for (int v = 0; v < n; ++v) res[v] = hqPrev[v] && hqNext[v];
+        return res;
+    }
+
     double nodeCost(int v) {
         if (!costs.selectObjects) return 0;
         if (!ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward)) {
             double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.qualitySlope * (problem.getQuality(graph.nodes.get(v)) - problem.getQualityThreshold());
+            if (Double.isNaN(logOdds)) logOdds = Double.NEGATIVE_INFINITY; // undefined quality: least likely
+            if (betweenHighQuality != null && betweenHighQuality[v]) logOdds += costs.contextBonus;
             if (ILPCosts.ObjectReward.LOG_ODDS.equals(costs.objectReward)) {
                 double l = logOdds + Math.log(costs.missedObjectCostRatio);
                 return -costs.objectProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, l));
@@ -172,7 +195,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      */
     double solveSingletonValue(int v) {
         S o = graph.nodes.get(v);
-        boolean border = problem.getBorderInfo().isStartBorder(o) || problem.getBorderInfo().isEndBorder(o);
+        boolean border = problem.getTrackLengthBorderInfo().isStartBorder(o) || problem.getTrackLengthBorderInfo().isEndBorder(o);
         double c = nodeCost[v] + appearCost(v) + disappearCost(v) + trackLengthCost(1, border);
         boolean violates = hardRules() && (
                 (costs.minTrackLength > 1 && !border)

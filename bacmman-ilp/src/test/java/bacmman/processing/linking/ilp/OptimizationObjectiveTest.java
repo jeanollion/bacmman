@@ -4,6 +4,7 @@ import bacmman.data_structure.Region;
 import bacmman.data_structure.SegmentedObject;
 import bacmman.image.BlankMask;
 import bacmman.plugins.plugins.optimization.SegmentationAccuracyObjective;
+import bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective;
 import bacmman.plugins.plugins.optimization.SpotDetectionObjective;
 import bacmman.processing.optimization.CuratedSample;
 import bacmman.processing.optimization.ObjectiveScore;
@@ -50,6 +51,20 @@ public class OptimizationObjectiveTest {
         double seg = (1 + 1. / 3 + 1. / 3) / 5;
         assertEquals(seg, s.get("SEG"), 1e-9);
         assertEquals(4. / 5 + (1 - seg), s.value, 1e-9);
+    }
+
+    @Test
+    public void segmentationAndTrackingMetrics() { // segmentation metrics only: under-segmentation and tracking metrics need track heads (objects stored in a DAO)
+        List<SegmentedObject> gt = Arrays.asList(rect(0, 0, 10, 10, 0), rect(20, 0, 10, 10, 0), rect(40, 0, 10, 10, 0), rect(80, 0, 10, 10, 0));
+        List<SegmentedObject> res = Arrays.asList(rect(0, 0, 10, 10, 0), rect(20, 0, 5, 10, 0), rect(25, 0, 5, 10, 0), rect(40, 0, 10, 10, 0), rect(100, 0, 10, 10, 0));
+        ObjectiveScore s = new SegmentationAndTrackingMetricsObjective().setTrackingMetrics(false).evaluate(Collections.singletonList(sample(gt, res)));
+        assertEquals(4, s.get("GtCount"), 0);
+        assertEquals(5, s.get("PredictionCount"), 0);
+        assertEquals(1, s.get("FalseNegative"), 0);
+        assertEquals(1, s.get("FalsePositive"), 0);
+        assertEquals(1, s.get("OverSegmentation"), 0);
+        assertEquals(0, s.get("UnderSegmentationInter") + s.get("UnderSegmentationIntra"), 0);
+        assertEquals(3, s.value, 0);
     }
 
     @Test

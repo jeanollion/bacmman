@@ -420,6 +420,9 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
             if (s != null) mapper.add(o.getRegion(), s);
         });
         bacmman.processing.linking.LinkingProblem<NestedSpot> problem = bacmman.processing.linking.LinkingProblem.ofSpots(mapper).setDistanceUnit(ctx.distanceUnit);
+        // track-length borders: first / last frames, or the bacterium containing the spot (segmentation parent) has no previous / next bacterium (divisions included: a dividing bacterium is not an edge). Set before the configuration of the linker, that may replace them
+        Map<Region, SegmentedObject> bacteria = ctx.mutationMapParentBacteria;
+        problem.setTrackLengthBorderInfo(bacmman.processing.linking.BorderInfo.or(problem.getBorderInfo(), bacmman.processing.linking.BorderInfo.parentEdges(s -> bacteria.get(mapper.getRegion(s)))));
         ctx.linker.configure(problem);
         problem.setSplitAndMerge(allowSplit, allowMerge);
         if (LQSpots) problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), problem.getQualityThreshold());

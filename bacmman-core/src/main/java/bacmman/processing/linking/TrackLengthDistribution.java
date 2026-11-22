@@ -37,6 +37,16 @@ public class TrackLengthDistribution {
     }
 
     /**
+     * Split gaussian: gaussian of standard deviation {@param sdShort} below the mean and {@param sdLong} above it. The two sides of the cost are independent: penalty of short tracks (fragments) and of long tracks (merged tracks)
+     * @param mean most likely length (frames)
+     */
+    public static TrackLengthDistribution splitGaussian(double mean, double sdShort, double sdLong, int maxLength) {
+        double[] p = new double[maxLength + 1];
+        for (int l = 1; l <= maxLength; ++l) p[l] = Math.exp(-0.5 * Math.pow((l - mean) / (l < mean ? sdShort : sdLong), 2));
+        return new TrackLengthDistribution(p);
+    }
+
+    /**
      * Log-normal distribution with given mean and standard deviation (of the length, not of its logarithm): right-skewed, suited to cell-cycle durations
      */
     public static TrackLengthDistribution logNormal(double mean, double sd, int maxLength) {

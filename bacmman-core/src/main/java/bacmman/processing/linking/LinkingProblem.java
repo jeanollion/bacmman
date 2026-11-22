@@ -33,7 +33,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     double minQuality = Double.NEGATIVE_INFINITY;
     double qualityThreshold = Double.NEGATIVE_INFINITY;
     EventProbabilityProvider<S> eventProbabilities;
-    BorderInfo<S> borderInfo;
+    BorderInfo<S> borderInfo, trackLengthBorderInfo;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
     java.util.function.Function<S, double[]> position;
     double searchRadius = Double.NaN;
@@ -147,6 +147,14 @@ public class LinkingProblem<S extends GraphObject<S>> {
 
     public LinkingProblem<S> setBorderInfo(BorderInfo<S> borderInfo) {
         this.borderInfo = borderInfo;
+        return this;
+    }
+
+    /**
+     * @param borderInfo borders used by track-length constraints and costs (a track that starts at a start border, or ends at an end border, is only penalized for being too long). null: same as {@link #getBorderInfo()}
+     */
+    public LinkingProblem<S> setTrackLengthBorderInfo(BorderInfo<S> borderInfo) {
+        this.trackLengthBorderInfo = borderInfo;
         return this;
     }
 
@@ -267,6 +275,13 @@ public class LinkingProblem<S extends GraphObject<S>> {
     /**
      * @return temporal borders. Default: first and last frames of the problem
      */
+    /**
+     * @return borders used by track-length constraints and costs. Default: {@link #getBorderInfo()}
+     */
+    public BorderInfo<S> getTrackLengthBorderInfo() {
+        return trackLengthBorderInfo != null ? trackLengthBorderInfo : getBorderInfo();
+    }
+
     public BorderInfo<S> getBorderInfo() {
         if (borderInfo == null) {
             IntSummaryStatistics frames = mapper.graphObjects().stream().mapToInt(GraphObject::getFrame).summaryStatistics();

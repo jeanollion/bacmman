@@ -140,6 +140,23 @@ public class ILPLinkerTest {
     }
 
     /**
+     * Context bonus: a faint object between two high-quality objects of a track is kept (instead of a link across a gap) only with the bonus
+     */
+    @Test
+    public void contextBonus() {
+        Pt faint = new Pt(2, 0, 0.5); // log-odds -2, P = 0.12: reward 2 × 0.12 - 1 < 0
+        List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0, 2), new Pt(1, 0, 2), faint, new Pt(3, 0, 2), new Pt(4, 0, 2)));
+        ILPCosts c = new ILPCosts();
+        c.objectReward = ILPCosts.ObjectReward.PROBABILITY;
+        c.qualitySlope = 4;
+        assertFalse(run(problem(pts, 1, 1), c).isSelected(faint));
+        c.contextBonus = 3; // log-odds 1, P = 0.73
+        Linker.LinkingResult<Pt> res = run(problem(pts, 1, 1), c);
+        assertTrue(res.isSelected(faint));
+        assertEquals(4, res.graph.edgeCount());
+    }
+
+    /**
      * A low-quality false positive between two frames of a track: with gaps allowed, the global solution skips it if it is far, links through it if close
      */
     @Test
