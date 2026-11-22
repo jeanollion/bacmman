@@ -62,7 +62,7 @@ import java.util.stream.IntStream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider {
+public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.Optimizable {
     public static boolean debug = false;
     ArrayNumberParameter scale = new ArrayNumberParameter("Scale", 0, new BoundedNumberParameter("Scale", 1, 2, 1, 10)).setSorted(true).setHint("Scale (in pixels) for Laplacian transform. <br />Configuration hint: determines the <em>Laplacian</em> image displayed in test mode");
     ArrayNumberParameter gaussScale = new ArrayNumberParameter("Smooth Scale", 0, new BoundedNumberParameter("Scale", 1, 1, 0, 10)).setSorted(true).setHint("Scale (in pixels) for gaussian smooth (for a value lower than 0.5 no gaussian smooth)<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
@@ -618,4 +618,17 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
         this.pv.lap = Arrays.stream(maps).skip(gaussScale.length).toArray(ImageFloat[]::new);
     }
     
+
+    // optimization hints: thresholds without range use the automatic range ([value / 4, value x 4]); the propagation threshold is kept proportional to the seed Laplacian threshold
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        double ratio = laplacianThld.getDoubleValue() != 0 ? propagationThld.getDoubleValue() / laplacianThld.getDoubleValue() : 1;
+        return java.util.Arrays.asList(
+                bacmman.processing.optimization.OptimizationHint.of(laplacianThld),
+                bacmman.processing.optimization.OptimizationHint.of(gaussianThld),
+                bacmman.processing.optimization.OptimizationHint.of(propagationThld).relativeTo(laplacianThld, ratio),
+                bacmman.processing.optimization.OptimizationHint.of(qualityFormula),
+                bacmman.processing.optimization.OptimizationHint.of(minSpotSize).range(1, 50).log(true).selectedByDefault(false)
+        );
+    }
 }

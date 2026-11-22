@@ -19,7 +19,8 @@ import java.util.stream.Collectors;
  *     <li>linking: with the segmentation fixed (segmented once, and restored before each evaluation), linking and object-selection parameters are optimized for a {@link TrackingObjective} (default: AOGM) with respect to the curated objects and links</li>
  * </ol>
  * The optimizer works on a copy of the processing pipeline: the configuration is only changed by {@link #apply}. The user chooses the optimized parameters ({@link ParameterSpec}) and their ranges; other parameters keep their configured values.
- * The tracker of the pipeline must run segmentation and tracking separately ({@link bacmman.plugins.TrackerSegmenterSteps}). Track post-filters are not applied.
+ * Supported pipelines: see {@link ProcessingSteps} (segmentation then tracking, segmentation only, or joint segmentation and tracking: see {@link #optimizeJoint}). Track post-filters are not applied.
+ * The search algorithm is a plugin ({@link ParameterSearch}, default: compass search). The optimization can be cancelled ({@link #cancel}): the best values evaluated so far are kept. Each evaluation is reported to the progress listener ({@link #setProgressListener}).
  */
 public class ProcessingOptimizer {
     final PluginParameter<ProcessingPipeline> pipeline;
@@ -29,6 +30,10 @@ public class ProcessingOptimizer {
     TrackingObjective trackingObjective;
     int maxEvaluations = 60;
     Consumer<String> logger = s -> {};
+    ParameterSearch parameterSearch;
+    Consumer<Progress> progressListener;
+    volatile boolean cancelled;
+    int evaluationCount;
     /** linking-stage parameters whose change requires to segment again */
     final Set<ParameterSpec> resegment = new HashSet<>();
     final Map<CuratedTracks.Track, Map<SegmentedObject, List<Region>>> candidates = new HashMap<>();
@@ -45,7 +50,78 @@ public class ProcessingOptimizer {
         this.pipeline = pipeline.duplicate();
         this.objectClassIdx = objectClassIdx;
         this.tracks = tracks;
-        if (!ProcessingSteps.supported(this.pipeline.instantiatePlugin())) throw new IllegalArgumentException("The tracker of the processing pipeline cannot run segmentation and tracking separately");
+        if (!ProcessingSteps.supported(this.pipeline.instantiatePlugin())) throw new IllegalArgumentException("The segmentation and tracking steps of the processing pipeline cannot be run separately");
+    }
+
+    /**
+     * @return how segmentation and tracking steps of the pipeline are run: e.g. {@link ProcessingSteps.MODE#JOINT}: only {@link #optimizeJoint} is relevant
+     */
+    public ProcessingSteps.MODE getMode() {
+        return ProcessingSteps.getMode(pipeline.instantiatePlugin());
+    }
+
+    /**
+     * Progress of an optimization, reported after each evaluation
+     */
+    public static class Progress {
+        public final String stage;
+        /** number of evaluations since the optimizer was created, number of evaluations of the current stage */
+        public final int evaluation, stageEvaluation;
+        public final ObjectiveScore score;
+        /** best score of the current stage */
+        public final double bestScore;
+        /** values of the optimized parameters (name: value or choice) */
+        public final Map<String, Object> values;
+
+        Progress(String stage, int evaluation, int stageEvaluation, ObjectiveScore score, double bestScore, Map<String, Object> values) {
+            this.stage = stage;
+            this.evaluation = evaluation;
+            this.stageEvaluation = stageEvaluation;
+            this.score = score;
+            this.bestScore = bestScore;
+            this.values = values;
+        }
+
+        @Override
+        public String toString() {
+            return stage + " #" + stageEvaluation + ": " + score + " (best " + bestScore + ") " + values;
+        }
+    }
+
+    /**
+     * @param search search algorithm (default: {@link bacmman.plugins.plugins.optimization.CompassParameterSearch})
+     */
+    public ProcessingOptimizer setParameterSearch(ParameterSearch search) {
+        this.parameterSearch = search;
+        return this;
+    }
+
+    public ParameterSearch getParameterSearch() {
+        if (parameterSearch == null) parameterSearch = new bacmman.plugins.plugins.optimization.CompassParameterSearch();
+        return parameterSearch;
+    }
+
+    public ProcessingOptimizer setProgressListener(Consumer<Progress> listener) {
+        this.progressListener = listener;
+        return this;
+    }
+
+    /**
+     * Cancels the running optimization: the current evaluation finishes, and the best values evaluated so far are set
+     */
+    public void cancel() {
+        cancelled = true;
+    }
+
+    public boolean isCancelled() {
+        return cancelled;
+    }
+
+    /**
+     * Allows a cancelled optimizer to run again (e.g. continuous optimization)
+     */
+    public void resetCancel() {
+        cancelled = false;
     }
 
     /**
@@ -94,6 +170,10 @@ public class ProcessingOptimizer {
         if (pp instanceof ProcessingPipelineWithTracking) {
             Tracker t = ((ProcessingPipelineWithTracking<?, ?>) pp).getTracker();
             if (t instanceof OptimizationObjectiveProvider) return (OptimizationObjectiveProvider) t;
+        }
+        if (pp instanceof bacmman.plugins.plugins.processing_pipeline.ProcessingPipelineWithSegmenter) {
+            Segmenter seg = ((bacmman.plugins.plugins.processing_pipeline.ProcessingPipelineWithSegmenter) pp).getSegmenter();
+            if (seg instanceof OptimizationObjectiveProvider) return (OptimizationObjectiveProvider) seg;
         }
         return null;
     }
@@ -315,17 +395,52 @@ public class ProcessingOptimizer {
     }
 
     /**
+     * Optimizes {@param specs} with segmentation and tracking run together at each evaluation, scored by the tracking objective. Required when the tracker segments and tracks jointly ({@link ProcessingSteps.MODE#JOINT}); can also be used to optimize segmentation parameters for the tracking result. Best values are set in the optimized pipeline.
+     * @return evaluation history (the last one is the best)
+     */
+    public List<CompassSearch.Evaluation> optimizeJoint(List<ParameterSpec> specs) {
+        clearCandidatesForJoint();
+        OptimizationContext.start();
+        try {
+            return search(specs, "joint stage", () -> evaluatePipeline(tracks));
+        } finally {
+            OptimizationContext.stop();
+        }
+    }
+
+    void clearCandidatesForJoint() {
+        candidates.clear();
+        referenceCandidates.clear();
+    }
+
+    /**
      * Search over optimized specifications: each combination of choices (choice specifications that are active given previous choices) is explored, and numerical specifications active for this combination are optimized by compass search (at most maxEvaluations evaluations per combination). The best combination and values are set in the optimized pipeline.
      * @param objective evaluation of the current parameters (minimized)
      */
     List<CompassSearch.Evaluation> search(List<ParameterSpec> specs, String stage, java.util.function.Supplier<ObjectiveScore> objective) {
         List<ParameterSpec> opt = specs.stream().filter(ParameterSpec::isOptimized).collect(Collectors.toList());
         List<ParameterSpec> derived = specs.stream().filter(ParameterSpec::isDerived).collect(Collectors.toList());
+        optimizedSpecs.clear(); // only parameters of the current stage (see flushPreFilteredImages)
         optimizedSpecs.addAll(derived);
         java.util.function.Supplier<ObjectiveScore> obj = objective;
+        int[] stageCount = new int[1];
+        double[] stageBest = new double[]{Double.POSITIVE_INFINITY};
         objective = () -> {
+            if (cancelled) throw new OptimizationCancelledException();
             derived.forEach(d -> d.applyDerived(pipeline));
-            return obj.get();
+            ObjectiveScore r = obj.get();
+            ++evaluationCount;
+            ++stageCount[0];
+            if (r.value < stageBest[0]) stageBest[0] = r.value;
+            if (progressListener != null) {
+                Map<String, Object> values = new LinkedHashMap<>();
+                for (ParameterSpec s : opt) {
+                    if (!s.isActive(pipeline)) continue;
+                    values.put(s.getName(), s.isChoice(pipeline) ? s.resolveChoice(pipeline).getSelectedItem() : (Object) s.resolve(pipeline).getDoubleValue());
+                }
+                progressListener.accept(new Progress(stage, evaluationCount, stageCount[0], r, stageBest[0], values));
+            }
+            return r;
         };
         optimizedSpecs.addAll(opt);
         // initial values of numerical parameters (restored at the start of each combination)
@@ -334,7 +449,11 @@ public class ProcessingOptimizer {
         List<CompassSearch.Evaluation> history = new ArrayList<>();
         Map<ParameterSpec, Object> best = new LinkedHashMap<>();
         double[] bestScore = new double[]{Double.POSITIVE_INFINITY};
-        explore(opt, 0, new LinkedHashMap<>(), initial, stage, objective, history, best, bestScore);
+        try {
+            explore(opt, 0, new LinkedHashMap<>(), initial, stage, objective, history, best, bestScore);
+        } catch (OptimizationCancelledException e) {
+            logger.accept(stage + ": cancelled after " + stageCount[0] + " evaluations");
+        }
         // restore best
         best.forEach((s, v) -> {
             if (v instanceof String) s.resolveChoice(pipeline).setSelectedItem((String) v);
@@ -346,6 +465,7 @@ public class ProcessingOptimizer {
     }
 
     void explore(List<ParameterSpec> specs, int from, Map<ParameterSpec, String> choices, Map<ParameterSpec, Double> initial, String stage, java.util.function.Supplier<ObjectiveScore> objective, List<CompassSearch.Evaluation> history, Map<ParameterSpec, Object> best, double[] bestScore) {
+        if (cancelled) throw new OptimizationCancelledException();
         for (int i = from; i < specs.size(); ++i) {
             ParameterSpec s = specs.get(i);
             if (s.isActive(pipeline) && s.isChoice(pipeline)) {
@@ -363,6 +483,7 @@ public class ProcessingOptimizer {
         for (ParameterSpec s : numeric) if (initial.containsKey(s)) s.resolve(pipeline).setValue(initial.get(s));
         String prefix = stage + (choices.isEmpty() ? "" : " " + describe(new LinkedHashMap<>(choices)));
         double score;
+        OptimizationCancelledException cancel = null;
         if (numeric.isEmpty()) {
             ObjectiveScore r = objective.get();
             score = r.value;
@@ -370,14 +491,27 @@ public class ProcessingOptimizer {
             history.add(new CompassSearch.Evaluation(new double[0], score));
         } else {
             List<TunableParameter> params = numeric.stream().map(s -> s.tunable(pipeline)).collect(Collectors.toList());
-            List<CompassSearch.Evaluation> h = new CompassSearch(params).setMaxEvaluations(maxEvaluations).setLogger(m -> logger.accept(prefix + ": " + m)).minimize(p -> {
-                ObjectiveScore r = objective.get();
-                logger.accept(prefix + ": " + p + " -> " + r);
-                return r.value;
-            });
+            List<CompassSearch.Evaluation> leaf = new ArrayList<>(); // evaluations of this leaf, kept if the search is cancelled
+            List<CompassSearch.Evaluation> h;
+            try {
+                h = getParameterSearch().minimize(params, p -> {
+                    ObjectiveScore r = objective.get();
+                    logger.accept(prefix + ": " + p + " -> " + r);
+                    leaf.add(new CompassSearch.Evaluation(p.stream().mapToDouble(TunableParameter::get).toArray(), r.value));
+                    return r.value;
+                }, maxEvaluations, m -> logger.accept(prefix + ": " + m));
+            } catch (OptimizationCancelledException e) {
+                cancel = e;
+                h = new ArrayList<>(leaf);
+                CompassSearch.Evaluation b = leaf.stream().min(Comparator.comparingDouble(ev -> ev.score)).orElse(null);
+                if (b != null) {
+                    for (int i = 0; i < params.size(); ++i) params.get(i).set(b.values[i]);
+                    h.add(b);
+                }
+            }
             history.addAll(h);
-            score = h.get(h.size() - 1).score; // compass search sets the best values
-            warnings(params, h).forEach(w -> logger.accept(prefix + ": warning: " + w));
+            score = h.isEmpty() ? Double.POSITIVE_INFINITY : h.get(h.size() - 1).score; // the search sets the best values
+            if (cancel == null) warnings(params, h).forEach(w -> logger.accept(prefix + ": warning: " + w));
         }
         if (score < bestScore[0]) {
             bestScore[0] = score;
@@ -385,6 +519,7 @@ public class ProcessingOptimizer {
             best.putAll(choices);
             for (ParameterSpec s : numeric) best.put(s, s.resolve(pipeline).getDoubleValue());
         }
+        if (cancel != null) throw cancel;
     }
 
     /**
@@ -431,15 +566,25 @@ public class ProcessingOptimizer {
     final Set<ParameterSpec> optimizedSpecs = new HashSet<>();
 
     /**
-     * Pre-filtered images are kept between evaluations unless optimized parameters lie outside the tracker (e.g. pre-filters)
+     * Pre-filtered images are kept between evaluations unless optimized parameters of the current stage are parameters of the pre-filters.
+     * Pre-filtered images can also be cached on disk for all pre-filter configurations (see {@link PreFilterCache}, {@link #setPreFilterCache})
      */
     boolean flushPreFilteredImages() {
-        ProcessingPipeline pp = pipeline.instantiatePlugin();
-        if (!(pp instanceof bacmman.plugins.ProcessingPipelineWithTracking)) return true;
-        String trackerName = null;
-        for (bacmman.configuration.parameters.Parameter c : pipeline.getChildren()) if (c instanceof PluginParameter && bacmman.plugins.Tracker.class.isAssignableFrom(((PluginParameter<?>) c).getPluginType())) trackerName = c.getName();
-        if (trackerName == null) return true;
-        for (ParameterSpec s : optimizedSpecs) if (!s.getPath().get(0).equals(trackerName)) return true;
+        Set<String> preFilterNames = new HashSet<>();
+        for (bacmman.configuration.parameters.Parameter c : pipeline.getChildren()) if (c instanceof bacmman.configuration.parameters.PreFilterSequence || c instanceof bacmman.configuration.parameters.TrackPreFilterSequence) preFilterNames.add(c.getName());
+        for (ParameterSpec s : optimizedSpecs) if (preFilterNames.contains(s.getPath().get(0))) return true;
         return false;
+    }
+
+    /**
+     * Pre-filtered images of the curated tracks of this optimizer are cached on disk by {@param cache} (it must be closed by the caller when the optimization ends)
+     */
+    public ProcessingOptimizer setPreFilterCache(PreFilterCache cache) {
+        if (cache != null) cache.register(tracks);
+        return this;
+    }
+
+    public List<CuratedTracks.Track> getTracks() {
+        return tracks;
     }
 }

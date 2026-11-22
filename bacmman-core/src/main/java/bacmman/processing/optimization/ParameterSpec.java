@@ -31,6 +31,22 @@ public class ParameterSpec {
     /**
      * @param path names of the parameters from a child of the root to the parameter (included)
      */
+    /** path element of a parameter without name (e.g. element of a list such as a filter sequence): index in its parent, e.g. "#0" */
+    public static final String INDEX_PREFIX = "#";
+
+    /**
+     * @return path element of {@param p}: its name, or its index in its parent if it has no name (see {@link #INDEX_PREFIX})
+     */
+    public static String pathElement(Parameter p) {
+        if (p.getName() != null) return p.getName();
+        Object parent = p.getParent();
+        if (parent instanceof ContainerParameter) {
+            List<?> children = ((ContainerParameter<?, ?>) parent).getChildren();
+            for (int i = 0; i < children.size(); ++i) if (children.get(i) == p) return INDEX_PREFIX + i;
+        }
+        return INDEX_PREFIX + "?";
+    }
+
     public ParameterSpec(List<String> path) {
         if (path.isEmpty()) throw new IllegalArgumentException("empty path");
         this.path = new ArrayList<>(path);
@@ -46,7 +62,7 @@ public class ParameterSpec {
         List<String> path = new ArrayList<>();
         Parameter p = parameter;
         while (p != null && p != root) {
-            path.add(p.getName());
+            path.add(pathElement(p));
             p = (Parameter) p.getParent();
         }
         if (p == null) throw new IllegalArgumentException("Parameter " + parameter.getName() + " is not in the configuration tree");
@@ -64,10 +80,19 @@ public class ParameterSpec {
         for (String n : path) {
             if (!(cur instanceof ContainerParameter)) return null;
             Parameter next = null;
-            for (Object c : ((ContainerParameter<?, ?>) cur).getChildren()) {
-                if (((Parameter) c).getName().equals(n)) {
-                    next = (Parameter) c;
-                    break;
+            List<?> children = ((ContainerParameter<?, ?>) cur).getChildren();
+            if (n.startsWith(INDEX_PREFIX)) { // element without name of a list (e.g. a filter of a filter sequence): identified by its index
+                try {
+                    int idx = Integer.parseInt(n.substring(INDEX_PREFIX.length()));
+                    if (idx >= 0 && idx < children.size() && ((Parameter) children.get(idx)).getName() == null) next = (Parameter) children.get(idx);
+                } catch (NumberFormatException e) { }
+            }
+            if (next == null) {
+                for (Object c : children) {
+                    if (n.equals(((Parameter) c).getName())) {
+                        next = (Parameter) c;
+                        break;
+                    }
                 }
             }
             if (next == null) return null;

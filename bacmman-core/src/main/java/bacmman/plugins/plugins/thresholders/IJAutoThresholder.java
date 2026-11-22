@@ -44,7 +44,7 @@ import java.util.Arrays;
  *
  * @author Jean Ollion
  */
-public class IJAutoThresholder implements SimpleThresholder, ThresholderHisto, HintSimple {
+public class IJAutoThresholder implements SimpleThresholder, ThresholderHisto, HintSimple, bacmman.plugins.Optimizable {
     ChoiceParameter method = new ChoiceParameter("Method", AutoThresholder.getMethods(), AutoThresholder.Method.Otsu.toString(), false).setEmphasized(true);
     
     public IJAutoThresholder setMethod(AutoThresholder.Method method) {
@@ -178,5 +178,10 @@ public class IJAutoThresholder implements SimpleThresholder, ThresholderHisto, H
     @Override
     public String getSimpleHintText() {
         return "ImageJ's Histogram thresholding methods<br />See: <a href='https://imagej.net/Auto_Threshold'>https://imagej.net/Auto_Threshold</a>";
+    }
+
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(method).selectedByDefault(false));
     }
 }

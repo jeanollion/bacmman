@@ -50,7 +50,7 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded {
+public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationObjectiveProvider {
     public static boolean debug = false;
     public final static Logger logger = LoggerFactory.getLogger(SpotSegmenterRS.class);
     // scales
@@ -500,5 +500,27 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     @Override
     public void setMultiThread(boolean parallel) {
         this.parallel = parallel;
+    }
+
+    // optimization hints: thresholds are given by the thresholder plugins (e.g. sigma factors of BackgroundThresholder)
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Arrays.asList(
+                bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4),
+                bacmman.processing.optimization.OptimizationHint.of(typicalSigma).range(1, 4),
+                bacmman.processing.optimization.OptimizationHint.of(minOverlap).selectedByDefault(false),
+                bacmman.processing.optimization.OptimizationHint.of(quality),
+                bacmman.processing.optimization.OptimizationHint.of(localMaxMode).selectedByDefault(false)
+        );
+    }
+
+    @Override
+    public bacmman.plugins.SegmentationObjective getSegmentationObjective() {
+        return new bacmman.plugins.plugins.optimization.SpotDetectionObjective();
+    }
+
+    @Override
+    public bacmman.plugins.TrackingObjective getTrackingObjective() {
+        return new bacmman.plugins.plugins.optimization.AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false);
     }
 }

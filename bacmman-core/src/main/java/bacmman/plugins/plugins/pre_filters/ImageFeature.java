@@ -38,7 +38,7 @@ import java.util.function.Function;
  *
  * @author Jean Ollion
  */
-public class ImageFeature implements PreFilter, Transformation.Filter, Hint {
+public class ImageFeature implements PreFilter, Transformation.Filter, Hint, bacmman.plugins.Optimizable {
 
     @Override
     public String getHintText() {
@@ -160,4 +160,9 @@ public class ImageFeature implements PreFilter, Transformation.Filter, Hint {
         return new Parameter[]{cond, applySliceBySlice};
     }
     
+
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(scale.getScaleXYParameter()).range(0.5, 8).log(true).selectedByDefault(false));
+    }
 }

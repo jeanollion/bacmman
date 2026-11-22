@@ -8,7 +8,7 @@ import bacmman.image.*;
 import bacmman.plugins.SimpleThresholder;
 import bacmman.plugins.ThresholderHisto;
 
-public class Percentile implements SimpleThresholder, ThresholderHisto {
+public class Percentile implements SimpleThresholder, ThresholderHisto, bacmman.plugins.Optimizable {
     BoundedNumberParameter percentile = new BoundedNumberParameter("Percentile", 5, 95, 0, 100).setEmphasized(true).setHint("Returns a percentile of the intensity distribution. <br />For instance 95 corresponds to the value of the 5% brightest pixels");
     HistogramBinningParameter binning = new HistogramBinningParameter();
 
@@ -39,5 +39,10 @@ public class Percentile implements SimpleThresholder, ThresholderHisto {
         Histogram histo = HistogramFactory.getHistogram(()->mask==null ? input.stream(): input.stream(mask, true), getHistogramBinning().getMethod());
         histo.removeSaturatingValue(4, true);
         return runThresholderHisto(histo);
+    }
+
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(percentile)); // range: bounds [0, 100]
     }
 }
