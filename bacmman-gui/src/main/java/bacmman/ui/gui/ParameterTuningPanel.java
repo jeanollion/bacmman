@@ -49,7 +49,6 @@ public class ParameterTuningPanel {
     final Map<OptimizationHint.STAGE, StageParameters> stageParameters = new EnumMap<>(OptimizationHint.STAGE.class);
     final JComboBox<String> stageChoice = new JComboBox<>();
     static final String STAGE_SEG = "Segmentation stage", STAGE_TRACK = "Tracking stage", STAGE_BOTH = "Segmentation then tracking", STAGE_JOINT = "Joint segmentation and tracking";
-    final JEditorPane hint = new JEditorPane("text/html", "");
     final JComboBox<String> executor = new JComboBox<>(new String[]{LOCAL});
     BooleanParameter cache = cacheParameter(true);
     GroupParameter settingsRoot;
@@ -97,11 +96,13 @@ public class ParameterTuningPanel {
     public ParameterTuningPanel() {
         JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
         top.add(new JLabel("Object class:"));
+        objectClass.setToolTipText("Object class whose processing parameters are optimized");
         top.add(objectClass);
         top.add(new JLabel("Execution:"));
         executor.setToolTipText("Local: background thread of this application. A remote host (see Hosts…): the job runs over ssh on that host and survives this application");
         top.add(executor);
         JButton hosts = new JButton("Hosts…");
+        hosts.setToolTipText("Remote hosts (ssh): add, edit, install bacmman, check");
         hosts.addActionListener(e -> editHosts());
         top.add(hosts);
         mainPanel.add(top, BorderLayout.NORTH);
@@ -113,12 +114,14 @@ public class ParameterTuningPanel {
         left.add(titled(settingsScroll, "Settings"), BorderLayout.NORTH);
         JPanel params = new JPanel(new BorderLayout());
         parameterTable.setAutoCreateRowSorter(false);
+        parameterTable.getTableHeader().setToolTipText("<html><em>Opt.</em>: optimized. <em>Value</em>: current value in the processing chain (editable). <em>Min / Max / Log</em>: range of the search.<br><em>Choices</em>: choices tried for a choice parameter (double-click to edit). Hover a row for the help of the parameter</html>");
         parameterTable.getColumnModel().getColumn(0).setMaxWidth(40);
         parameterTable.getColumnModel().getColumn(1).setPreferredWidth(330);
         parameterTable.getColumnModel().getColumn(2).setPreferredWidth(80);
         params.add(new JScrollPane(parameterTable), BorderLayout.CENTER);
         JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton prune = new JButton("Prune stale entries");
+        prune.setToolTipText("<html>Removes the optimization settings of parameters that do not exist anymore in the processing chain<br>(e.g. after a change of plugin), and of plugins whose optimization parameters are not used anymore</html>");
         prune.addActionListener(e -> {
             ProcessingChain pc = chain();
             if (pc == null) return;
@@ -127,6 +130,7 @@ public class ParameterTuningPanel {
             refreshParameters();
         });
         JButton resetEntry = new JButton("Reset selected to hint");
+        resetEntry.setToolTipText("<html>Removes the user settings (selection, range, log scale, choices) of the selected rows:<br>the hints of the plugins apply again</html>");
         resetEntry.addActionListener(e -> {
             ProcessingChain pc = chain();
             if (pc == null) return;
@@ -141,6 +145,11 @@ public class ParameterTuningPanel {
         sets.add(new JScrollPane(setTable), BorderLayout.CENTER);
         JPanel setButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton addSel = new JButton("Add selection…"), addPos = new JButton("Add positions…"), addOther = new JButton("Add from other dataset…"), removeSet = new JButton("Remove");
+        addSel.setToolTipText("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>");
+        addPos.setToolTipText("Adds positions of the dataset whose objects are all curated");
+        addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>The object class is matched by name; the dataset is read in place (read-only)</html>");
+        removeSet.setToolTipText("Removes the selected curated data from the list (nothing is deleted)");
+        setTable.setToolTipText("<html>Curated data. <em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation).<br><em>Role</em>: TRAIN (parameters are optimized on it), TEST (only evaluated), SPLIT (tracks alternate between optimization and evaluation)</html>");
         addSel.addActionListener(e -> addSelection());
         addPos.addActionListener(e -> addPositions());
         addOther.addActionListener(e -> addOtherDataset());
@@ -156,16 +165,7 @@ public class ParameterTuningPanel {
         sets.add(setButtons, BorderLayout.SOUTH);
         JSplitPane paramSets = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(params, "Parameters (hints of the plugins; edits are stored in the processing chain)"), titled(sets, "Curated data"));
         paramSets.setResizeWeight(0.65);
-        hint.setEditable(false);
-        JScrollPane hintScroll = new JScrollPane(hint);
-        hintScroll.setPreferredSize(new Dimension(380, 90));
-        JSplitPane withHint = new JSplitPane(JSplitPane.VERTICAL_SPLIT, paramSets, titled(hintScroll, "Help"));
-        withHint.setResizeWeight(0.85);
-        left.add(withHint, BorderLayout.CENTER);
-        parameterTable.getSelectionModel().addListSelectionListener(e -> {
-            int r = parameterTable.getSelectedRow();
-            if (!e.getValueIsAdjusting() && r >= 0 && r < parameterModel.rows.size()) showHint(parameterHint(parameterModel.rows.get(r)).replace("<html>", "").replace("</html>", ""));
-        });
+        left.add(paramSets, BorderLayout.CENTER);
         parameterTable.addMouseListener(new java.awt.event.MouseAdapter() {
             @Override
             public void mouseClicked(java.awt.event.MouseEvent e) {
@@ -178,11 +178,15 @@ public class ParameterTuningPanel {
         JPanel right = new JPanel(new BorderLayout());
         JPanel runPanel = new JPanel(new BorderLayout());
         JPanel runButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        run.setToolTipText("<html>Starts the optimization in the background (locally or on the selected host).<br>The processing chain is copied at start: the configuration is only changed when a result is applied</html>");
+        pause.setToolTipText("Pauses / resumes the optimization after the current evaluation");
+        cancel.setToolTipText("Stops the optimization after the current evaluation: the best values evaluated so far are kept and stored in the library");
+        plot.setToolTipText("Score of each evaluation (dots) and best score of the current stage (line); lower is better");
+        log.setToolTipText("Log of the optimization");
         run.addActionListener(e -> startRun());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
         runButtons.add(new JLabel("Optimize:"));
-        stageChoice.setToolTipText("Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations). When only the tracking stage is optimized, the segmentation uses the current parameters");
         runButtons.add(stageChoice);
         runButtons.add(run);
         runButtons.add(pause);
@@ -208,6 +212,10 @@ public class ParameterTuningPanel {
         lib.add(libSplit, BorderLayout.CENTER);
         JPanel libButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton apply = new JButton("Apply"), revert = new JButton("Revert"), applyBlock = new JButton("Apply whole block"), attach = new JButton("Attach"), delete = new JButton("Delete"), refresh = new JButton("Refresh");
+        runList.setToolTipText("Runs of this object class in the library of the dataset (Optimization folder): status, host, scores on the optimization (train) and evaluation (test) data, initial → optimized");
+        runDetails.setToolTipText("Details of the selected run: optimized values (initial → optimized), quality calibration, metrics");
+        delete.setToolTipText("Deletes the selected run from the library (cannot be undone)");
+        refresh.setToolTipText("Reads the library again");
         apply.setToolTipText("Sets the optimized values (only the optimized parameters) and the quality calibration to the processing chain");
         revert.setToolTipText("Restores the initial values of the optimized parameters");
         applyBlock.setToolTipText("Replaces the whole processing chain by the optimized processing chain stored with the run");
@@ -344,15 +352,11 @@ public class ParameterTuningPanel {
         stageChoice.removeAllItems();
         stages.forEach(stageChoice::addItem);
         if (selStage != null && stages.contains(selStage)) stageChoice.setSelectedItem(selStage);
-        if (pc != null && mode == null) showHint("<b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments");
+        stageChoice.setToolTipText(pc != null && mode == null ? "<html><b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments</html>" : "<html>Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations).<br>When only the tracking stage is optimized, the segmentation uses the current parameters</html>");
         settingsRoot = new GroupParameter("Settings", groups);
         if (settingsTree != null) settingsTree.flush();
-        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, this::showHint, null, null).rootVisible(false);
+        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, s -> {}, null, null).rootVisible(false);
         settingsTree.expandAll(1); // stages and their settings; details of the objectives are collapsed
-        settingsTree.getTree().addTreeSelectionListener(e -> {
-            Object o = e.getPath() == null ? null : e.getPath().getLastPathComponent();
-            if (o instanceof Parameter) showHint(hintOf((Parameter) o));
-        });
         settingsScroll.setViewportView(settingsTree.getTree());
         if (pc != null && setModel.objectClass != objectClassIdx()) { // curated sets are specific to an object class
             setModel.sets.clear();
@@ -400,24 +404,7 @@ public class ParameterTuningPanel {
         return new PluginParameter<>("p", bacmman.plugins.Plugin.class, a, true).toJSONEntry().toString().equals(new PluginParameter<>("p", bacmman.plugins.Plugin.class, b, true).toJSONEntry().toString());
     }
 
-    // ---------- hints ----------
-
-    void showHint(String html) {
-        hint.setText("<html><body style='font-family:sans-serif;font-size:10px'>" + (html == null ? "" : html) + "</body></html>");
-        hint.setCaretPosition(0);
-    }
-
-    static String hintOf(Parameter p) {
-        StringBuilder sb = new StringBuilder("<b>").append(p.getName()).append("</b>");
-        if (p.getHintText() != null) sb.append("<br>").append(p.getHintText());
-        if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet()) {
-            try {
-                bacmman.plugins.Plugin pl = ((PluginParameter<?>) p).instantiatePlugin();
-                if (pl instanceof bacmman.plugins.Hint && ((bacmman.plugins.Hint) pl).getHintText() != null) sb.append("<br><br><b>").append(((PluginParameter<?>) p).getPluginName()).append("</b>: ").append(((bacmman.plugins.Hint) pl).getHintText());
-            } catch (RuntimeException e) { }
-        }
-        return sb.toString();
-    }
+    // ---------- tooltips ----------
 
     /**
      * @return hint of a parameter of the table: hint of the parameter and of its plugin, stage and range of the optimization
