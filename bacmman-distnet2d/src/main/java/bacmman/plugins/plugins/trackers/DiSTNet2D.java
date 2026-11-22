@@ -173,11 +173,16 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     GroupParameter segmentation = new GroupParameter("Segmentation", edmThreshold, minMaxEDM, objectThickness, minObjectSize, centerParameters, mergeCriterion, useGDCMGradientCriterionCond, manualCurationMargin).setEmphasized(true).setHint("Segmentation parameters");
     PluginParameter<Linker> linker = new PluginParameter<>("Linking Algorithm", Linker.class, true).setEmphasized(true).setHint("Optional global linking algorithm (e.g. ILPLinker) used instead of the greedy frame-by-frame matching. The links of the whole parent track are chosen at once, using the predictions: <ul><li>link distance: the distance of the greedy matching (0 when the center of an object translated by its predicted displacement falls into the other object, otherwise the distance to its contour), forward and backward combined according to <em>Link Distance</em> (default MIN: a link is possible when one of the objects points to the other, as in the greedy matching; the forward displacement of a dividing cell does not point into both daughters). Distances of the linking algorithm are in pixels: the maximal linking distance plays the role of <em>Link Distance Tolerance</em></li><li>event probabilities: predicted link multiplicity (no link: track start / end; one link; several links: division / merge)</li><li>object quality: maximal predicted EDM value of the object</li></ul>Splits (cell divisions) and merges are allowed as set in the linking algorithm. The maximal gap is limited by <em>Gap Closing</em>. Post-processing is then applied on the whole parent track.<br/>No selection: greedy matching");
     EnumChoiceParameter<DiSTNet2DLinking.DISTANCE> linkDistance = new EnumChoiceParameter<>("Link Distance", DiSTNet2DLinking.DISTANCE.values(), DiSTNet2DLinking.DISTANCE.MIN).setHint("Only used with a <em>Linking Algorithm</em>: combination of the forward distance (center of the previous object translated by its forward displacement, to the next object) and the backward distance (center of the next object translated by its backward displacement, to the previous object) of a link. When only one is predicted (first / last frame) it is used");
-    BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", false).setHint("Only used with a <em>Linking Algorithm</em> that supports them (ILPLinker, compact method): each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, hypotheses are generated around the objects involved in a split, a merge, a track start or a track end: the object split by the EDM (see <em>Split Mode</em>), and its merges with the objects in contact (see <em>Contact Criterion</em>) at the same frame; then the linking is solved again with all hypotheses, each region being covered by at most one object");
-    BoundedNumberParameter alternativeCost = new BoundedNumberParameter("Alternative Cost", 3, 0.5, 0, null).setHint("Cost of changing the segmentation of an object (a merge, or a split shared by its parts), in the cost units of the linking algorithm (cost of a link at the maximal distance). The higher, the more the initial segmentation is preferred");
-    EnumChoiceParameter<TrackPostProcessing.SPLIT_MODE> alternativeSplitMode = new EnumChoiceParameter<>("Split Mode", TrackPostProcessing.SPLIT_MODE.values(), TrackPostProcessing.SPLIT_MODE.FRAGMENT).setHint("How split hypotheses are generated from the EDM (see post-processing)");
+    BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", false).setHint("Only used with a <em>Linking Algorithm</em> that supports them (ILPLinker, compact method): each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, the segmenter (EDM) is asked for split / merge hypotheses around the objects involved in a split, a merge, a track start or a track end: the split of the object, its merges with the connected objects at the same frame; it tells whether they are possible and gives their interface value, whose calibrated log-odds give their cost. Then the linking is solved again with all hypotheses, each region being covered by at most one object");
+    BoundedNumberParameter alternativeCost = new BoundedNumberParameter("Alternative Cost", 3, 0, null, null).setHint("Constant cost of changing the segmentation of an object (a merge, or a split shared by its parts), in the cost units of the linking algorithm (cost of a link at the maximal distance), added to the calibrated segmenter cost. The higher, the more the initial segmentation is preferred");
+    BoundedNumberParameter segmenterCostWeight = new BoundedNumberParameter("Segmenter Cost Weight", 3, 1, 0, null).setHint("Weight of the segmenter cost of a hypothesis: - log-odds that the split / merge is correct, given the interface value of the segmenter (median EDM at the interface / median EDM of the local maxima: close to 1 inside a cell, close to 0 between cells). The log-odds are logistic in the interface value (see <em>Merge / Split Calibration</em>, estimable on curated data)");
+    BoundedNumberParameter mergeQ50 = new BoundedNumberParameter("Merge Interface Value at P=0.5", 4, 0.8, null, null).setHint("Interface value at which a merge of two objects is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter mergeSlope = new BoundedNumberParameter("Merge Slope", 4, 10, null, null).setHint("Log-odds that a merge is correct per unit of interface value (calibration; positive: a merge is more likely correct when the interface is inside a cell)");
+    BoundedNumberParameter splitQ50 = new BoundedNumberParameter("Split Interface Value at P=0.5", 4, 0.5, null, null).setHint("Interface value at which a split of an object is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter splitSlope = new BoundedNumberParameter("Split Slope", 4, -10, null, null).setHint("Log-odds that a split is correct per unit of interface value (calibration; negative: a split is more likely correct when the interface between the parts is low)");
+    GroupParameter alternativeCalibration = new GroupParameter("Calibration", mergeQ50, mergeSlope, splitQ50, splitSlope).setHint("Probability that a split / merge proposed by the segmenter is correct, logistic in its interface value");
     BoundedNumberParameter alternativeRounds = new BoundedNumberParameter("Rounds", 0, 2, 1, 10).setHint("Number of rounds of hypothesis generation and linking (each round starts from the segmentation chosen by the previous one)");
-    ConditionalParameter<Boolean> segAlternativesCond = new ConditionalParameter<>(segAlternatives).setActionParameters(true, alternativeCost, alternativeSplitMode, alternativeRounds);
+    ConditionalParameter<Boolean> segAlternativesCond = new ConditionalParameter<>(segAlternatives).setActionParameters(true, alternativeCost, segmenterCostWeight, alternativeCalibration, alternativeRounds);
     GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange, linker, linkDistance, segAlternativesCond).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
     Parameter[] parameters = new Parameter[]{prediction, segmentation, tracking};
 
@@ -252,11 +257,141 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Segmentation alternatives around the objects involved in an event of {@param res} (split, merge, track start or end away from the first / last frame): split of the object by the EDM, merges with the objects in contact at the same frame, and merges of the objects linked to a split (resp. merge) object.
+     * Segmenter asked for split / merge hypotheses (as the post-processing): EDM split and merge with the interface criterion of the EDM (median EDM at the interface normalized by the median EDM of the local maxima of the regions, not inverted: close to 1 when the interface is inside a cell)
+     */
+    EDMCellSegmenter alternativeSegmenter() {
+        return new EDMCellSegmenter<>()
+                .setMinimalEDMValue(this.edmThreshold.getDoubleValue())
+                .setMinSizePropagation(Math.max(4, this.objectThickness.getIntValue()/2))
+                .setInterfaceParameters(SplitAndMerge.INTERFACE_VALUE.MEDIAN, true)
+                .setInvert(false);
+    }
+
+    /**
+     * @return interface value of the merge of {@param a} and {@param b} given by the segmenter, NaN if the merge is impossible. Objects whose regions touch: weakest interface between them. Objects in contact according to the <em>Contact Criterion</em> but separated by background: the segmenter is asked to split their union: the interface value of the split, or 1 if the union cannot be split (one object for the segmenter)
+     */
+    double mergeValue(EDMCellSegmenter seg, PredictionResults prediction, SegmentedObject a, SegmentedObject b, ToDoubleBiFunction<Region, Region> contact) {
+        Image edm = prediction.edm.get(a.getParent());
+        if (edm == null || a.getParent() != b.getParent()) return Double.NaN;
+        double tol = Math.max(1, contactDistThld.getDoubleValue());
+        if (!BoundingBox.intersect2D(a.getBounds(), b.getBounds(), (int) Math.ceil(tol))) return Double.NaN;
+        Image edmI = edm instanceof DiskBackedImage ? ((DiskBackedImage) edm).getImage() : edm;
+        List<Region> l = new ArrayList<>(2);
+        l.add(a.getRegion().duplicate());
+        l.add(b.getRegion().duplicate());
+        try {
+            double v = seg.mergeInterfaceValue(edmI, a.getParent(), a.getStructureIdx(), l);
+            if (!Double.isNaN(v)) return v;
+            if (contact == null || contact.applyAsDouble(a.getRegion(), b.getRegion()) != 0) return Double.NaN;
+            Region union = Region.merge(true, a.getRegion(), b.getRegion());
+            List<Region> parts = new ArrayList<>();
+            double vs = seg.splitInterfaceValue(edmI, a.getParent(), a.getStructureIdx(), union, parts);
+            if (Double.isNaN(vs)) return 1;
+            return Double.isInfinite(vs) ? 0 : vs;
+        } catch (RuntimeException e) {
+            return Double.NaN;
+        }
+    }
+
+    /**
+     * @param parts receives the parts
+     * @return interface value of the split of {@param o} given by the segmenter (-∞ if the parts are not in contact), NaN if the object cannot be split
+     */
+    static double splitValue(EDMCellSegmenter seg, PredictionResults prediction, SegmentedObject o, List<Region> parts) {
+        Image edm = prediction.edm.get(o.getParent());
+        if (edm == null) return Double.NaN;
+        try {
+            double v = seg.splitInterfaceValue(edm instanceof DiskBackedImage ? ((DiskBackedImage) edm).getImage() : edm, o.getParent(), o.getStructureIdx(), o.getRegion().duplicate(), parts);
+            if (parts.size() < 2) return Double.NaN;
+            return v;
+        } catch (RuntimeException e) {
+            parts.clear();
+            return Double.NaN;
+        }
+    }
+
+    /**
+     * Calibrated cost of a hypothesis: Alternative Cost - Segmenter Cost Weight × log-odds that the hypothesis is correct (logistic in the interface value, clipped to ± 5)
+     */
+    double alternativeCost(double interfaceValue, boolean merge) {
+        double q50 = (merge ? mergeQ50 : splitQ50).getDoubleValue(), slope = (merge ? mergeSlope : splitSlope).getDoubleValue();
+        double v = Double.isInfinite(interfaceValue) ? (interfaceValue > 0 ? 10 : -10) : interfaceValue;
+        double logOdds = Math.max(-5, Math.min(5, slope * (v - q50)));
+        return alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * logOdds;
+    }
+
+    /**
+     * Sets the calibration of the hypothesis costs (see {@link #alternativeCalibrationData})
+     */
+    public DiSTNet2D setAlternativeCalibration(double mergeQ50, double mergeSlope, double splitQ50, double splitSlope) {
+        this.mergeQ50.setValue(mergeQ50);
+        this.mergeSlope.setValue(mergeSlope);
+        this.splitQ50.setValue(splitQ50);
+        this.splitSlope.setValue(splitSlope);
+        return this;
+    }
+
+    /**
+     * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the Prediction Cache (required)
+     * @param objects current objects by frame (e.g. the segmentation of the parent track)
+     * @param groundTruth curated objects by frame
+     * @return merge data then split data: (interface value, 1 if correct else 0)
+     */
+    public List<List<double[]>> alternativeCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        EDMCellSegmenter seg = alternativeSegmenter();
+        ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
+        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>();
+        BiFunction<Region, List<SegmentedObject>, SegmentedObject> best = (r, gt) -> {
+            SegmentedObject b = null;
+            double bo = 0.5 * r.size();
+            for (SegmentedObject g : gt) {
+                double ov = r.getOverlapArea(g.getRegion(), null, null);
+                if (ov > bo) {
+                    bo = ov;
+                    b = g;
+                }
+            }
+            return b;
+        };
+        for (SegmentedObject p : parentTrack) {
+            List<SegmentedObject> gt = groundTruth.get(p.getFrame());
+            if (gt == null || gt.isEmpty()) continue;
+            List<SegmentedObject> objects = p.getChildren(objectClassIdx).collect(Collectors.toList());
+            Map<SegmentedObject, SegmentedObject> match = new HashMap<>();
+            for (SegmentedObject o : objects) match.put(o, best.apply(o.getRegion(), gt));
+            for (int i = 0; i < objects.size(); ++i) {
+                SegmentedObject a = objects.get(i);
+                for (int j = i + 1; j < objects.size(); ++j) {
+                    double v = mergeValue(seg, prediction, a, objects.get(j), contactF);
+                    if (Double.isNaN(v)) continue;
+                    SegmentedObject ga = match.get(a), gb = match.get(objects.get(j));
+                    merge.add(new double[]{v, ga != null && ga == gb ? 1 : 0});
+                }
+                List<Region> parts = new ArrayList<>();
+                double v = splitValue(seg, prediction, a, parts);
+                if (Double.isNaN(v)) continue;
+                Set<SegmentedObject> gp = new HashSet<>();
+                boolean ok = true;
+                for (Region r : parts) {
+                    SegmentedObject g = best.apply(r, gt);
+                    if (g == null || !gp.add(g)) ok = false;
+                }
+                split.add(new double[]{Double.isInfinite(v) ? -10 : v, ok ? 1 : 0});
+            }
+        }
+        return Arrays.asList(merge, split);
+    }
+
+    /**
+     * Segmentation alternatives around the objects involved in an event of {@param res} (split, merge, track start or end away from the first / last frame), asked to the segmenter (see {@link #alternativeSegmenter}): split of the object, merges with the connected objects at the same frame, and merges of the objects linked to a split (resp. merge) object. The segmenter tells whether a split / merge is possible and gives its interface value, from which the cost of the hypothesis is computed (see {@link #alternativeCost}).
      * Atoms (regions that must be covered at most once) are the parts of split objects and the other objects; each atom gives a group: the objects (initial, split part, merges) that contain it
      * @param hypotheses receives the hypothesis objects (not added to their parents)
      * @param rewardScale receives the reward scale of hypotheses: number of initial objects of a merge, size proportion of a part
-     * @param costOffset receives the cost of hypotheses (<em>Alternative Cost</em>; shared by the parts of a split)
+     * @param costOffset receives the cost of hypotheses (a split cost is shared by its parts)
      * @return cover groups
      */
     List<List<SegmentedObject>> alternatives(int objectClassIdx, List<SegmentedObject> parentTrack, Linker.LinkingResult<SegmentedObject> res, PredictionResults prediction, List<SegmentedObject> hypotheses, Map<SegmentedObject, Double> rewardScale, Map<SegmentedObject, Double> costOffset) {
@@ -264,39 +399,35 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         if (byFrame.isEmpty()) return Collections.emptyList();
         int minF = byFrame.keySet().stream().mapToInt(i -> i).min().getAsInt(), maxF = byFrame.keySet().stream().mapToInt(i -> i).max().getAsInt();
         ObjectGraph<SegmentedObject> g = res.graph;
-        Set<SegmentedObject> toSplit = new LinkedHashSet<>();
-        Set<UnaryPair<SegmentedObject>> toMerge = new LinkedHashSet<>();
+        EDMCellSegmenter seg = alternativeSegmenter();
         ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
-        BiPredicate<SegmentedObject, SegmentedObject> contact = (a, b) -> contactF.applyAsDouble(a.getRegion(), b.getRegion()) == 0;
-        Function<List<SegmentedObject>, List<UnaryPair<SegmentedObject>>> pairsInContact = l -> {
-            List<UnaryPair<SegmentedObject>> pairs = new ArrayList<>();
-            for (int i = 0; i < l.size(); ++i) for (int j = i + 1; j < l.size(); ++j) if (l.get(i).getFrame() == l.get(j).getFrame() && contact.test(l.get(i), l.get(j))) pairs.add(l.get(i).compareTo(l.get(j)) <= 0 ? new UnaryPair<>(l.get(i), l.get(j)) : new UnaryPair<>(l.get(j), l.get(i)));
-            return pairs;
+        Set<SegmentedObject> toSplit = new LinkedHashSet<>();
+        Map<UnaryPair<SegmentedObject>, Double> toMerge = new LinkedHashMap<>();
+        BiConsumer<SegmentedObject, SegmentedObject> tryMerge = (a, b) -> {
+            if (a == b || a.getFrame() != b.getFrame()) return;
+            UnaryPair<SegmentedObject> key = a.compareTo(b) <= 0 ? new UnaryPair<>(a, b) : new UnaryPair<>(b, a);
+            if (toMerge.containsKey(key)) return;
+            double v = mergeValue(seg, prediction, key.key, key.value, contactF);
+            if (!Double.isNaN(v)) toMerge.put(key, v);
         };
         for (List<SegmentedObject> l : byFrame.values()) for (SegmentedObject o : l) {
             List<SegmentedObject> next = g.getAllNexts(o), prev = g.getAllPrevious(o);
             boolean event = next.size() > 1 || prev.size() > 1 || (prev.isEmpty() && o.getFrame() > minF) || (next.isEmpty() && o.getFrame() < maxF);
             if (!event) continue;
             toSplit.add(o);
-            for (SegmentedObject n : l) if (n != o && contact.test(o, n)) toMerge.add(o.compareTo(n) <= 0 ? new UnaryPair<>(o, n) : new UnaryPair<>(n, o));
-            if (next.size() > 1) toMerge.addAll(pairsInContact.apply(next));
-            if (prev.size() > 1) toMerge.addAll(pairsInContact.apply(prev));
+            for (SegmentedObject n : l) tryMerge.accept(o, n);
+            for (List<SegmentedObject> linked : Arrays.asList(next, prev)) if (linked.size() > 1) for (int i = 0; i < linked.size(); ++i) for (int j = i + 1; j < linked.size(); ++j) tryMerge.accept(linked.get(i), linked.get(j));
         }
-        Function<SegmentedObject, List<Region>> splitter = getPostProcessingSplitter(prediction, alternativeSplitMode.getSelectedEnum(), TrackPostProcessing.ALTERNATIVE_SPLIT.DISABLED);
-        double cost = alternativeCost.getDoubleValue();
         int[] idx = new int[]{100000};
         Map<SegmentedObject, List<SegmentedObject>> parts = new HashMap<>();
         for (SegmentedObject o : toSplit) {
-            List<Region> regions;
-            try {
-                regions = splitter.apply(o);
-            } catch (RuntimeException e) {
-                continue;
-            }
-            if (regions.size() < 2) continue;
-            double size = o.getRegion().size();
+            List<Region> regions = new ArrayList<>();
+            double v = splitValue(seg, prediction, o, regions);
+            if (Double.isNaN(v)) continue;
+            double size = o.getRegion().size(), cost = alternativeCost(v, false);
             List<SegmentedObject> pl = new ArrayList<>();
             for (Region r : regions) {
+                r.setCenter(Medoid.computeMedoid(r));
                 SegmentedObject h = new SegmentedObject(o.getFrame(), objectClassIdx, idx[0]++, r, o.getParent());
                 pl.add(h);
                 rewardScale.put(h, r.size() / size);
@@ -306,16 +437,16 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             hypotheses.addAll(pl);
         }
         Map<SegmentedObject, List<SegmentedObject>> mergesOf = new HashMap<>();
-        for (UnaryPair<SegmentedObject> p : toMerge) {
+        toMerge.forEach((p, v) -> {
             Region r = Region.merge(true, p.key.getRegion(), p.value.getRegion());
             r.setCenter(Medoid.computeMedoid(r));
             SegmentedObject h = new SegmentedObject(p.key.getFrame(), objectClassIdx, idx[0]++, r, p.key.getParent());
             rewardScale.put(h, 2.);
-            costOffset.put(h, cost);
+            costOffset.put(h, alternativeCost(v, true));
             hypotheses.add(h);
             mergesOf.computeIfAbsent(p.key, k -> new ArrayList<>()).add(h);
             mergesOf.computeIfAbsent(p.value, k -> new ArrayList<>()).add(h);
-        }
+        });
         List<List<SegmentedObject>> groups = new ArrayList<>();
         Set<SegmentedObject> initial = new HashSet<>(parts.keySet());
         initial.addAll(mergesOf.keySet());
