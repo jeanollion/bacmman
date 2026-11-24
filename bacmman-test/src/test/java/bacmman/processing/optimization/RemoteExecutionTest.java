@@ -56,6 +56,23 @@ public class RemoteExecutionTest {
         assertEquals(1234, r2.remotePid);
     }
 
+    @Test
+    public void optimizationTaskJSON() throws Exception {
+        java.nio.file.Path dir = folder.newFolder("ds").toPath();
+        OptimizationRun req = new OptimizationRun();
+        req.objectClass = "Spots";
+        req.curatedSets.add(CuratedSetReference.ofSelection("curated", CuratedSetReference.ROLE.SPLIT));
+        req.stages.add(OptimizationHint.STAGE.TRACKING);
+        OptimizationTask t = new OptimizationTask().setDir(dir.toString()).setRequest(req, "a6", false);
+        java.util.List<bacmman.core.Task> tasks = bacmman.core.Task.createTasksFromJSONEntry(t.toJSONEntry());
+        assertEquals(1, tasks.size());
+        assertTrue(tasks.get(0) instanceof OptimizationTask);
+        OptimizationTask t2 = (OptimizationTask) tasks.get(0);
+        assertEquals(t.toJSONEntry().toJSONString(), t2.toJSONEntry().toJSONString());
+        assertEquals("a6", t2.host);
+        assertEquals(java.util.Collections.singletonList(OptimizationHint.STAGE.TRACKING), t2.request.stages);
+    }
+
     /**
      * Monitoring of a remote run (pull, merge of the run file, progress events, cancel command) with a fake remote job. Runs only with -Dremote.host=&lt;ssh destination&gt;
      */

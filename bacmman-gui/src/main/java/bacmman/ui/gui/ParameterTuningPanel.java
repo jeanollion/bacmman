@@ -91,7 +91,7 @@ public class ParameterTuningPanel {
     final CuratedSetTableModel setModel = new CuratedSetTableModel();
     final JTable setTable = new JTable(setModel);
     // run
-    final JButton run = new JButton("Run"), pause = new JButton("Pause"), cancel = new JButton("Cancel");
+    final JButton run = new JButton("Run"), pause = new JButton("Pause"), cancel = new JButton("Cancel"), addTask = new JButton("Add to task list");
     final JLabel status = new JLabel("idle");
     final ScorePlot plot = new ScorePlot();
     OptimizationJob job;
@@ -196,11 +196,14 @@ public class ParameterTuningPanel {
         cancel.setToolTipText("Stops the optimization after the current evaluation: the best values evaluated so far are kept and stored in the library");
         plot.setToolTipText("Score of each evaluation (dots) and best score of the current stage (line); lower is better");
         run.addActionListener(e -> startRun());
+        addTask.setToolTipText("<html>Adds this optimization (object class, stage(s), curated data, settings, execution host) to the task list of the Home tab,<br>so that several optimizations are run one after the other (Run Selected Tasks)</html>");
+        addTask.addActionListener(e -> addToTaskList());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
         runButtons.add(new JLabel("Optimize:"));
         runButtons.add(stageChoice);
         runButtons.add(run);
+        runButtons.add(addTask);
         runButtons.add(pause);
         runButtons.add(cancel);
         runButtons.add(status);
@@ -974,6 +977,7 @@ public class ParameterTuningPanel {
     void updateButtons() {
         boolean r = running();
         run.setEnabled(!r && chain() != null && !setModel.sets.isEmpty());
+        addTask.setEnabled(chain() != null && !setModel.sets.isEmpty());
         pause.setEnabled(r);
         cancel.setEnabled(r);
         objectClass.setEnabled(!r);
@@ -1017,6 +1021,29 @@ public class ParameterTuningPanel {
         pause.setText("Pause");
         watch(future);
         updateButtons();
+    }
+
+    /**
+     * Adds the current optimization request to the task list of bacmman (snapshot of the settings, curated data, stages and host)
+     */
+    void addToTaskList() {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        if (db == null || oc < 0 || GUI.getInstance() == null) return;
+        storeSettings();
+        OptimizationRun request = new OptimizationRun();
+        request.objectClass = db.getExperiment().getStructure(oc).getName();
+        request.objectClassIdx = oc;
+        request.dataset = db.getDatasetDir().toAbsolutePath().toString();
+        request.settings.setContentFrom(chain().getOptimizationSettings());
+        setModel.sets.forEach(x -> request.curatedSets.add(CuratedSetReference.fromJSONEntry(x.toJSONEntry())));
+        String st = (String) stageChoice.getSelectedItem();
+        if (STAGE_SEG.equals(st)) request.stages.add(OptimizationHint.STAGE.SEGMENTATION);
+        else if (STAGE_TRACK.equals(st)) request.stages.add(OptimizationHint.STAGE.TRACKING);
+        String exec = (String) executor.getSelectedItem();
+        OptimizationTask task = new OptimizationTask().setDir(db.getDatasetDir().toAbsolutePath().toString()).setRequest(request, LOCAL.equals(exec) ? null : exec, cache.getSelected()); // the task opens the dataset when it runs (the task runner closes the dataset of the GUI)
+        GUI.getInstance().appendTask(task);
+        log("added to the task list: " + task);
     }
 
     void watch(Future<OptimizationRun> f) {
