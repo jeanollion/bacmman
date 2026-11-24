@@ -47,7 +47,7 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
     /** frames edited by the user since the start → sequence number of the last edit */
     final Map<Integer, Long> editedFrames = new ConcurrentHashMap<>();
     final AtomicLong editSeq = new AtomicLong();
-    volatile boolean stopped, finished, applying;
+    volatile boolean stopped, aborted, finished, applying;
     Thread thread;
     PreFilterCache cache;
 
@@ -111,6 +111,18 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
      * Stops processing: the current window is discarded, track post-filters are applied to the last written window. Frames already written are kept.
      */
     public void stop() {
+        stop(false);
+    }
+
+    /**
+     * Stops processing without writing anything more (the track post-filters of the last written window are not applied): used when processing is started again from another frame, so that the new processing does not see writes of this one as edits
+     */
+    public void abort() {
+        stop(true);
+    }
+
+    void stop(boolean abort) {
+        if (abort) aborted = true;
         stopped = true;
         SelectionTracker.removeStoreListener(this);
         Thread t;
@@ -179,7 +191,7 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
         Exception[] error = new Exception[1];
         Runnable r = () -> {
             synchronized (this) {
-                if (gen != generation || (stopped && advance)) return;
+                if (gen != generation || aborted || (stopped && advance)) return;
                 if (editedSince(w.firstFrame(), w.lastFrame(), seq)) {
                     log.accept("frames " + w.fromFrame() + "-" + w.toFrame() + ": objects were edited during the computation: computed again");
                     return;
@@ -252,7 +264,7 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
                 firstWritten = -1;
             }
             if (stopped) {
-                if (previous != null) postFilter(previous[0], previous[1], previous[1], gen);
+                if (previous != null && !aborted) postFilter(previous[0], previous[1], previous[1], gen);
                 return;
             }
             while (from < size && processor.isProtected(from)) ++from; // curated or edited frames are not modified

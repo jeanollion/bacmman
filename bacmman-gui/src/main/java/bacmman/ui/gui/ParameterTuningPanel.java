@@ -1643,7 +1643,9 @@ public class ParameterTuningPanel {
             startFrame = selected.stream().mapToInt(bacmman.data_structure.SegmentedObject::getFrame).max().getAsInt() + 1;
         }
         List<bacmman.data_structure.SegmentedObject> track = bacmman.data_structure.SegmentedObjectUtils.getTrack(parents.get(0).getTrackHead());
-        stopNextFrames();
+        // a new start erases the state of the previous processing (edited frames included): its pending writes are discarded
+        if (nextFramesProcessing != null) nextFramesProcessing.abort();
+        nextFramesProcessing = null;
         bacmman.data_structure.FrameWindowProcessor.ACTION action = frameAction.getSelectedIndex() == 1 ? bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT : (frameAction.getSelectedIndex() == 2 ? bacmman.data_structure.FrameWindowProcessor.ACTION.TRACK : bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT_AND_TRACK);
         bacmman.data_structure.FrameWindowProcessor proc;
         try {
