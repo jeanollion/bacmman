@@ -103,18 +103,11 @@ public class ParameterTuningPanel {
     bacmman.ui.gui.configurationIO.ConfigurationLibrary configurationLibrary;
 
     public ParameterTuningPanel() {
-        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        top.add(new JLabel("Object class:"));
         objectClass.setToolTipText("Object class whose processing parameters are optimized");
-        top.add(objectClass);
-        top.add(new JLabel("Execution:"));
         executor.setToolTipText("Local: background thread of this application. A remote host (see Hosts…): the job runs over ssh on that host and survives this application");
-        top.add(executor);
         JButton hosts = new JButton("Hosts…");
         hosts.setToolTipText("Remote hosts (ssh): add, edit, install bacmman, check");
         hosts.addActionListener(e -> editHosts());
-        top.add(hosts);
-        mainPanel.add(top, BorderLayout.NORTH);
         objectClass.addActionListener(e -> loadObjectClass());
 
         // left: settings + parameters + curated sets
@@ -200,24 +193,35 @@ public class ParameterTuningPanel {
         addTask.addActionListener(e -> addToTaskList());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
-        runButtons.add(new JLabel("Optimize:"));
-        runButtons.add(stageChoice);
+        JPanel selectors = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        selectors.add(new JLabel("Object class:"));
+        selectors.add(objectClass);
+        selectors.add(new JLabel("Optimize:"));
+        selectors.add(stageChoice);
+        selectors.add(new JLabel("on"));
+        selectors.add(executor);
+        selectors.add(hosts);
+        runButtons.setLayout(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        JButton attach = new JButton("Attach remote run…");
+        attach.setToolTipText("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends");
+        attach.addActionListener(e -> attachRun());
         runButtons.add(run);
+        runButtons.add(attach);
         runButtons.add(addTask);
         runButtons.add(pause);
         runButtons.add(cancel);
         runButtons.add(status);
-        runPanel.add(runButtons, BorderLayout.NORTH);
-        plot.setPreferredSize(new Dimension(400, 220));
-        runPanel.add(plot, BorderLayout.CENTER);
+        JPanel controls = new JPanel(new GridLayout(0, 1));
+        controls.add(selectors);
+        controls.add(runButtons);
+        runPanel.add(controls, BorderLayout.NORTH);
+        plot.setPreferredSize(new Dimension(400, 260));
+        plot.setMinimumSize(new Dimension(300, 200));
+        JScrollPane plotScroll = new JScrollPane(new ScrollablePlot(plot), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        plotScroll.setBorder(BorderFactory.createEmptyBorder());
+        runPanel.add(plotScroll, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
         lib.add(libraryContainer, BorderLayout.CENTER);
-        JPanel libButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        JButton attach = new JButton("Attach remote run…");
-        attach.setToolTipText("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends");
-        attach.addActionListener(e -> attachRun());
-        libButtons.add(attach);
-        lib.add(libButtons, BorderLayout.SOUTH);
         JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(runPanel, "Run"), titled(lib, "Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)"));
         rightSplit.setResizeWeight(0.55);
         right.add(rightSplit, BorderLayout.CENTER);
@@ -1014,13 +1018,28 @@ public class ParameterTuningPanel {
                 JOptionPane.showMessageDialog(mainPanel, "Unknown host: " + exec);
                 return;
             }
-            remoteRun = new SshOptimizationExecutor(h).submit(job);
+            remoteRun = new SshOptimizationExecutor(h).setInstallConfirmation(msg -> confirmFromBackground(msg)).submit(job);
             future = remoteRun;
             status.setText("starting on " + h.getName());
         }
         pause.setText("Pause");
         watch(future);
         updateButtons();
+    }
+
+    /**
+     * Asks the user from a background thread (waits for the answer)
+     */
+    boolean confirmFromBackground(String message) {
+        boolean[] res = new boolean[1];
+        Runnable ask = () -> res[0] = JOptionPane.showConfirmDialog(mainPanel, message, "Parameter Tuning", JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION;
+        if (SwingUtilities.isEventDispatchThread()) ask.run();
+        else try {
+            SwingUtilities.invokeAndWait(ask);
+        } catch (Exception e) {
+            return false;
+        }
+        return res[0];
     }
 
     /**
@@ -1422,6 +1441,49 @@ public class ParameterTuningPanel {
     /**
      * Plot of the score of each evaluation (points) and of the best score of each stage (lines), JFreeChart
      */
+    /**
+     * Plot that fills the width of its viewport and its height down to the minimal height of the plot (then the viewport scrolls)
+     */
+    static class ScrollablePlot extends JPanel implements Scrollable {
+        final JComponent plot;
+
+        ScrollablePlot(JComponent plot) {
+            super(new BorderLayout());
+            this.plot = plot;
+            add(plot, BorderLayout.CENTER);
+        }
+
+        @Override
+        public Dimension getPreferredScrollableViewportSize() {
+            return plot.getPreferredSize();
+        }
+
+        @Override
+        public int getScrollableUnitIncrement(Rectangle r, int o, int d) {
+            return 16;
+        }
+
+        @Override
+        public int getScrollableBlockIncrement(Rectangle r, int o, int d) {
+            return 64;
+        }
+
+        @Override
+        public boolean getScrollableTracksViewportWidth() {
+            return true;
+        }
+
+        @Override
+        public boolean getScrollableTracksViewportHeight() {
+            return getParent() instanceof JViewport && getParent().getHeight() >= plot.getMinimumSize().height;
+        }
+
+        @Override
+        public Dimension getPreferredSize() {
+            return new Dimension(plot.getMinimumSize().width, plot.getMinimumSize().height);
+        }
+    }
+
     static class ScorePlot extends JPanel {
         final org.jfree.data.xy.XYSeriesCollection data = new org.jfree.data.xy.XYSeriesCollection();
         final org.jfree.data.xy.XYSeries scores = new org.jfree.data.xy.XYSeries("score", false, true);

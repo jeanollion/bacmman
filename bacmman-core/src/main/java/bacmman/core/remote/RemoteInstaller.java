@@ -361,6 +361,71 @@ public class RemoteInstaller {
     }
 
     /**
+     * Fixes common mistakes of a classpath entered by hand: java expands neither {@code ~} nor a directory of jars, so {@code ~} is replaced by the home directory of the host, and a directory that contains jars (and no classes) is replaced by {@code <directory>/*}
+     * @return normalized classpath of the host (null if not set)
+     */
+    public static String normalizeClasspath(RemoteHost host) throws IOException {
+        String cp = host.getClasspath();
+        if (cp == null || cp.trim().isEmpty()) return null;
+        String home = null;
+        List<String> res = new ArrayList<>();
+        for (String e : cp.trim().split(":")) {
+            if (e.isEmpty()) continue;
+            if (e.equals("~") || e.startsWith("~/")) {
+                if (home == null) {
+                    RemoteHost.Result r = host.execShell(60, null, null, "echo $HOME");
+                    if (!r.ok()) throw new IOException("Could not read the home directory on " + host.getName() + ": " + r);
+                    home = r.stdout.trim();
+                }
+                e = home + e.substring(1);
+            }
+            while (e.length() > 1 && e.endsWith("/")) e = e.substring(0, e.length() - 1);
+            if (!e.endsWith("*") && !e.endsWith(".jar")) {
+                String q = RemoteHost.quote(e);
+                RemoteHost.Result r = host.execShell(60, null, null, "ls " + q + "/*.jar >/dev/null 2>&1 && [ ! -d " + q + "/bacmman ]");
+                if (r.ok()) e = e + "/*";
+            }
+            res.add(e);
+        }
+        return String.join(":", res);
+    }
+
+    /**
+     * Before a remote job: normalizes the classpath of the host ({@link #normalizeClasspath}), synchronizes the libraries needed by the dataset if they are missing or changed (when {@param confirm} accepts the message, null: without asking), then checks that the classes load on the host. The host configuration is saved when it changes.
+     * @throws IOException if bacmman is not installed (or not synchronized) or classes do not load on the host
+     */
+    public static void ensureInstalled(RemoteHost host, MasterDAO<?, ?> db, Consumer<String> log, java.util.function.Predicate<String> confirm) throws IOException {
+        String cp = normalizeClasspath(host);
+        if (cp != null && !cp.equals(host.getClasspath())) {
+            log.accept("classpath of " + host.getName() + ": " + host.getClasspath() + " → " + cp);
+            host.setJava(host.getJavaCommand(), host.getJavaOptions(), cp);
+            RemoteHosts.save(host);
+        }
+        LocalClasspath local = collect();
+        Required req = required(local, db);
+        Diff diff = diff(host, req);
+        if (!diff.upToDate() || host.getClasspath() == null) {
+            String msg = "bacmman on " + host.getName() + ": " + (host.getClasspath() == null ? "not installed" : diff.toString()) + ". Synchronize the libraries of this application?";
+            if (confirm == null || confirm.test(msg)) {
+                install(host, req, log);
+                RemoteHosts.save(host);
+            } else if (host.getClasspath() == null) throw new IOException("bacmman is not installed on " + host.getName() + " (Hosts… > Install bacmman)");
+            else log.accept("warning: the installation of " + host.getName() + " differs from this application (" + diff + ")");
+        }
+        List<String> errors = verify(host, req);
+        if (!errors.isEmpty()) {
+            log.accept("classes that do not load on " + host.getName() + ": " + errors);
+            if (confirm == null || confirm.test(errors.size() + " class(es) do not load on " + host.getName() + " (e.g. " + errors.get(0) + "). Install all the libraries of this application?")) {
+                Required all = all(local, req);
+                install(host, all, log);
+                RemoteHosts.save(host);
+                errors = verify(host, all);
+            }
+            if (!errors.isEmpty()) throw new IOException(errors.size() + " class(es) do not load on " + host.getName() + " with classpath " + host.getClasspath() + ": " + errors + " (Hosts… > Install bacmman)");
+        }
+    }
+
+    /**
      * @return absolute path on the host (relative paths are relative to the home directory): jobs run in other directories
      */
     static String absolute(RemoteHost host, String path) throws IOException {

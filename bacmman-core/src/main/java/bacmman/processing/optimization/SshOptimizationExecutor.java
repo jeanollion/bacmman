@@ -43,6 +43,16 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
         this.host = host;
     }
 
+    java.util.function.Predicate<String> installConfirmation;
+
+    /**
+     * @param confirm asked before the libraries of this application are synchronized to the host when its installation differs (null: synchronized without asking)
+     */
+    public SshOptimizationExecutor setInstallConfirmation(java.util.function.Predicate<String> confirm) {
+        this.installConfirmation = confirm;
+        return this;
+    }
+
     public SshOptimizationExecutor setPollInterval(int seconds) {
         this.pollSeconds = Math.max(1, seconds);
         return this;
@@ -105,7 +115,9 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
     void prepareAndStart(OptimizationJob job, RemoteRun rr) throws Exception {
         OptimizationRun run = job.run;
         Consumer<String> log = job.log;
-        if (host.getClasspath() == null || host.getClasspath().isEmpty()) throw new IllegalArgumentException("The classpath of bacmman on host " + host.getName() + " is not configured");
+        // installation first: the dataset copy can take long
+        log.accept("checking the installation of bacmman on " + host.getName());
+        bacmman.core.remote.RemoteInstaller.ensureInstalled(host, job.db, log, installConfirmation);
         // datasets
         String remoteDataset = remoteDatasetPath(host, job.db.getDBName());
         Set<String> positions = curatedPositions(job.db, run.curatedSets.stream().filter(r -> r.dataset == null || samePath(r.dataset, job.db.getDatasetDir())).collect(Collectors.toList()));
