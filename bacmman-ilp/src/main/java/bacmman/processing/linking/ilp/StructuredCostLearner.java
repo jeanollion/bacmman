@@ -18,16 +18,46 @@ import java.util.function.Consumer;
  * <p>
  * The costs are linear in the weights w = (a, b, c, d, gap, distance, start, end) with the LINEAR object reward and the log-odds link cost:
  * object: -(a × clipped log-odds + b), link: -c × clipped logit P(link) + d + gap × missing frames + distance × d² / dMax², track start (not at a border): start, track end: end.
- * Track-length terms, splits / merges and track quality rules are not supported (they must be off).
+ * Optionally, a track-length weight (see {@link #LENGTH_WEIGHT}): when {@link ILPCosts#trackLength} is set (the expected track-length distribution, set by the user: e.g. a gaussian whose mean and relative standard deviation are known), the soft track-length cost of a track of length L is weight × min(cap, c(L)) where c is the cost of the distribution (-log p(L) + log p(mode), or its too-long part at a track-length border) and cap is fixed in units of c (see {@link #lengthCap}): only the weight is learned, so the cost follows the mean set by the user.
+ * Splits / merges, hard track-length limits and track quality rules are not supported (they must be off).
  * Learning minimizes λ/2 |w|² + Σ_i max_y [Δ(y*_i, y) + w·Φ_i(y*_i) - w·Φ_i(y)] / N (N: number of objects of the training scopes): at each iteration all training problems are solved with the costs decreased by the errors (loss-augmented inference), and w moves along the difference of the features of the curated and the found solutions. The iterate with the fewest errors with plain inference on the training problems is returned.
  */
 public class StructuredCostLearner {
     public final static Logger logger = LoggerFactory.getLogger(StructuredCostLearner.class);
     public static final String[] WEIGHTS = {"object log-odds weight", "object bias", "link log-odds weight", "link bias", "gap cost", "distance weight", "start cost", "end cost"};
 
-    /** @return weights of {@param c} (see {@link #WEIGHTS}) */
+    /** name of the weight of the track-length cost, appended to {@link #WEIGHTS} when the costs have an expected track-length distribution */
+    public static final String LENGTH_WEIGHT = "track-length weight";
+
+    /** @return names of the weights of {@param c} */
+    public static String[] weightNames(ILPCosts c) {
+        if (c.trackLength == null) return WEIGHTS;
+        String[] res = Arrays.copyOf(WEIGHTS, WEIGHTS.length + 1);
+        res[WEIGHTS.length] = LENGTH_WEIGHT;
+        return res;
+    }
+
+    /** @return weights of {@param c} (see {@link #weightNames}) */
     public static double[] weights(ILPCosts c) {
-        return new double[]{c.objectProbabilityWeight, c.objectBias, c.linkProbabilityWeight, c.linkBias, c.gapCost, c.distanceWeight, c.startCost, c.endCost};
+        double[] w = {c.objectProbabilityWeight, c.objectBias, c.linkProbabilityWeight, c.linkBias, c.gapCost, c.distanceWeight, c.startCost, c.endCost};
+        if (c.trackLength == null) return w;
+        w = Arrays.copyOf(w, w.length + 1);
+        w[WEIGHTS.length] = c.trackLengthWeight;
+        return w;
+    }
+
+    /**
+     * @return cap of the track-length cost of a track in units of the cost of the distribution: {@link ILPCosts#maxTrackLengthCost} / {@link ILPCosts#trackLengthWeight} (with a null weight, the cap is stored in {@link ILPCosts#maxTrackLengthCost}, unused by the solver)
+     */
+    public static double lengthCap(ILPCosts c) {
+        return c.trackLengthWeight > 0 ? c.maxTrackLengthCost / c.trackLengthWeight : c.maxTrackLengthCost;
+    }
+
+    /** sets the expected track-length distribution {@param distribution} and the cap {@param cap} of the track-length cost of a track in units of its cost (see {@link #lengthCap}), with weight {@param weight} */
+    public static void setTrackLength(ILPCosts c, bacmman.processing.linking.TrackLengthDistribution distribution, double weight, double cap) {
+        c.trackLength = distribution;
+        c.trackLengthWeight = weight;
+        c.maxTrackLengthCost = weight > 0 ? weight * cap : cap;
     }
 
     /** sets the weights {@param w} (see {@link #WEIGHTS}) and the cost forms they require in {@param c} */
@@ -42,17 +72,24 @@ public class StructuredCostLearner {
         c.distanceWeight = w[5];
         c.startCost = w[6];
         c.endCost = w[7];
+        if (w.length > WEIGHTS.length) {
+            if (c.trackLength == null) throw new IllegalArgumentException("a track-length weight requires an expected track-length distribution");
+            setTrackLength(c, c.trackLength, w[WEIGHTS.length], lengthCap(c));
+        }
     }
 
     /** weights constrained to be non-negative */
-    static final boolean[] NON_NEGATIVE = {true, false, true, false, true, true, true, true};
+    static final boolean[] NON_NEGATIVE = {true, false, true, false, true, true, true, true, true};
 
     /**
      * @return features Φ of a solution (selected nodes / edges of the candidate graph), such that the cost of the solution with the weights w is w·Φ (see {@link #WEIGHTS})
      */
     static <S extends GraphObject<S>> double[] features(CandidateGraph<S> graph, ILPCosts costs, boolean[] nodes, boolean[] edges) {
-        double[] phi = new double[WEIGHTS.length];
+        boolean length = costs.trackLength != null;
+        double[] phi = new double[WEIGHTS.length + (length ? 1 : 0)];
         int[] in = new int[nodes.length], out = new int[nodes.length];
+        int[] next = new int[nodes.length];
+        Arrays.fill(next, -1);
         double clip = costs.maxLogOdds;
         double dMax = graph.problem.getMaxDistance();
         for (int e = 0; e < edges.length; ++e) {
@@ -60,6 +97,7 @@ public class StructuredCostLearner {
             CandidateGraph.Edge ed = graph.edges.get(e);
             ++out[ed.source];
             ++in[ed.target];
+            next[ed.source] = ed.target;
             double p = graph.problem.getLinkProbability(graph.nodes.get(ed.source), graph.nodes.get(ed.target));
             if (!Double.isNaN(p)) {
                 double pc = Math.min(1 - costs.minProbability, Math.max(costs.minProbability, p));
@@ -79,6 +117,18 @@ public class StructuredCostLearner {
             phi[1] -= 1;
             if (in[v] == 0 && !border.isStartBorder(o)) phi[6] += 1;
             if (out[v] == 0 && !border.isEndBorder(o)) phi[7] += 1;
+        }
+        if (length) { // tracks (no split / merge): chains from an object without previous link
+            BorderInfo<S> lb = graph.problem.getTrackLengthBorderInfo();
+            double cap = lengthCap(costs);
+            for (int v = 0; v < nodes.length; ++v) {
+                if (!nodes[v] || in[v] != 0) continue;
+                int last = v;
+                while (next[last] >= 0) last = next[last];
+                int l = graph.nodes.get(last).getFrame() - graph.nodes.get(v).getFrame() + 1;
+                boolean atBorder = lb.isStartBorder(graph.nodes.get(v)) || lb.isEndBorder(graph.nodes.get(last));
+                phi[WEIGHTS.length] += Math.min(cap, atBorder ? costs.trackLength.tooLongCost(l) : costs.trackLength.cost(l));
+            }
         }
         return phi;
     }
@@ -173,7 +223,7 @@ public class StructuredCostLearner {
 
     static String describe(double[] w) {
         StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < w.length; ++k) sb.append(k == 0 ? "" : ", ").append(WEIGHTS[k]).append('=').append(String.format("%.4f", w[k]));
+        for (int k = 0; k < w.length; ++k) sb.append(k == 0 ? "" : ", ").append(k < WEIGHTS.length ? WEIGHTS[k] : LENGTH_WEIGHT).append('=').append(String.format("%.4f", w[k]));
         return sb.toString();
     }
 

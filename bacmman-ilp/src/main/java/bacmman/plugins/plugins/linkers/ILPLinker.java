@@ -100,9 +100,9 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     BoundedNumberParameter maxTrackLength = new BoundedNumberParameter("Max. Track Length", 0, 0, 0, null).setHint("Hard maximal track length (frames). 0: no limit. Applied to all tracks" + TRACK_DEF);
     public enum LENGTH_DISTRIBUTION {NONE, GAUSSIAN, LOG_NORMAL, GAMMA, SPLIT_GAUSSIAN}
     EnumChoiceParameter<LENGTH_DISTRIBUTION> lengthDistribution = new EnumChoiceParameter<>("Expected Track Length", LENGTH_DISTRIBUTION.values(), LENGTH_DISTRIBUTION.NONE).setHint("Soft cost on track lengths: a track of length L costs weight × (-log p(L) + log p(most likely length)), where p is the chosen distribution. For instance, with an expected length of 20 frames, a track of 40 frames is likely to be split in two.<br />Tracks that start at a start border, or end at an end border, are only penalized for being too long (see <em>Length Borders</em>)<ul><li>GAUSSIAN: symmetric</li><li>SPLIT_GAUSSIAN: gaussian with a different standard deviation below and above the mean: the penalty of short tracks (fragments) and of long tracks (tracks that should be split) are set independently</li><li>LOG_NORMAL, GAMMA: right-skewed (long tracks are less penalized than short ones), e.g. cell-cycle durations</li></ul>" + TRACK_DEF);
-    BoundedNumberParameter lengthMean = new BoundedNumberParameter("Mean Length", 1, 20, 1, null).setHint("Mean track length (frames)");
-    BoundedNumberParameter lengthSD = new BoundedNumberParameter("Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation of the track length (frames). SPLIT_GAUSSIAN: standard deviation above the mean (tracks longer than the mean)");
-    BoundedNumberParameter lengthSDShort = new BoundedNumberParameter("Short-Side Standard Deviation", 1, 5, 0.1, null).setHint("Standard deviation below the mean (tracks shorter than the mean), in frames: larger values penalize short tracks less");
+    BoundedNumberParameter lengthMean = new BoundedNumberParameter("Mean Length", 1, 20, 1, null).setEmphasized(true).setHint("Mean track length (frames), e.g. the theoretical duration of the cell cycle for objects that live in a cell.<br />Scale of the track-length cost: the standard deviation is relative to the mean, so the whole cost scales with it, and the other parameters (weight, max. cost, e.g. set by the processing optimization) remain valid when the mean is changed, e.g. for another acquisition frequency");
+    BoundedNumberParameter lengthSD = new BoundedNumberParameter("Relative Standard Deviation", 3, 0.4, 0.01, null).setHint("Standard deviation of the track length relative to the mean length (coefficient of variation; e.g. 0.4 with a mean of 20 frames: standard deviation of 8 frames). SPLIT_GAUSSIAN: relative standard deviation above the mean (tracks longer than the mean)");
+    BoundedNumberParameter lengthSDShort = new BoundedNumberParameter("Short-Side Relative Standard Deviation", 3, 0.4, 0.01, null).setHint("Standard deviation below the mean (tracks shorter than the mean), relative to the mean length: larger values penalize short tracks less");
     BoundedNumberParameter lengthWeight = new BoundedNumberParameter("Weight", 3, 1, 0, null).setHint("Weight of the track-length cost" + UNIT);
     BoundedNumberParameter lengthMaxCost = new BoundedNumberParameter("Max. Cost", 3, 10, 0, null).setHint("The track-length cost of a track is capped to this value" + UNIT + " (in units of the start + end costs if <em>Weight Relative to Start / End Costs</em> is set)");
     BooleanParameter lengthWeightRelative = new BooleanParameter("Weight Relative to Start / End Costs", false).setHint("If set, the weight (and the max. cost) are in units of the start + end costs: the cost is scaled so that a track of twice the most likely length costs weight × (start cost + end cost) more than two tracks of the most likely length. Thus with a weight larger than 1, such a track is split near its middle whatever the start and end costs (e.g. most likely length 20: a track of 40 frames is split in two tracks of about 20 frames), and short tracks are penalized in the same unit.<br />If not set, the weight is in units of the distance cost: high start / end costs can then prevent long tracks from being split");
@@ -197,13 +197,13 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
 
     TrackLengthDistribution getTrackLengthDistribution() {
         if (customTrackLength != null) return customTrackLength;
-        double mean = lengthMean.getDoubleValue(), sd = lengthSD.getDoubleValue();
+        double mean = lengthMean.getDoubleValue(), sd = lengthSD.getDoubleValue() * mean;
         int maxL = maxTrackLength.getIntValue() > 0 ? maxTrackLength.getIntValue() : (int) Math.ceil(mean + 10 * sd);
         switch (lengthDistribution.getSelectedEnum()) {
             case GAUSSIAN: return TrackLengthDistribution.gaussian(mean, sd, maxL);
             case LOG_NORMAL: return TrackLengthDistribution.logNormal(mean, sd, maxL);
             case GAMMA: return TrackLengthDistribution.gamma(mean, sd, maxL);
-            case SPLIT_GAUSSIAN: return TrackLengthDistribution.splitGaussian(mean, lengthSDShort.getDoubleValue(), sd, maxL);
+            case SPLIT_GAUSSIAN: return TrackLengthDistribution.splitGaussian(mean, lengthSDShort.getDoubleValue() * mean, sd, maxL);
             case NONE:
             default: return null;
         }

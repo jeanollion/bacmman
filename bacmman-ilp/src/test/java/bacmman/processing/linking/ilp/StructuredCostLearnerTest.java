@@ -71,4 +71,46 @@ public class StructuredCostLearnerTest {
         LinkingTrainingSet.Errors e = set.evaluate(c, false, 1);
         assertTrue(e.toString(), e.fn + e.fp + e.ed + e.ea <= first.trainingErrors / 2);
     }
+
+    @Test
+    public void featuresGiveTheObjectiveWithTrackLength() {
+        LinkingTrainingSet<Pt> set = trainingSet(4, 3);
+        ILPCosts c = new ILPCosts();
+        StructuredCostLearner.setTrackLength(c, bacmman.processing.linking.TrackLengthDistribution.gaussian(6, 2, 40), 0.7, 3);
+        double[] w = {1, 0.2, 0.5, 0.1, 0.3, 0.2, 0.4, 0.6, 0.7};
+        StructuredCostLearner.setWeights(c, w);
+        assertArrayEquals(w, StructuredCostLearner.weights(c), 1e-9);
+        assertEquals(3, StructuredCostLearner.lengthCap(c), 1e-9);
+        for (LinkingTrainingSet.Instance<Pt> inst : set.instances) {
+            ILPSolver<Pt> s = new ILPSolver<>(inst.graph, c);
+            s.setNumThreads(1);
+            s.solve();
+            double[] phi = StructuredCostLearner.features(inst.graph, c, s.selectedNodes, s.selectedEdges);
+            assertEquals(w.length, phi.length);
+            assertTrue("track-length feature", phi[8] > 0);
+            double v = 0;
+            for (int k = 0; k < w.length; ++k) v += w[k] * phi[k];
+            assertEquals(s.getObjective(), v, 0.01 * (1 + Math.abs(v)));
+        }
+        // a null weight keeps the cap (in units of the distribution cost)
+        w[8] = 0;
+        StructuredCostLearner.setWeights(c, w);
+        w[8] = 2;
+        StructuredCostLearner.setWeights(c, w);
+        assertEquals(6, c.maxTrackLengthCost, 1e-9);
+    }
+
+    @Test
+    public void trackLengthCostScalesWithTheMean() { // relative standard deviation: the cost depends on length / mean
+        bacmman.plugins.plugins.linkers.ILPLinker l = new bacmman.plugins.plugins.linkers.ILPLinker();
+        bacmman.configuration.parameters.Parameter root = new bacmman.configuration.parameters.GroupParameter("root", l.getParameters());
+        ProcessingOptimizationBenchmark.findChoice(root, "Expected Track Length").setSelectedItem("GAUSSIAN");
+        bacmman.configuration.parameters.NumberParameter<?> mean = (bacmman.configuration.parameters.NumberParameter<?>) ProcessingOptimizationBenchmark.findByName(root, "Mean Length");
+        mean.setValue(10);
+        bacmman.processing.linking.TrackLengthDistribution d10 = l.getCosts().trackLength;
+        mean.setValue(20);
+        bacmman.processing.linking.TrackLengthDistribution d20 = l.getCosts().trackLength;
+        for (int len : new int[]{1, 5, 15, 25}) assertEquals(d10.cost(len), d20.cost(2 * len), 1e-9);
+        assertEquals(0.5 / (0.4 * 0.4), d20.cost(40), 1e-9); // default relative sd 0.4: sd 8 frames, cost 0.5 z² with z = (40 - 20) / 8
+    }
 }
