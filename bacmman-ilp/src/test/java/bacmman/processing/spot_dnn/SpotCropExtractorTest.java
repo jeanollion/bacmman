@@ -61,4 +61,16 @@ public class SpotCropExtractorTest {
         SpotCropExtractor.sample(source, new Point(1, 1), 0, 1, crop);
         assertTrue(crop.getPixel(7, 7, 0) > 0);
     }
+
+    @Test
+    public void testTrainerInstantiation() {
+        bacmman.plugins.plugins.docker_dl_trainers.SpotClassTraining t = new bacmman.plugins.plugins.docker_dl_trainers.SpotClassTraining().setCrop(16, 4);
+        org.json.simple.JSONObject conf = (org.json.simple.JSONObject) t.getConfiguration().getPythonConfiguration();
+        assertTrue(conf.containsKey("spot_parameters") && conf.containsKey("model_architecture"));
+        // extraction parameters JSON round trip (export task)
+        bacmman.plugins.plugins.docker_dl_trainers.SpotClassTraining t2 = new bacmman.plugins.plugins.docker_dl_trainers.SpotClassTraining();
+        t2.getExtractionParameterGroup().initFromJSONEntry(t.getExtractionParameterGroup().toJSONEntry());
+        assertEquals(16, t2.getCropSize());
+        assertEquals(4, t2.getMargin());
+    }
 }

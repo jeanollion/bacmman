@@ -81,7 +81,7 @@ public class SpotClassTraining implements DockerDLTrainer, DockerDLTrainer.Mixed
     BooleanParameter mixedPrecision = TrainingConfigurationParameter.getMixedPrecisionParameter(false);
     EnumChoiceParameter<TrainingConfigurationParameter.EXPORT_PRECISION> exportPrecision = TrainingConfigurationParameter.getExportPrecisionParameter();
     Parameter[] trainingParameters = new Parameter[]{TrainingConfigurationParameter.getStartEpochParameter(), TrainingConfigurationParameter.getValidationStepParameter(50), TrainingConfigurationParameter.getValidationFreqParameter(1), mixedPrecision, exportPrecision};
-    TrainingConfigurationParameter configuration = new TrainingConfigurationParameter("Configuration", false, false, false, false, trainingParameters, null, null, null, new Parameter[]{architecture, spotParameters}, null)
+    TrainingConfigurationParameter configuration = new TrainingConfigurationParameter("Configuration", false, false, false, false, trainingParameters, new Parameter[0], null, new Parameter[0], new Parameter[]{architecture, spotParameters}, new Parameter[0])
             .setEpochNumber(100).setStepNumber(200).setDockerImageRequirements(getDockerImageName(), null, null, null);
 
     public SpotClassTraining() {
