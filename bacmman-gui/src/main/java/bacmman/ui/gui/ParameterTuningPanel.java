@@ -149,7 +149,8 @@ public class ParameterTuningPanel {
         addPos.setToolTipText("Adds positions of the dataset whose objects are all curated");
         addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>Object classes of the other dataset are mapped to those of this dataset, and the curated tracks are extracted<br>(objects, links and images of the curated frames only) to a small dataset in Optimization/training_sets</html>");
         removeSet.setToolTipText("Removes the selected curated data from the list (nothing is deleted)");
-        setTable.setToolTipText("<html>Curated data. <em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation).<br><em>Role</em>: TRAIN (parameters are optimized on it), TEST (only evaluated), SPLIT (tracks alternate between optimization and evaluation)</html>");
+        setTable.setToolTipText("<html>Curated data. <em>Use</em>: stage(s) that use it (segmentation, tracking, both). <em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation).<br><em>Role</em>:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        setTable.getColumnModel().getColumn(4).setCellEditor(new DefaultCellEditor(new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new))));
         addSel.addActionListener(e -> addSelection());
         addPos.addActionListener(e -> addPositions());
         addOther.addActionListener(e -> addOtherDataset());
@@ -327,6 +328,7 @@ public class ParameterTuningPanel {
         } catch (RuntimeException e) {
             logger.debug("mode", e);
         }
+        pipelineMode = mode;
         List<String> stages = new ArrayList<>();
         updatingSettings = true;
         try {
@@ -363,6 +365,7 @@ public class ParameterTuningPanel {
             setModel.objectClass = objectClassIdx();
             setModel.fireTableDataChanged();
         }
+        updateUseEditor();
         refreshParameters();
         refreshLibrary();
     }
@@ -593,7 +596,7 @@ public class ParameterTuningPanel {
     class CuratedSetTableModel extends AbstractTableModel {
         final List<CuratedSetReference> sets = new ArrayList<>();
         int objectClass = -1;
-        final String[] columns = {"Dataset", "Selection / positions", "Excluded frames", "Role"};
+        final String[] columns = {"Dataset", "Selection / positions", "Use", "Excluded frames", "Role"};
 
         @Override
         public int getRowCount() {
@@ -612,7 +615,7 @@ public class ParameterTuningPanel {
 
         @Override
         public boolean isCellEditable(int r, int c) {
-            return c >= 2;
+            return c >= 2 && (c != 2 || useOptions().length > 1);
         }
 
         @Override
@@ -624,6 +627,8 @@ public class ParameterTuningPanel {
                 case 1:
                     return s.selection != null ? s.selection : (s.positions.isEmpty() ? "all positions" : String.join(", ", s.positions));
                 case 2:
+                    return s.use.name();
+                case 3:
                     return s.excludedFrames == null ? "" : s.excludedFrames;
                 default:
                     return s.role.name();
@@ -633,7 +638,7 @@ public class ParameterTuningPanel {
         @Override
         public void setValueAt(Object value, int r, int c) {
             CuratedSetReference s = sets.get(r);
-            if (c == 2) {
+            if (c == 3) {
                 String v = ((String) value).trim();
                 try {
                     CuratedSetReference.parseFrames(v);
@@ -641,30 +646,105 @@ public class ParameterTuningPanel {
                 } catch (RuntimeException e) {
                     JOptionPane.showMessageDialog(mainPanel, "Invalid frames: " + v + " (e.g. 0-4,10)");
                 }
-            } else if (c == 3) {
-                try {
-                    s.role = CuratedSetReference.ROLE.valueOf(((String) value).trim().toUpperCase());
-                } catch (RuntimeException e) {
-                    JOptionPane.showMessageDialog(mainPanel, "Role: TRAIN, TEST or SPLIT");
+            } else if (c == 4 && value != null) s.role = CuratedSetReference.ROLE.valueOf((String) value);
+            else if (c == 2 && value != null) {
+                CuratedSetReference.USE use = CuratedSetReference.USE.valueOf((String) value);
+                if (use.tracking() && !s.use.tracking() && s.selection != null && s.dataset == null) { // continuity is checked for tracking
+                    List<String> errors = checkSelection(s.selection, use);
+                    if (!errors.isEmpty()) {
+                        JOptionPane.showMessageDialog(mainPanel, "This selection cannot be used for tracking:\n" + String.join("\n", errors), "Curated data", JOptionPane.WARNING_MESSAGE);
+                        return;
+                    }
                 }
+                s.use = use;
             }
             fireTableRowsUpdated(r, r);
         }
     }
 
+    /** how segmentation and tracking steps of the pipeline of the current object class are run (null if it cannot be optimized) */
+    bacmman.data_structure.ProcessingSteps.MODE pipelineMode;
+
+    /**
+     * @return uses of curated data proposed for the pipeline: segmentation and / or tracking
+     */
+    CuratedSetReference.USE[] useOptions() {
+        if (pipelineMode == bacmman.data_structure.ProcessingSteps.MODE.SEGMENT_ONLY) return new CuratedSetReference.USE[]{CuratedSetReference.USE.SEGMENTATION};
+        if (pipelineMode == bacmman.data_structure.ProcessingSteps.MODE.JOINT) return new CuratedSetReference.USE[]{CuratedSetReference.USE.TRACKING};
+        return new CuratedSetReference.USE[]{CuratedSetReference.USE.BOTH, CuratedSetReference.USE.SEGMENTATION, CuratedSetReference.USE.TRACKING};
+    }
+
+    void updateUseEditor() {
+        setTable.getColumnModel().getColumn(2).setCellEditor(new DefaultCellEditor(new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new))));
+        CuratedSetReference.USE[] opts = useOptions();
+        for (CuratedSetReference s : setModel.sets) if (!Arrays.asList(opts).contains(s.use)) s.use = opts[0];
+        setModel.fireTableDataChanged();
+    }
+
+    /**
+     * @return errors of a selection of the current dataset used as curated data (see {@link CuratedTracks#check})
+     */
+    List<String> checkSelection(String selectionName, CuratedSetReference.USE use) {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        Selection sel = db.getSelectionDAO().getSelections().stream().filter(x -> x.getName().equals(selectionName)).findFirst().orElse(null);
+        if (sel == null) return Collections.singletonList("selection " + selectionName + " not found");
+        bacmman.plugins.ProcessingPipeline.PARENT_TRACK_MODE mode = null;
+        if (use.tracking()) {
+            try {
+                mode = bacmman.plugins.ProcessingPipeline.parentTrackMode(chain().instantiatePlugin());
+            } catch (RuntimeException e) { }
+        }
+        return CuratedTracks.check(db, oc, sel, mode, new int[1]);
+    }
+
+    /**
+     * Adds a selection of the current dataset: a selection of parent tracks (or ancestors), or a filter selection (e.g. curated objects, or objects of another class): parent tracks are generated from it. Checked: parent tracks not empty, continuity compatible with the pipeline for tracking
+     */
     void addSelection() {
         MasterDAO<?, ?> db = db();
-        if (db == null || db.getSelectionDAO() == null) return;
-        String[] names = db.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().toArray(String[]::new);
-        if (names.length == 0) {
+        int oc = objectClassIdx();
+        if (db == null || db.getSelectionDAO() == null || oc < 0) return;
+        List<Selection> sels = db.getSelectionDAO().getSelections().stream().sorted(Comparator.comparing(Selection::getName)).collect(Collectors.toList());
+        if (sels.isEmpty()) {
             JOptionPane.showMessageDialog(mainPanel, "No selection in this dataset");
             return;
         }
-        String s = (String) JOptionPane.showInputDialog(mainPanel, "Selection of curated parent tracks or of objects containing the curated objects", "Add curated selection", JOptionPane.PLAIN_MESSAGE, null, names, names[0]);
-        if (s == null) return;
-        setModel.sets.add(CuratedSetReference.ofSelection(s, CuratedSetReference.ROLE.SPLIT));
-        setModel.fireTableDataChanged();
-        updateButtons();
+        Experiment xp = db.getExperiment();
+        String[] items = sels.stream().map(x -> x.getName() + " (" + (x.getObjectClassIdx() < 0 ? "Viewfield" : xp.getStructure(x.getObjectClassIdx()).getName()) + ")").toArray(String[]::new);
+        JList<String> list = new JList<>(items);
+        list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        list.setSelectedIndex(0);
+        int parentOC = xp.experimentStructure.getParentObjectClassIdx(oc);
+        list.setToolTipText("<html>A selection of " + (parentOC < 0 ? "viewfields" : xp.getStructure(parentOC).getName()) + " (parent class) defines curated parent tracks.<br>A selection of another class is a filter: parent tracks are generated from it, and only objects within the selected objects are considered</html>");
+        JComboBox<String> use = new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new));
+        use.setToolTipText("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING: parent tracks must be continuous as required by the pipeline</li><li>BOTH</li></ul></html>");
+        JComboBox<String> role = new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new));
+        role.setSelectedItem(CuratedSetReference.ROLE.SPLIT.name());
+        role.setToolTipText("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        JPanel p = new JPanel(new BorderLayout(4, 4));
+        p.add(new JScrollPane(list), BorderLayout.CENTER);
+        JPanel opts = new JPanel(new GridLayout(0, 2, 4, 4));
+        opts.add(new JLabel("Use"));
+        opts.add(use);
+        opts.add(new JLabel("Role"));
+        opts.add(role);
+        p.add(opts, BorderLayout.SOUTH);
+        while (true) {
+            if (JOptionPane.showConfirmDialog(mainPanel, p, "Add curated selection", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION || list.getSelectedIndex() < 0) return;
+            Selection sel = sels.get(list.getSelectedIndex());
+            CuratedSetReference.USE u = CuratedSetReference.USE.valueOf((String) use.getSelectedItem());
+            List<String> errors = checkSelection(sel.getName(), u);
+            if (errors.isEmpty()) {
+                CuratedSetReference ref = CuratedSetReference.ofSelection(sel.getName(), CuratedSetReference.ROLE.valueOf((String) role.getSelectedItem()));
+                ref.use = u;
+                setModel.sets.add(ref);
+                setModel.fireTableDataChanged();
+                updateButtons();
+                return;
+            }
+            JOptionPane.showMessageDialog(mainPanel, "Selection " + sel.getName() + " cannot be used" + (u.tracking() ? " for tracking" : "") + ":\n" + String.join("\n", errors), "Add curated selection", JOptionPane.WARNING_MESSAGE);
+        }
     }
 
     void addPositions() {
@@ -675,7 +755,9 @@ public class ParameterTuningPanel {
         if (JOptionPane.showConfirmDialog(mainPanel, new JScrollPane(list), "Positions whose objects are all curated", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
         List<String> pos = list.getSelectedValuesList();
         if (pos.isEmpty()) return;
-        setModel.sets.add(CuratedSetReference.ofPositions(pos, CuratedSetReference.ROLE.SPLIT));
+        CuratedSetReference ref = CuratedSetReference.ofPositions(pos, CuratedSetReference.ROLE.SPLIT);
+        ref.use = useOptions()[0];
+        setModel.sets.add(ref);
         setModel.fireTableDataChanged();
         updateButtons();
     }
@@ -687,7 +769,7 @@ public class ParameterTuningPanel {
         MasterDAO<?, ?> db = db();
         int oc = objectClassIdx();
         if (db == null || oc < 0 || db.getDatasetDir() == null) return;
-        JFileChooser fc = new JFileChooser();
+        JFileChooser fc = new JFileChooser(GUI.getInstance() != null && GUI.getInstance().getWorkingDirectory() != null && !GUI.getInstance().getWorkingDirectory().isEmpty() ? new File(GUI.getInstance().getWorkingDirectory()) : db.getDatasetDir().getParent().toFile());
         fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
         fc.setDialogTitle("Dataset directory (additional curated data)");
         if (fc.showOpenDialog(mainPanel) != JFileChooser.APPROVE_OPTION) return;
@@ -701,65 +783,112 @@ public class ParameterTuningPanel {
             return;
         }
         Experiment target = db.getExperiment(), source = other.getExperiment();
-        // dialog: selection + object class mapping + name
+        // dialog: curated data (selection or positions), object class mapping (needed classes only), name, use, role. OK only when all needed classes are mapped
         List<Integer> required = bacmman.data_structure.SubsetDatasetExtractor.requiredObjectClasses(target, oc);
         Map<Integer, Integer> defaults = bacmman.data_structure.SubsetDatasetExtractor.mappingByName(target, source, required);
         String[] sourceClasses = new String[source.getStructureCount() + 1];
-        sourceClasses[0] = "(none)";
+        sourceClasses[0] = "(choose)";
         for (int i = 0; i < source.getStructureCount(); ++i) sourceClasses[i + 1] = source.getStructure(i).getName();
-        JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
-        List<String> selOptions = new ArrayList<>();
-        selOptions.add("(all positions)");
-        if (other.getSelectionDAO() != null) other.getSelectionDAO().getSelections().stream().map(Selection::getName).sorted().forEach(selOptions::add);
-        JComboBox<String> selection = new JComboBox<>(selOptions.toArray(new String[0]));
-        selection.setToolTipText("Curated selection of the other dataset: whole parent tracks, or objects of a class containing the curated objects");
-        p.add(new JLabel("Curated data of " + other.getDBName()));
-        p.add(selection);
+        JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(mainPanel), "Extract curated data of " + other.getDBName(), Dialog.ModalityType.APPLICATION_MODAL);
+        JPanel p = new JPanel(new GridBagLayout());
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(2, 4, 2, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+        g.gridy = 0;
+        JRadioButton bySel = new JRadioButton("Selection"), byPos = new JRadioButton("Positions");
+        ButtonGroup bg = new ButtonGroup();
+        bg.add(bySel);
+        bg.add(byPos);
+        List<Selection> otherSels = other.getSelectionDAO() == null ? Collections.emptyList() : other.getSelectionDAO().getSelections().stream().sorted(Comparator.comparing(Selection::getName)).collect(Collectors.toList());
+        JComboBox<String> selection = new JComboBox<>(otherSels.stream().map(x -> x.getName() + " (" + (x.getObjectClassIdx() < 0 ? "Viewfield" : source.getStructure(x.getObjectClassIdx()).getName()) + ")").toArray(String[]::new));
+        selection.setToolTipText("Curated selection of the other dataset: parent tracks, or a filter (objects of another class)");
+        JList<String> posList = new JList<>(source.getPositionsAsString());
+        posList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        posList.setVisibleRowCount(4);
+        posList.setToolTipText("Positions whose objects are all curated");
+        (otherSels.isEmpty() ? byPos : bySel).setSelected(true);
+        bySel.setEnabled(!otherSels.isEmpty());
+        g.gridx = 0; p.add(bySel, g); g.gridx = 1; p.add(selection, g); g.gridy++;
+        g.gridx = 0; p.add(byPos, g); g.gridx = 1; p.add(new JScrollPane(posList), g); g.gridy++;
+        g.gridx = 0; g.gridwidth = 2; p.add(new JLabel("<html><b>Object classes</b> needed by the processing chain of " + target.getStructure(oc).getName() + "</html>"), g); g.gridwidth = 1; g.gridy++;
         Map<Integer, JComboBox<String>> combos = new LinkedHashMap<>();
+        JButton ok = new JButton("Extract"), cancelB = new JButton("Cancel");
+        JLabel status = new JLabel(" ");
+        status.setForeground(Color.red.darker());
+        Map<Integer, Integer> mapping = new LinkedHashMap<>();
+        Runnable validate = () -> {
+            mapping.clear();
+            combos.forEach((t, c) -> mapping.put(t, c.getSelectedIndex() <= 0 ? null : c.getSelectedIndex() - 1));
+            boolean all = mapping.values().stream().allMatch(Objects::nonNull);
+            List<String> errors = all ? bacmman.data_structure.SubsetDatasetExtractor.validate(target, source, mapping) : Collections.singletonList("map all the object classes");
+            boolean data = bySel.isSelected() ? selection.getSelectedIndex() >= 0 : !posList.getSelectedValuesList().isEmpty();
+            if (errors.isEmpty() && !data) errors = Collections.singletonList("choose a selection or positions");
+            status.setText(errors.isEmpty() ? " " : "<html>" + String.join("<br>", errors) + "</html>");
+            ok.setEnabled(errors.isEmpty());
+            dialog.pack();
+        };
         for (int t : required) {
             JComboBox<String> c = new JComboBox<>(sourceClasses);
             Integer d = defaults.get(t);
             c.setSelectedIndex(d == null ? 0 : d + 1);
-            c.setToolTipText("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + (t == oc ? " (curated objects)" : " (needed by the processing chain: parent, segmentation parent or referenced by a plugin)"));
+            String why = t == oc ? "curated objects" : (t == target.experimentStructure.getParentObjectClassIdx(oc) ? "parent class" : (t == target.experimentStructure.getSegmentationParentObjectClassIdx(oc) ? "segmentation parent" : "referenced by the segmenter / tracker, or ancestor"));
+            c.setToolTipText("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + " (" + why + ")");
+            c.addActionListener(e -> validate.run());
             combos.put(t, c);
-            p.add(new JLabel(target.getStructure(t).getName() + (t == oc ? " (curated)" : "") + " ←"));
-            p.add(c);
+            g.gridx = 0; p.add(new JLabel(target.getStructure(t).getName() + " (" + why + ") ←"), g); g.gridx = 1; p.add(c, g); g.gridy++;
         }
         JTextField name = new JTextField(OptimizationLibrarySafe.name(other.getDBName()));
         name.setToolTipText("Name of the extracted training set (sub-folder of Optimization/training_sets of this dataset)");
-        p.add(new JLabel("Training set name"));
-        p.add(name);
-        JComboBox<String> role = new JComboBox<>(new String[]{"TRAIN", "TEST", "SPLIT"});
-        role.setToolTipText("TRAIN: parameters are optimized on it; TEST: only evaluated; SPLIT: tracks alternate between optimization and evaluation");
-        p.add(new JLabel("Role"));
-        p.add(role);
-        Map<Integer, Integer> mapping = new LinkedHashMap<>();
-        while (true) {
-            if (JOptionPane.showConfirmDialog(mainPanel, p, "Extract curated data of another dataset", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) {
-                other.clearCache(true, true, true);
+        JComboBox<String> use = new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new));
+        use.setToolTipText("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING</li><li>BOTH</li></ul></html>");
+        JComboBox<String> role = new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new));
+        role.setToolTipText("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        g.gridx = 0; p.add(new JLabel("Training set name"), g); g.gridx = 1; p.add(name, g); g.gridy++;
+        g.gridx = 0; p.add(new JLabel("Use"), g); g.gridx = 1; p.add(use, g); g.gridy++;
+        g.gridx = 0; p.add(new JLabel("Role"), g); g.gridx = 1; p.add(role, g); g.gridy++;
+        g.gridx = 0; g.gridwidth = 2; p.add(status, g); g.gridy++;
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        buttons.add(ok);
+        buttons.add(cancelB);
+        p.add(buttons, g);
+        bySel.addActionListener(e -> validate.run());
+        byPos.addActionListener(e -> validate.run());
+        selection.addActionListener(e -> validate.run());
+        posList.addListSelectionListener(e -> validate.run());
+        boolean[] accepted = new boolean[1];
+        ok.addActionListener(e -> {
+            Path out = db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(TRAINING_SETS).resolve(OptimizationLibrarySafe.name(name.getText().trim()));
+            if (name.getText().trim().isEmpty() || java.nio.file.Files.exists(out)) {
+                JOptionPane.showMessageDialog(dialog, name.getText().trim().isEmpty() ? "Name is required" : "A training set named " + name.getText().trim() + " already exists");
                 return;
             }
-            mapping.clear();
-            combos.forEach((t, c) -> mapping.put(t, c.getSelectedIndex() == 0 ? null : c.getSelectedIndex() - 1));
-            List<String> errors = new ArrayList<>(bacmman.data_structure.SubsetDatasetExtractor.validate(target, source, mapping));
-            if (name.getText().trim().isEmpty()) errors.add("name is required");
-            Path out = db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(TRAINING_SETS).resolve(OptimizationLibrarySafe.name(name.getText().trim()));
-            if (java.nio.file.Files.exists(out)) errors.add("a training set named " + name.getText().trim() + " already exists");
-            if (errors.isEmpty()) break;
-            JOptionPane.showMessageDialog(mainPanel, String.join("\n", errors), "Extract curated data", JOptionPane.WARNING_MESSAGE);
+            accepted[0] = true;
+            dialog.dispose();
+        });
+        cancelB.addActionListener(e -> dialog.dispose());
+        dialog.setContentPane(p);
+        validate.run();
+        dialog.setLocationRelativeTo(mainPanel);
+        dialog.setVisible(true);
+        if (!accepted[0]) {
+            other.clearCache(true, true, true);
+            return;
         }
         Path out = db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(TRAINING_SETS).resolve(OptimizationLibrarySafe.name(name.getText().trim()));
-        String sel = selection.getSelectedIndex() == 0 ? null : (String) selection.getSelectedItem();
+        String sel = bySel.isSelected() ? otherSels.get(selection.getSelectedIndex()).getName() : null;
+        List<String> positions = byPos.isSelected() ? posList.getSelectedValuesList() : Collections.emptyList();
         CuratedSetReference.ROLE r = CuratedSetReference.ROLE.valueOf((String) role.getSelectedItem());
+        CuratedSetReference.USE u = CuratedSetReference.USE.valueOf((String) use.getSelectedItem());
         String daoType = db.getClass().getSimpleName().toLowerCase().contains("mapdb") ? "MapDB" : "ObjectBox";
         log("extracting curated data of " + other.getDBName() + " to " + out + " …");
         Thread t = new Thread(() -> {
             MasterDAO<?, ?> subset = null;
             try {
                 Selection s = sel == null ? null : other.getSelectionDAO().getSelections().stream().filter(x -> x.getName().equals(sel)).findFirst().orElse(null);
-                subset = bacmman.data_structure.SubsetDatasetExtractor.extract(other, s, Collections.emptyList(), target, mapping, out, daoType, m -> SwingUtilities.invokeLater(() -> log(m)));
-                CuratedSetReference ref = sel == null ? CuratedSetReference.ofPositions(Collections.emptyList(), r) : CuratedSetReference.ofSelection(sel, r);
+                subset = bacmman.data_structure.SubsetDatasetExtractor.extract(other, s, positions, target, mapping, out, daoType, m -> SwingUtilities.invokeLater(() -> log(m)));
+                CuratedSetReference ref = sel == null ? CuratedSetReference.ofPositions(positions, r) : CuratedSetReference.ofSelection(sel, r);
                 ref.setDataset(out);
+                ref.use = u;
                 SwingUtilities.invokeLater(() -> {
                     setModel.sets.add(ref);
                     setModel.fireTableDataChanged();
@@ -907,7 +1036,9 @@ public class ParameterTuningPanel {
             Collections.reverse(names); // most recent first
             for (String n : names) {
                 try {
-                    runModel.addElement(lib.readRun(oc, n));
+                    OptimizationRun r = lib.readRun(oc, n);
+                    if (r.status == OptimizationRun.STATUS.FAILED) continue; // failed runs are not listed
+                    runModel.addElement(r);
                 } catch (IOException e) {
                     logger.debug("invalid run file", e);
                 }

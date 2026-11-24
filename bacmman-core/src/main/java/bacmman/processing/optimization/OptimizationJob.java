@@ -218,10 +218,12 @@ public class OptimizationJob implements Runnable {
             writeStatus("running", null, true);
             history = Files.newBufferedWriter(runDir.resolve(OptimizationLibrary.HISTORY_FILE), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             history.write("evaluation;stage;stageEvaluation;score;bestScore;values;metrics\n");
-            // curated data
-            List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
+            // curated data: each set is used for the segmentation stage, the tracking stage or both
+            ProcessingPipeline.PARENT_TRACK_MODE trackMode = ProcessingPipeline.parentTrackMode(pipeline.instantiatePlugin());
+            List<CuratedTracks.Track> segTrain = new ArrayList<>(), segTest = new ArrayList<>(), trackTrain = new ArrayList<>(), trackTest = new ArrayList<>();
             for (CuratedSetReference ref : run.curatedSets) {
-                CuratedTracks ct = ref.load(db, opened, run.objectClassIdx);
+                CuratedTracks ct = ref.load(db, opened, run.objectClassIdx, trackMode);
+                List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
                 switch (ref.role) {
                     case TRAIN:
                         train.addAll(ct.getTracks());
@@ -234,69 +236,88 @@ public class OptimizationJob implements Runnable {
                         train.addAll(split.get(0));
                         test.addAll(split.get(1));
                 }
+                if (ref.use.segmentation()) {
+                    segTrain.addAll(train);
+                    segTest.addAll(test);
+                }
+                if (ref.use.tracking()) {
+                    trackTrain.addAll(train);
+                    trackTest.addAll(test);
+                }
             }
-            if (train.isEmpty()) throw new IllegalArgumentException("No curated track to optimize parameters");
-            log.accept(String.format("optimization of %s: %d curated tracks (%d objects) for optimization, %d for evaluation", run.objectClass, train.size(), train.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), test.size()));
-            // optimizer
             OptimizationSettings settings = run.settings;
-            ProcessingOptimizer opt = new ProcessingOptimizer(pipeline, run.objectClassIdx, train);
-            optimizer = opt;
-            if (cancelled) opt.cancel();
-            current = opt.getPipeline();
-            OptimizationProblem segProblem = settings.getProblem(opt.getPipeline(), OptimizationHint.STAGE.SEGMENTATION), trackProblem = settings.getProblem(opt.getPipeline(), OptimizationHint.STAGE.TRACKING);
-            if (segProblem instanceof SegmentationProblem) opt.setSegmentationObjective(((SegmentationProblem) segProblem).getObjective());
-            if (trackProblem instanceof TrackingProblem) opt.setTrackingObjective(((TrackingProblem) trackProblem).getObjective());
-            opt.setLogger(log);
-            BufferedWriter h = history;
-            opt.setProgressListener(p -> {
-                try {
-                    synchronized (h) {
-                        h.write(p.evaluation + ";" + p.stage + ";" + p.stageEvaluation + ";" + p.score.value + ";" + p.bestScore + ";" + new org.json.simple.JSONObject(p.values).toJSONString() + ";" + new org.json.simple.JSONObject(p.score.metrics).toJSONString() + "\n");
-                        h.flush();
-                    }
-                } catch (IOException e) {
-                    logger.error("Could not write history", e);
-                }
-                synchronized (run) {
-                    run.evaluations = p.evaluation;
-                }
-                if (progressListener != null) progressListener.accept(p);
-                writeStatus("running", p, false);
-                checkControl(p);
-            });
+            ProcessingSteps.MODE mode = ProcessingSteps.getMode(pipeline.instantiatePlugin());
+            if (mode == null) throw new IllegalArgumentException("The processing pipeline cannot be optimized");
+            boolean segStage = mode != ProcessingSteps.MODE.JOINT && isSelected(OptimizationHint.STAGE.SEGMENTATION);
+            boolean trackStage = mode != ProcessingSteps.MODE.SEGMENT_ONLY && isSelected(OptimizationHint.STAGE.TRACKING);
+            // parameters
+            List<OptimizationSettings.Resolved> resolved = settings.resolve(pipeline);
+            List<ParameterSpec> all = OptimizationSettings.specs(resolved, OptimizationHint.STAGE.ANY);
+            List<ParameterSpec> seg = mode == ProcessingSteps.MODE.JOINT ? Collections.emptyList() : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.SEGMENTATION);
+            List<ParameterSpec> track = mode == ProcessingSteps.MODE.JOINT ? all : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.TRACKING);
+            segStage = segStage && seg.stream().anyMatch(ParameterSpec::isOptimized);
+            if (mode == ProcessingSteps.MODE.SEGMENT_ONLY || !trackStage) {
+                if (isSelected(OptimizationHint.STAGE.TRACKING) && mode == ProcessingSteps.MODE.SEGMENT_ONLY && track.stream().anyMatch(ParameterSpec::isOptimized)) log.accept("tracking parameters are not optimized: the pipeline has no tracker");
+            }
+            trackStage = trackStage && track.stream().anyMatch(ParameterSpec::isOptimized);
+            if (!segStage && !trackStage) throw new IllegalArgumentException("No parameter selected for optimization in the selected stage(s)");
+            if (segStage && segTrain.isEmpty()) throw new IllegalArgumentException("No curated track for the segmentation stage (curated data used for segmentation, role TRAIN or SPLIT)");
+            if (trackStage && trackTrain.isEmpty()) throw new IllegalArgumentException("No curated track for the tracking stage (curated data used for tracking, role TRAIN or SPLIT)");
+            List<ParameterSpec> optimized = new ArrayList<>();
+            if (segStage) optimized.addAll(seg);
+            if (trackStage) optimized.addAll(track);
+            for (ParameterSpec sp : optimized) if (sp.isOptimized() && sp.isActive(pipeline)) run.initialValues.put(sp.getPath(), OptimizationRun.getValue(sp.get(pipeline)));
             if (cachePreFilteredImages) {
                 try {
                     cache = new PreFilterCache(library.getDirectory());
-                    opt.setPreFilterCache(cache);
                 } catch (IOException e) {
                     log.accept("pre-filtered images will not be cached: " + e.getMessage());
                 }
             }
-            // parameters
-            List<OptimizationSettings.Resolved> resolved = settings.resolve(opt.getPipeline());
-            List<ParameterSpec> all = OptimizationSettings.specs(resolved, OptimizationHint.STAGE.ANY);
-            if (all.stream().noneMatch(ParameterSpec::isOptimized)) throw new IllegalArgumentException("No parameter selected for optimization");
-            if (!run.stages.isEmpty()) {
-                Set<List<String>> inStages = resolved.stream().filter(r -> isSelected(r.stage) || opt.getMode() == ProcessingSteps.MODE.JOINT).map(r -> r.spec.getPath()).collect(Collectors.toSet());
-                all.removeIf(sp -> !inStages.contains(sp.getPath()));
+            OptimizationProblem segProblem = settings.getProblem(pipeline, OptimizationHint.STAGE.SEGMENTATION), trackProblem = settings.getProblem(pipeline, OptimizationHint.STAGE.TRACKING);
+            BufferedWriter h = history;
+            PreFilterCache fcache = cache;
+            java.util.function.BiFunction<PluginParameter<ProcessingPipeline>, List<CuratedTracks.Track>, ProcessingOptimizer> newOptimizer = (pp, tracks) -> {
+                ProcessingOptimizer o = new ProcessingOptimizer(pp, run.objectClassIdx, tracks);
+                if (segProblem instanceof SegmentationProblem) o.setSegmentationObjective(((SegmentationProblem) segProblem).getObjective());
+                if (trackProblem instanceof TrackingProblem) o.setTrackingObjective(((TrackingProblem) trackProblem).getObjective());
+                o.setLogger(log);
+                o.setProgressListener(p -> {
+                    try {
+                        synchronized (h) {
+                            h.write(p.evaluation + ";" + p.stage + ";" + p.stageEvaluation + ";" + p.score.value + ";" + p.bestScore + ";" + new org.json.simple.JSONObject(p.values).toJSONString() + ";" + new org.json.simple.JSONObject(p.score.metrics).toJSONString() + "\n");
+                            h.flush();
+                        }
+                    } catch (IOException e) {
+                        logger.error("Could not write history", e);
+                    }
+                    synchronized (run) {
+                        run.evaluations = Math.max(run.evaluations, p.evaluation);
+                    }
+                    if (progressListener != null) progressListener.accept(p);
+                    writeStatus("running", p, false);
+                    checkControl(p);
+                });
+                if (fcache != null) o.setPreFilterCache(fcache);
+                optimizer = o;
+                current = o.getPipeline();
+                if (cancelled) o.cancel();
+                return o;
+            };
+            log.accept(String.format("optimization of %s: segmentation stage: %s, tracking stage: %s", run.objectClass, segStage ? describe(segTrain, segTest) : "no", trackStage ? describe(trackTrain, trackTest) : "no"));
+            PluginParameter<ProcessingPipeline> stagePipeline = pipeline;
+            if (segStage) {
+                ProcessingOptimizer opt = newOptimizer.apply(stagePipeline, segTrain);
+                configureStage(opt, OptimizationHint.STAGE.SEGMENTATION);
+                runStage(opt, "segmentation stage", seg, segTest, () -> opt.optimizeSegmentation(seg), tr -> opt.evaluateSegmentation(tr));
+                stagePipeline = opt.getPipeline(); // the tracking stage starts from the optimized segmentation
             }
-            for (ParameterSpec s : all) if (s.isOptimized() && s.isActive(opt.getPipeline())) run.initialValues.put(s.getPath(), OptimizationRun.getValue(s.get(opt.getPipeline())));
-            ProcessingSteps.MODE mode = opt.getMode();
-            if (mode == ProcessingSteps.MODE.JOINT) {
-                if (isSelected(OptimizationHint.STAGE.TRACKING)) {
+            if (trackStage && !cancelled) {
+                ProcessingOptimizer opt = newOptimizer.apply(stagePipeline, trackTrain);
+                if (mode == ProcessingSteps.MODE.JOINT) {
                     configureStage(opt, OptimizationHint.STAGE.TRACKING);
-                    runStage(opt, "joint stage", all, test, () -> opt.optimizeJoint(all), tr -> opt.evaluatePipeline(tr));
-                }
-            } else {
-                List<ParameterSpec> seg = OptimizationSettings.specs(resolved, OptimizationHint.STAGE.SEGMENTATION);
-                List<ParameterSpec> track = OptimizationSettings.specs(resolved, OptimizationHint.STAGE.TRACKING);
-                if (isSelected(OptimizationHint.STAGE.SEGMENTATION) && seg.stream().anyMatch(ParameterSpec::isOptimized)) {
-                    configureStage(opt, OptimizationHint.STAGE.SEGMENTATION);
-                    runStage(opt, "segmentation stage", seg, test, () -> opt.optimizeSegmentation(seg), tr -> opt.evaluateSegmentation(tr));
-                }
-                boolean tracking = isSelected(OptimizationHint.STAGE.TRACKING) && mode == ProcessingSteps.MODE.SEGMENT_THEN_TRACK;
-                if (!tracking && isSelected(OptimizationHint.STAGE.TRACKING) && track.stream().anyMatch(ParameterSpec::isOptimized)) log.accept("tracking parameters are not optimized: the pipeline has no tracker");
-                if (tracking && !opt.isCancelled()) {
+                    runStage(opt, "joint stage", track, trackTest, () -> opt.optimizeJoint(track), tr -> opt.evaluatePipeline(tr));
+                } else {
                     if (hasQualityCalibrated(opt.getPipeline()) && opt.getTrackingObjective() instanceof AOGMObjective) {
                         QualityCalibration c = opt.calibrateQuality(((AOGMObjective) opt.getTrackingObjective()).getMatcher());
                         if (c != null) {
@@ -308,16 +329,16 @@ public class OptimizationJob implements Runnable {
                         }
                     }
                     configureStage(opt, OptimizationHint.STAGE.TRACKING);
-                    if (track.stream().anyMatch(ParameterSpec::isOptimized)) runStage(opt, "tracking stage", track, test, () -> opt.optimizeLinking(track), tr -> opt.evaluateTracking(tr));
+                    runStage(opt, "tracking stage", track, trackTest, () -> opt.optimizeLinking(track), tr -> opt.evaluateTracking(tr));
                 }
             }
-            recordBest(all);
-            run.status = opt.isCancelled() ? OptimizationRun.STATUS.CANCELLED : OptimizationRun.STATUS.DONE;
-            ProcessingChain optimized = new ProcessingChain(chain.getName());
-            optimized.setContentFrom(chain);
-            OptimizationRun.setValues(optimized, run.optimizedValues);
-            if (run.calibrationQ50 != null) ProcessingOptimizer.setQualityCalibration(optimized, new QualityCalibration(run.calibrationQ50, run.calibrationSlope, 0, 0, Double.NaN), run.missedObjectCostRatio == null ? Double.NaN : run.missedObjectCostRatio);
-            library.writeProcessingChain(run, OptimizationLibrary.PROCESSING_FILE, optimized);
+            recordBest(optimized);
+            run.status = cancelled ? OptimizationRun.STATUS.CANCELLED : OptimizationRun.STATUS.DONE;
+            ProcessingChain optimizedChain = new ProcessingChain(chain.getName());
+            optimizedChain.setContentFrom(chain);
+            OptimizationRun.setValues(optimizedChain, run.optimizedValues);
+            if (run.calibrationQ50 != null) ProcessingOptimizer.setQualityCalibration(optimizedChain, new QualityCalibration(run.calibrationQ50, run.calibrationSlope, 0, 0, Double.NaN), run.missedObjectCostRatio == null ? Double.NaN : run.missedObjectCostRatio);
+            library.writeProcessingChain(run, OptimizationLibrary.PROCESSING_FILE, optimizedChain);
         } catch (Throwable t) {
             logger.error("Optimization failed", t);
             run.status = OptimizationRun.STATUS.FAILED;
@@ -361,6 +382,10 @@ public class OptimizationJob implements Runnable {
         opt.setParameterSearch(search);
         Integer max = run.settings.getMaxEvaluations(stage);
         opt.setMaxEvaluations(max == null ? 60 : max);
+    }
+
+    static String describe(List<CuratedTracks.Track> train, List<CuratedTracks.Track> test) {
+        return String.format("%d curated tracks (%d objects) for optimization, %d for evaluation", train.size(), train.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), test.size());
     }
 
     interface Evaluator {

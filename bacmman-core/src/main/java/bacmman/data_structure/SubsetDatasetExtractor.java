@@ -33,23 +33,35 @@ public class SubsetDatasetExtractor {
     static final Logger logger = LoggerFactory.getLogger(SubsetDatasetExtractor.class);
 
     /**
-     * @return object classes of {@param target} needed to run the processing chain of {@param objectClassIdx}: the class, its parents and segmentation parents, and the classes referenced by parameters of its processing chain (with their parents), in hierarchical order
+     * @return object classes of {@param target} needed to run the processing chain of {@param objectClassIdx}, in hierarchical order: the class, its parent, its segmentation parent (if different), the object classes referenced by the parameters of the segmenter / tracker of the pipeline, and the ancestors of these classes (needed to store their objects)
      */
     public static List<Integer> requiredObjectClasses(Experiment target, int objectClassIdx) {
         Set<Integer> res = new HashSet<>();
         Deque<Integer> queue = new ArrayDeque<>();
         queue.add(objectClassIdx);
+        queue.add(target.experimentStructure.getSegmentationParentObjectClassIdx(objectClassIdx));
         Set<Integer> referenced = new HashSet<>();
-        collectReferencedClasses(target.getStructure(objectClassIdx).getProcessingPipelineParameter(), referenced);
+        collectScopeReferencedClasses(target.getStructure(objectClassIdx).getProcessingPipelineParameter(), referenced, false);
         queue.addAll(referenced);
-        while (!queue.isEmpty()) {
+        while (!queue.isEmpty()) { // with ancestors
             int oc = queue.poll();
             if (oc < 0 || !res.add(oc)) continue;
             queue.add(target.experimentStructure.getParentObjectClassIdx(oc));
-            queue.add(target.experimentStructure.getSegmentationParentObjectClassIdx(oc));
         }
         int[] order = target.experimentStructure.getStructuresInHierarchicalOrderAsArray();
         return Arrays.stream(order).filter(res::contains).boxed().collect(Collectors.toList());
+    }
+
+    /**
+     * object classes referenced by parameters of the segmenter / tracker plugins of a processing chain (and their nested plugins), not by pre / post filters
+     */
+    static void collectScopeReferencedClasses(Parameter p, Set<Integer> res, boolean inScope) {
+        if (p instanceof bacmman.configuration.parameters.PluginParameter && ((bacmman.configuration.parameters.PluginParameter<?>) p).isOnePluginSet()) {
+            Class<?> c = ((bacmman.configuration.parameters.PluginParameter<?>) p).getSelectedPluginClass();
+            if (bacmman.plugins.Segmenter.class.isAssignableFrom(c) || bacmman.plugins.Tracker.class.isAssignableFrom(c)) inScope = true;
+        }
+        if (inScope && p instanceof ObjectClassParameterAbstract) for (int i : ((ObjectClassParameterAbstract<?>) p).getSelectedIndices()) if (i >= 0) res.add(i);
+        if (p instanceof ContainerParameter) for (Object c : ((ContainerParameter<?, ?>) p).getChildren()) collectScopeReferencedClasses((Parameter) c, res, inScope);
     }
 
     static void collectReferencedClasses(Parameter p, Set<Integer> res) {

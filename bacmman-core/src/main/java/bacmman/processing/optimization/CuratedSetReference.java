@@ -35,6 +35,17 @@ public class CuratedSetReference {
     /** excluded frames, e.g. "0-4,10" */
     public String excludedFrames;
     public ROLE role = ROLE.SPLIT;
+    /** stages of the optimization that use this set */
+    public enum USE {
+        SEGMENTATION, TRACKING, BOTH;
+        public boolean segmentation() {
+            return this != TRACKING;
+        }
+        public boolean tracking() {
+            return this != SEGMENTATION;
+        }
+    }
+    public USE use = USE.BOTH;
 
     public CuratedSetReference() {}
 
@@ -68,6 +79,13 @@ public class CuratedSetReference {
      * @param objectClassIdx optimized object class (in the current dataset)
      */
     public CuratedTracks load(MasterDAO<?, ?> currentDB, Map<Path, MasterDAO<?, ?>> openedDBs, int objectClassIdx) throws Exception {
+        return load(currentDB, openedDBs, objectClassIdx, null);
+    }
+
+    /**
+     * @param parentTrackMode continuity required by the processing pipeline, checked for sets used for tracking (null: not checked)
+     */
+    public CuratedTracks load(MasterDAO<?, ?> currentDB, Map<Path, MasterDAO<?, ?>> openedDBs, int objectClassIdx, bacmman.plugins.ProcessingPipeline.PARENT_TRACK_MODE parentTrackMode) throws Exception {
         MasterDAO<?, ?> db = currentDB;
         if (dataset != null) {
             Path dir = Paths.get(dataset).toAbsolutePath().normalize();
@@ -90,7 +108,7 @@ public class CuratedSetReference {
         if (selection != null) {
             Selection sel = db.getSelectionDAO() == null ? null : db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(selection)).findFirst().orElse(null);
             if (sel == null) throw new IllegalArgumentException("Selection " + selection + " not found in dataset " + db.getDBName());
-            res = CuratedTracks.fromSelection(db, oc, sel);
+            res = CuratedTracks.fromSelection(db, oc, sel, use.tracking() ? parentTrackMode : null);
         } else {
             List<String> pos = positions.isEmpty() ? Arrays.asList(xp.getPositionsAsString()) : positions;
             res = CuratedTracks.fromPositions(db, oc, pos);
@@ -132,6 +150,7 @@ public class CuratedSetReference {
         if (objectClass != null) res.put("objectClass", objectClass);
         if (excludedFrames != null) res.put("excludedFrames", excludedFrames);
         res.put("role", role.name());
+        if (use != USE.BOTH) res.put("use", use.name());
         return res;
     }
 
@@ -143,11 +162,12 @@ public class CuratedSetReference {
         r.objectClass = (String) json.get("objectClass");
         r.excludedFrames = (String) json.get("excludedFrames");
         if (json.containsKey("role")) r.role = ROLE.valueOf((String) json.get("role"));
+        if (json.containsKey("use")) r.use = USE.valueOf((String) json.get("use"));
         return r;
     }
 
     @Override
     public String toString() {
-        return (dataset == null ? "" : Paths.get(dataset).getFileName() + ":") + (selection != null ? selection : "positions " + positions) + " (" + role + ")";
+        return (dataset == null ? "" : Paths.get(dataset).getFileName() + ":") + (selection != null ? selection : "positions " + positions) + " (" + role + (use == USE.BOTH ? "" : ", " + use.name().toLowerCase()) + ")";
     }
 }

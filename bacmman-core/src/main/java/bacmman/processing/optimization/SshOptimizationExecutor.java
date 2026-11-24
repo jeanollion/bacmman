@@ -30,7 +30,7 @@ import java.util.stream.Collectors;
  *     <li>the run directory (run file, history, status, optimized processing chain, log) is pulled periodically to the local library: progress is reported to the listener of the job, and the local run file records the host, remote directory and pid, so that a run can be re-attached after a restart ({@link #attach})</li>
  *     <li>cancel / pause / resume are commands of the control file ({@link JobControl}), pushed immediately</li>
  * </ol>
- * Requirements: bacmman installed on the host (classpath of the host configuration), pre-processed images (source images are not copied), output directories inside the dataset directory.
+ * Requirements: bacmman installed on the host (classpath of the host configuration), output directories inside the dataset directory. Pre-processed images are copied; for positions without pre-processing (input images read directly), pre-processed images are written from the input images (input images are not copied).
  */
 public class SshOptimizationExecutor implements OptimizationExecutor {
     static final Logger logger = LoggerFactory.getLogger(SshOptimizationExecutor.class);
@@ -203,13 +203,38 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
         Experiment xp = db.getExperiment();
         String relOut = relative(dsDir, xp.getOutputDirectory(), "output");
         String relImg = relative(dsDir, xp.getOutputImageDirectory(), "image");
-        for (String p : positions) { // source images are not copied: pre-processed images are required
-            Path pDir = dsDir.resolve(relImg).resolve(p);
+        // images: pre-processed images are pushed. Positions without pre-processing read their input images directly (bypass): input images are not copied, pre-processed images are written from them instead
+        List<String> bypass = new ArrayList<>();
+        for (String p : positions) {
+            Path pDir = dsDir.resolve(relImg).resolve(p).resolve("pre_processed");
             boolean images;
             try (java.util.stream.Stream<Path> s = Files.isDirectory(pDir) ? Files.list(pDir) : java.util.stream.Stream.empty()) {
                 images = s.anyMatch(f -> f.getFileName().toString().toLowerCase().matches(".*\\.tiff?"));
             }
-            if (!images) throw new IOException("No pre-processed images for position " + p + " of dataset " + db.getDBName() + ": run pre-processing before a remote optimization");
+            if (images) continue;
+            bacmman.configuration.experiment.Position pos = xp.getPosition(p);
+            if (pos == null || !pos.getPreProcessingChain().isEmpty(true)) throw new IOException("No pre-processed images for position " + p + " of dataset " + db.getDBName() + ": run pre-processing before a remote optimization (pre-processing is configured for this position)");
+            bypass.add(p);
+        }
+        if (!bypass.isEmpty()) {
+            Path staging = Files.createTempDirectory("bacmman-remote-images");
+            try {
+                for (String p : bypass) {
+                    bacmman.configuration.experiment.Position pos = xp.getPosition(p);
+                    bacmman.data_structure.dao.LocalTIFImageDAO out = new bacmman.data_structure.dao.LocalTIFImageDAO(p, staging.resolve(relImg).toString(), c -> false);
+                    int frames = pos.getFrameNumber(false), channels = xp.getChannelImageCount(true);
+                    for (int c = 0; c < channels; ++c) {
+                        for (int f = 0; f < frames; ++f) {
+                            bacmman.image.Image im = pos.getImageDAO().openPreProcessedImage(c, f);
+                            if (im == null) throw new IOException("Could not read the input image of position " + p + " channel " + c + " frame " + f);
+                            out.writePreProcessedImage(im, c, f);
+                        }
+                    }
+                }
+                host.push(staging, remoteDataset, new RemoteHost.Sync());
+            } finally {
+                PreFilterCache.deleteRecursively(staging);
+            }
         }
         RemoteHost.Sync sync = new RemoteHost.Sync().exclude("*.lock", "tmp/");
         Set<String> dirs = new LinkedHashSet<>();
