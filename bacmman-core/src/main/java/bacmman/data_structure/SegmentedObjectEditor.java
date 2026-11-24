@@ -229,6 +229,7 @@ public class SegmentedObjectEditor {
                     factory.removeFromParent(o);
                 }
                 Set<SegmentedObject> parents = SegmentedObjectUtils.getParents(toDelete);
+                SelectionTracker.objectsDeleted(toDelete); // before relabel
                 if (relabel) for (SegmentedObject p : parents) p.relabelChildren(structureIdx, editor.getModifiedObjects()); // relabel
                 if (dao != null) {
                     logger.info("Deleting {} objects, from {} parents", toDelete.size(), parents.size());
@@ -281,6 +282,7 @@ public class SegmentedObjectEditor {
                     for (SegmentedObject m : objectsToMerge) res.merge(m, true, false, false); // only links
                     mergeOperations.put(res, objectsToMerge);
                     toRemove.addAll(objectsToMerge);
+                    SelectionTracker.objectsDeleted(objectsToMerge); // before relabel
                     if (prevs != null) {
                         if (prevs.size()==1)  {
                             linkObjects(prevs.get(0), res, true, editor);

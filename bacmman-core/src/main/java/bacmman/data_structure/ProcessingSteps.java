@@ -2,6 +2,8 @@ package bacmman.data_structure;
 
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.ProcessingPipelineWithTracking;
+import bacmman.plugins.plugins.processing_pipeline.ProcessingPipelineWithSegmenter;
+import bacmman.plugins.TrackerSegmenter;
 import bacmman.plugins.Tracker;
 import bacmman.plugins.TrackerSegmenterSteps;
 
@@ -9,12 +11,32 @@ import java.util.*;
 
 /**
  * Runs the segmentation and the tracking steps of a processing pipeline separately on parent tracks that are not stored (e.g. duplicated parent tracks of a parameter optimization). Nothing is written to the database.
- * Only pipelines whose tracker implements {@link TrackerSegmenterSteps} are supported.
+ * Supported pipelines (see {@link #getMode}):
+ * <ul>
+ *     <li>{@link MODE#SEGMENT_THEN_TRACK}: the tracker implements {@link TrackerSegmenterSteps}, or the pipeline has a segmenter and a tracker (e.g. {@link bacmman.plugins.plugins.processing_pipeline.SegmentThenTrack})</li>
+ *     <li>{@link MODE#SEGMENT_ONLY}: the pipeline has a segmenter and no tracker (e.g. {@link bacmman.plugins.plugins.processing_pipeline.SegmentOnly}): the tracking step does nothing</li>
+ *     <li>{@link MODE#JOINT}: the tracker segments and tracks jointly ({@link bacmman.plugins.TrackerSegmenter}): the segmentation step also sets links, the tracking step does nothing</li>
+ * </ul>
+ * Track post-filters are not applied. Pre-filtered images can be cached on disk across calls (see {@link bacmman.processing.optimization.PreFilterCache}).
  */
 public class ProcessingSteps {
+    public enum MODE {SEGMENT_THEN_TRACK, SEGMENT_ONLY, JOINT}
 
     public static boolean supported(ProcessingPipeline pipeline) {
-        return getSteps(pipeline) != null;
+        return getMode(pipeline) != null;
+    }
+
+    /**
+     * @return how the steps of {@param pipeline} are run, null if the pipeline is not supported
+     */
+    public static MODE getMode(ProcessingPipeline pipeline) {
+        if (getSteps(pipeline) != null) return MODE.SEGMENT_THEN_TRACK;
+        if (pipeline instanceof ProcessingPipelineWithSegmenter) {
+            if (pipeline instanceof ProcessingPipelineWithTracking) return ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker() != null ? MODE.SEGMENT_THEN_TRACK : MODE.SEGMENT_ONLY;
+            return MODE.SEGMENT_ONLY;
+        }
+        if (pipeline instanceof ProcessingPipelineWithTracking && ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker() instanceof TrackerSegmenter) return MODE.JOINT;
+        return null;
     }
 
     static TrackerSegmenterSteps getSteps(ProcessingPipeline pipeline) {
@@ -23,19 +45,43 @@ public class ProcessingSteps {
         return t instanceof TrackerSegmenterSteps ? (TrackerSegmenterSteps) t : null;
     }
 
-    static TrackerSegmenterSteps steps(ProcessingPipeline pipeline) {
-        TrackerSegmenterSteps s = getSteps(pipeline);
-        if (s == null) throw new IllegalArgumentException("The tracker of the processing pipeline cannot run segmentation and tracking separately");
-        return s;
+    static MODE mode(ProcessingPipeline pipeline) {
+        MODE m = getMode(pipeline);
+        if (m == null) throw new IllegalArgumentException("The segmentation and tracking steps of the processing pipeline cannot be run separately");
+        return m;
     }
 
     /**
-     * Removes existing objects of class {@param objectClassIdx} and segments the parent track (segmentation step of the tracker, with track pre-filters and post-filters): objects are not linked
+     * Runs the segmentation step: segmentation step of a {@link TrackerSegmenterSteps}, segmenter of the pipeline, or joint segmentation and tracking of a {@link TrackerSegmenter}
+     */
+    static void segmentStep(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack, bacmman.configuration.parameters.TrackPreFilterSequence preFilters) {
+        SegmentedObjectFactory factory = new SegmentedObjectFactory(objectClassIdx);
+        TrackLinkEditor editor = new TrackLinkEditor(objectClassIdx);
+        TrackerSegmenterSteps steps = getSteps(pipeline);
+        if (steps != null) {
+            steps.segment(objectClassIdx, parentTrack, preFilters, pipeline.getPostFilters(), factory, editor);
+            return;
+        }
+        switch (mode(pipeline)) {
+            case JOINT:
+                ((TrackerSegmenter) ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker()).segmentAndTrack(objectClassIdx, parentTrack, preFilters, pipeline.getPostFilters(), factory, editor);
+                return;
+            default: // segmenter of the pipeline, with the given (merged) pre-filters
+                bacmman.plugins.plugins.processing_pipeline.SegmentOnly seg = new bacmman.plugins.plugins.processing_pipeline.SegmentOnly(((ProcessingPipelineWithSegmenter) pipeline).getSegmenter())
+                        .setPreFilters(new bacmman.configuration.parameters.PreFilterSequence("Pre-Filters"))
+                        .setTrackPreFilters(preFilters)
+                        .setPostFilters(pipeline.getPostFilters());
+                seg.segmentAndTrack(objectClassIdx, parentTrack, factory, editor);
+        }
+    }
+
+    /**
+     * Removes existing objects of class {@param objectClassIdx} and segments the parent track (segmentation step, with track pre-filters and post-filters): objects are not linked, except in {@link MODE#JOINT} mode
      * @param flushPreFilteredImages whether pre-filtered images are removed after segmentation (they must be when pre-filter parameters change between calls)
      */
     public static void segment(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack, boolean flushPreFilteredImages) {
         if (parentTrack.isEmpty()) return;
-        TrackerSegmenterSteps tracker = steps(pipeline);
+        mode(pipeline);
         parentTrack.forEach(p -> p.setChildren(new ArrayList<>(), objectClassIdx));
         bacmman.configuration.parameters.TrackPreFilterSequence preFilters = pipeline.getTrackPreFilters(true);
         // pre-filtered images kept from a previous call with the same pre-filters are reused (pre-filters are often the most expensive part of the segmentation)
@@ -43,8 +89,24 @@ public class ProcessingSteps {
         SegmentedObject head = parentTrack.get(0);
         boolean reuse = !preFilters.isEmpty() && key.equals(PRE_FILTERED.get(head)) && parentTrack.stream().allMatch(p -> p.preFilteredImagesS.get(objectClassIdx) != null);
         PRE_FILTERED.remove(head);
+        bacmman.processing.optimization.PreFilterCache cache = reuse || preFilters.isEmpty() ? null : bacmman.processing.optimization.PreFilterCache.get(head);
+        if (cache != null) { // pre-filtered images cached on disk
+            List<bacmman.image.Image> cached = cache.get(key, parentTrack);
+            if (cached != null) {
+                for (int i = 0; i < parentTrack.size(); ++i) parentTrack.get(i).setPreFilteredImage(cached.get(i), objectClassIdx);
+                reuse = true;
+            }
+        }
         try {
-            tracker.segment(objectClassIdx, parentTrack, reuse ? new bacmman.configuration.parameters.TrackPreFilterSequence("Track Pre-Filters") : preFilters, pipeline.getPostFilters(), new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+            if (cache != null && !reuse) { // pre-filters are computed, cached, then segmentation runs on cached images
+                preFilters.filter(objectClassIdx, parentTrack);
+                List<bacmman.image.Image> pf = new ArrayList<>(parentTrack.size());
+                for (SegmentedObject p : parentTrack) pf.add(p.preFilteredImagesS.get(objectClassIdx));
+                List<bacmman.image.Image> stored = pf.contains(null) ? null : cache.store(key, parentTrack, pf);
+                if (stored != null) for (int i = 0; i < parentTrack.size(); ++i) parentTrack.get(i).setPreFilteredImage(stored.get(i), objectClassIdx);
+                reuse = true;
+            }
+            segmentStep(pipeline, objectClassIdx, parentTrack, reuse ? new bacmman.configuration.parameters.TrackPreFilterSequence("Track Pre-Filters") : preFilters);
             if (!flushPreFilteredImages && !preFilters.isEmpty()) PRE_FILTERED.put(head, key);
         } finally {
             if (flushPreFilteredImages) parentTrack.forEach(p -> p.flushImages(false, true));
@@ -59,7 +121,18 @@ public class ProcessingSteps {
      */
     public static void track(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack) {
         if (parentTrack.isEmpty()) return;
-        steps(pipeline).trackSegmented(objectClassIdx, parentTrack, new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+        TrackerSegmenterSteps steps = getSteps(pipeline);
+        if (steps != null) {
+            steps.trackSegmented(objectClassIdx, parentTrack, new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+            return;
+        }
+        if (mode(pipeline) != MODE.SEGMENT_THEN_TRACK) return; // links already set (joint) or no tracker
+        TrackLinkEditor editor = new TrackLinkEditor(objectClassIdx);
+        for (SegmentedObject p : parentTrack) {
+            java.util.stream.Stream<SegmentedObject> children = p.getChildren(objectClassIdx);
+            if (children != null) children.forEach(c -> editor.resetTrackLinks(c, true, true, false));
+        }
+        ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker().track(objectClassIdx, parentTrack, editor);
     }
 
     /**

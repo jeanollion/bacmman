@@ -48,9 +48,10 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
             .addInputNumberValidation(() -> Math.max(1, inputChannels.getChildCount()))
             .setEmphasized(true);
 
+    BoundedNumberParameter manualSegMargin = new BoundedNumberParameter("Manual Segmentation Margin", 0, 0, 0, null).setHint("Manual segmentation (create objects from points): if greater than zero, prediction is performed only in the area around the points, extended by this margin (in pixels), instead of the whole image. The area is at least the size of a tile (in TILE mode). 0 = prediction on the whole image");
     BooleanParameter predict = new BooleanParameter("Predict Probability", true).setHint("If true probability map will be computed otherwise prefiltered images will be considered as probability map.");
     ConditionalParameter<Boolean> predictCond = new ConditionalParameter<>(predict).setEmphasized(true)
-            .setActionParameters(true, dlEngine, inputChannels, dlResample, outputChannel, frameWindow);
+            .setActionParameters(true, dlEngine, inputChannels, dlResample, outputChannel, frameWindow, manualSegMargin);
 
     Parameter[] parameters = new Parameter[]{predictCond, splitThreshold, minimalProba, minimalSize, minMaxProbaValue};
 
@@ -279,7 +280,92 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
     @Override public void setManualSegmentationVerboseMode(boolean verbose) {
         this.verboseManualSeg=verbose;
     }
+    /**
+     * Configures this segmenter for a model whose metadata is given
+     * @param engine
+     * @param metadata used to configure input scaling and resizing
+     * @param outputChannel channel of the output that represents the probability of the segmented objects
+     * @param manualSegmentationMargin see {@link #manualSegMargin}
+     */
+    public ProbabilityMapSegmenter configure(DLEngine engine, bacmman.github.gist.DLModelMetadata metadata, int outputChannel, int manualSegmentationMargin) {
+        predict.setSelected(true);
+        dlEngine.setPlugin(engine);
+        if (metadata != null) dlResample.configureFromMetadata(metadata);
+        this.outputChannel.setValue(outputChannel);
+        this.manualSegMargin.setValue(manualSegmentationMargin);
+        return this;
+    }
+
+    /**
+     * @param channels input channels fed to the model (empty: channel of the segmented object class)
+     */
+    public ProbabilityMapSegmenter setInputChannels(int... channels) {
+        inputChannels.setChildrenNumber(channels.length);
+        for (int i = 0; i<channels.length; ++i) inputChannels.getChildAt(i).setSelectedIndex(channels[i]);
+        return this;
+    }
+
+    public DLEngine getEngine() {
+        return dlEngine.instantiatePlugin();
+    }
+
+    public ProbabilityMapSegmenter setEngine(DLEngine engine) {
+        dlEngine.setPlugin(engine);
+        return this;
+    }
+
+    /**
+     * Prediction is performed in the minimal area containing the seeds extended by a margin (see {@link DLResizeAndScale#getOptimalPredictionBoundingBox(BoundingBox, BoundingBox)}), then watershed is performed from the seeds
+     */
+    protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ) {
+        return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, manualSegMargin.getIntValue(), 0);
+    }
+
+    /**
+     * If a segmented object touches the border of the prediction area (and this border is not the border of the image), the object is likely truncated: the margin is doubled and segmentation is performed again (at most 4 times)
+     */
+    protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ, int margin, int attempt) {
+        MutableBoundingBox minimalBounds = new MutableBoundingBox();
+        seedsXYZ.forEach(minimalBounds::union);  // landmark = relative to parent
+        minimalBounds.extend(new SimpleBoundingBox(-margin, margin, -margin, margin, 0, 0));
+        BoundingBox inputBounds = input.getBoundingBox().duplicate().resetOffset();
+        BoundingBox predBB = dlResample.getOptimalPredictionBoundingBox(minimalBounds, inputBounds);
+        if (input.sizeZ() > 1 && predBB.sizeZ() < input.sizeZ()) predBB = new MutableBoundingBox(predBB).copyZ(inputBounds);
+        BoundingBox predBBF = predBB;
+        Image[] inputs = Arrays.stream(getInputImages(parent, objectClassIdx, input)).map(im -> im.crop(predBBF)).toArray(Image[]::new);
+        Image probaMap = predict(inputs)[0];
+        probaMap.resetOffset();
+        Offset rev = predBB.duplicate().reverseOffset();
+        List<Point> seeds = seedsXYZ.stream().map(p -> p.duplicate().translate(rev)).collect(Collectors.toList());
+        ImageMask mask = new MaskView(segmentationMask, predBB.duplicate().translate(parent.getBounds()));
+        ((MaskView)mask).resetOffset();
+        if (probaMap.sizeZ()==1 && input.sizeZ()>1) { // 2D objects from a 3D image
+            mask = new ImageMask2D(mask);
+            seeds.forEach(s -> s.set(0, 2));
+        }
+        List<Region> seedObjects = RegionFactory.createSeedObjectsFromSeeds(seeds, probaMap.sizeZ()==1, input.getScaleXY(), input.getScaleZ());
+        PredicateMask pMask = PredicateMask.and(new PredicateMask(probaMap, minimalProba.getValue().doubleValue(), true, true), mask);
+        WatershedTransform.WatershedConfiguration config = new WatershedTransform.WatershedConfiguration().decreasingPropagation(true);
+        RegionPopulation res = WatershedTransform.watershed(probaMap, pMask, seedObjects, config);
+        res.filter(new RegionPopulation.Size().setMin(2)); // remove seeds outside mask
+        if (attempt < 4 && !predBB.sameBounds(inputBounds)) {
+            BoundingBox pb = predBB;
+            boolean truncated = res.getRegions().stream().map(Region::getBounds).anyMatch(b -> {
+                int xMin = res.isAbsoluteLandmark() ? b.xMin() : b.xMin() + pb.xMin(), xMax = res.isAbsoluteLandmark() ? b.xMax() : b.xMax() + pb.xMin();
+                int yMin = res.isAbsoluteLandmark() ? b.yMin() : b.yMin() + pb.yMin(), yMax = res.isAbsoluteLandmark() ? b.yMax() : b.yMax() + pb.yMin();
+                return xMin <= pb.xMin() && pb.xMin() > inputBounds.xMin() || xMax >= pb.xMax() && pb.xMax() < inputBounds.xMax()
+                        || yMin <= pb.yMin() && pb.yMin() > inputBounds.yMin() || yMax >= pb.yMax() && pb.yMax() < inputBounds.yMax();
+            });
+            if (truncated) return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, Math.max(1, margin) * 2, attempt + 1);
+        }
+        if (!res.isAbsoluteLandmark()) res.translate(predBB, false); // relative to parent
+        res.translate(parent.getBounds(), true);
+        res.sortBySpatialOrder(ObjectOrderTracker.IndexingOrder.YXZ);
+        return res;
+    }
+
     @Override public RegionPopulation manualSegment(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ) {
+        if (predict.getSelected() && manualSegMargin.getIntValue()>0 && !seedsXYZ.isEmpty()) return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ);
         Image probaMap = predict.getSelected() ? predict(getInputImages(parent, objectClassIdx, input))[0] : input;
         PredicateMask mask = new PredicateMask(probaMap, minimalProba.getValue().doubleValue(), true, true);
         if (probaMap.sizeZ()==1 && input.sizeZ()>1) { // handle a special case: 2D objects from a 3D image

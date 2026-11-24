@@ -24,7 +24,7 @@ import java.util.function.Predicate;
 import static bacmman.configuration.parameters.DLMetadataConfigurable.configureParentsAndSiblings;
 
 public class MLModelFileParameter extends ContainerParameterImpl<MLModelFileParameter> {
-    FileChooser modelFile = new FileChooser("Model file", FileChooser.FileChooserOption.DIRECTORIES_ONLY, false)
+    FileChooser modelFile = new ModelFileChooser("Model file")
             .setEmphasized(true).setHint("Deep learning with Tensorflow: Select the folder containing the saved model (.pb file)<br/>Ilastik: select project file (.ilp). <br/>Caution: ensure there are no spaces in the absolute path of this file.");
     TextParameter id = new ModelLinkParameter("Model ID").setEmphasized(true).setHint("Enter Stored Model ID (or URL)");
 
@@ -56,6 +56,19 @@ public class MLModelFileParameter extends ContainerParameterImpl<MLModelFilePara
                 return hint == null || hint.isEmpty() ? m : m + "<br/>" + hint;
             }
             return hint;
+        }
+    }
+    /**
+     * Valid when the model is not used (see {@link #setIgnored(java.util.function.BooleanSupplier)})
+     */
+    static class ModelFileChooser extends FileChooser {
+        public ModelFileChooser(String name) {
+            super(name, FileChooserOption.DIRECTORIES_ONLY, false);
+        }
+        @Override
+        public boolean isValid() {
+            if (getParent() instanceof MLModelFileParameter && ((MLModelFileParameter) getParent()).ignored.getAsBoolean()) return true;
+            return super.isValid();
         }
     }
     volatile LargeFileGist lf;
@@ -298,8 +311,18 @@ public class MLModelFileParameter extends ContainerParameterImpl<MLModelFilePara
         else return null;
     }
 
+    java.util.function.BooleanSupplier ignored = () -> false;
+    /**
+     * @param ignored when it returns true, the model is not used (e.g. engine in a mode that does not need it): the parameter is considered valid
+     */
+    public MLModelFileParameter setIgnored(java.util.function.BooleanSupplier ignored) {
+        this.ignored = ignored == null ? () -> false : ignored;
+        return this;
+    }
+
     @Override
     public boolean isValid() { // either one of the two is valid
+        if (ignored.getAsBoolean()) return true;
         if (!isLinkedItemFound()) { // the model cannot be downloaded: the model file must be present
             String path = modelFile.getFirstSelectedFilePath();
             return path != null && new File(path).exists() && (validDirectory == null || validDirectory.test(path));

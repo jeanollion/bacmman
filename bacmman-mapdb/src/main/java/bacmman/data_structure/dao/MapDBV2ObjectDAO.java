@@ -505,6 +505,7 @@ public class MapDBV2ObjectDAO  { //implements ObjectDAO
 
     @Override
     public void store(SegmentedObject object) {
+        bacmman.data_structure.SelectionTracker.objectsStored(object); // tracked selections (e.g. human-in-the-loop annotations)
         if (readOnly) return;
         store(Arrays.asList(object), !safeMode);
     }
@@ -574,6 +575,7 @@ public class MapDBV2ObjectDAO  { //implements ObjectDAO
     }
     @Override
     public void store(Collection<SegmentedObject> objects) {
+        bacmman.data_structure.SelectionTracker.objectsStored(objects); // tracked selections (e.g. human-in-the-loop annotations)
         store(objects, !safeMode);
     }
 

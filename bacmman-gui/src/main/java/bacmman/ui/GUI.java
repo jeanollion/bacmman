@@ -142,6 +142,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     Runnable startPythonGateway;
     // shortcuts
     private Shortcuts shortcuts;
+    public Shortcuts getShortcuts() {return shortcuts;}
 
     // test panel
     private IntervalParameter testFrameRange = new IntervalParameter("", 0, 0, null, 0, 0);
@@ -236,9 +237,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     DataAnalysisPanel dataAnalysisPanel;
     DLModelsLibrary dlModelLibrary;
     PlotPanel[] plotPanels = new PlotPanel[100];
-    enum TAB {HOME, CONFIGURATION, CONFIGURATION_TEST, DATA_BROWSING, TRAINING, MODEL_LIBRARY, CONFIGURATION_LIBRARY, PLOT_PANEL, JUPYTER_PANEL}
+    enum TAB {HOME, CONFIGURATION, CONFIGURATION_TEST, DATA_BROWSING, TRAINING, PARAMETER_TUNING, MODEL_LIBRARY, CONFIGURATION_LIBRARY, PLOT_PANEL, JUPYTER_PANEL}
     List<String> tabIndex = new ArrayList<>();
     DockerTrainingWindow dockerTraining;
+    bacmman.ui.gui.ParameterTuningPanel parameterTuning;
     /**
      * Creates new form GUI
      */
@@ -246,6 +248,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         logger.info("Creating GUI instance...");
         this.INSTANCE=this;
         initComponents();
+        // tracked selections can be modified by object edition (e.g. deleted objects are removed): refresh displayed counts
+        bacmman.data_structure.SelectionTracker.addListener((sel, change, position, objects) -> {
+            if (change == bacmman.data_structure.SelectionTracker.CHANGE.MODIFIED || change == bacmman.data_structure.SelectionTracker.CHANGE.READDED) return;
+            SwingUtilities.invokeLater(() -> {if (selectionList != null) selectionList.repaint();});
+        });
         dsTree = new DatasetTree(datasetTree);
 
         this.testStepJCBItemStateChanged(null);
@@ -569,6 +576,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 ImageWindowManager iwm = ImageWindowManagerFactory.getImageManager();
                 iwm.stopAllRunningWorkers();
                 db.rollback();
+                if (db.getSelectionDAO()!=null) db.getSelectionDAO().clearSelectionCache(); // selections are not reverted, but may hold objects discarded by the rollback
                 iwm.flush();
                 trackTreeController.updateTrackTree();
                 setMessage("Changes reverted");
@@ -1064,6 +1072,20 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 toggleDisplaySelection(1);
             }
         });
+        actionMap.put(Shortcuts.ACTION.PROCESS_NEXT_FRAMES, new AbstractAction(Shortcuts.ACTION.PROCESS_NEXT_FRAMES.description) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                bacmman.ui.gui.ParameterTuningPanel p = parameterTuning != null ? parameterTuning : ensureParameterTuningTab();
+                p.processNextFrames();
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, new AbstractAction(Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES.description) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (parameterTuning != null) parameterTuning.stopNextFrames();
+            }
+        });
         actionMap.put(Shortcuts.ACTION.TOGGLE_SAFE_MODE, new AbstractAction(Shortcuts.ACTION.TOGGLE_SAFE_MODE.description) {
             @Override
             public void actionPerformed(ActionEvent e) {
@@ -1401,6 +1423,44 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         tabs.setSelectedIndex(tabIndex.indexOf(TAB.TRAINING.name()));
     }
 
+    /**
+     * Opens (or selects) the Parameter Tuning tab
+     */
+    public bacmman.ui.gui.ParameterTuningPanel ensureParameterTuningTab() {
+        if (parameterTuning == null) parameterTuning = new bacmman.ui.gui.ParameterTuningPanel();
+        if (!tabIndex.contains(TAB.PARAMETER_TUNING.name())) {
+            tabs.addTab("Parameter Tuning", parameterTuning.getMainPanel());
+            tabIndex.add(TAB.PARAMETER_TUNING.name());
+            BooleanSupplier onClose = () -> {
+                boolean close = parameterTuning.close();
+                if (close) {
+                    tabIndex.remove(TAB.PARAMETER_TUNING.name());
+                    parameterTuning = null;
+                }
+                return close;
+            };
+            tabs.setTabComponentAt(tabIndex.indexOf(TAB.PARAMETER_TUNING.name()), new ClosableTabComponent(tabs, onClose));
+        }
+        tabs.setSelectedIndex(tabIndex.indexOf(TAB.PARAMETER_TUNING.name()));
+        parameterTuning.focusGained();
+        return parameterTuning;
+    }
+
+    /**
+     * Opens the Parameter Tuning tab on an object class
+     */
+    public void openParameterTuning(int objectClassIdx) {
+        ensureParameterTuningTab().setObjectClass(objectClassIdx);
+    }
+
+    /**
+     * Refreshes the display of a processing chain modified outside the configuration tree (e.g. optimized values applied)
+     */
+    public void processingChainChanged(bacmman.configuration.experiment.ProcessingChain pc) {
+        if (configurationTreeGenerator != null) configurationTreeGenerator.nodeStructureChanged(pc);
+        updateConfigurationTabValidity();
+    }
+
     private void addSampleDataset(JMenu targetMenu, String name, String id, String hint) {
         JMenuItem sample = new javax.swing.JMenuItem();
         sample.setText(name);
@@ -1688,6 +1748,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         setObjectClassJCB(interactiveStructure, true);
         populateTestObjectClassJCB();
         if (configurationLibrary!=null) configurationLibrary.setDB(db);
+        if (dockerTraining != null) dockerTraining.datasetOpened(db); // resume human-in-the-loop session
         // in case Output path is modified in configuration -> need some reload
         FileChooser outputPath = (FileChooser)db.getExperiment().getChildren().stream().filter(p->p.getName().equals("Output Path")).findAny().get();
         outputPath.addListener((FileChooser source) -> {
@@ -1776,6 +1837,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     }
 
     public void closeDataset(boolean silently) {
+        if (dockerTraining != null && db != null) dockerTraining.datasetClosing(db); // human-in-the-loop session: restore manual segmenter
         if (!silently) promptSaveUnsavedChanges();
         ImageWindowManagerFactory.getImageManager().stopAllRunningWorkers();
         Core.clearDiskBackedImageManagers();
@@ -1984,6 +2046,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             updateTestConfigurationTree();
         }
         if (dockerTraining != null && tabs.getSelectedComponent() == dockerTraining.getMainPanel()) dockerTraining.focusGained();
+        if (parameterTuning != null && tabs.getSelectedComponent() == parameterTuning.getMainPanel()) parameterTuning.focusGained();
         if (dlModelLibrary != null && tabs.getSelectedComponent() == dlModelLibrary.getMainPanel()) dlModelLibrary.focusGained();
         if (configurationLibrary != null && tabs.getSelectedComponent() == configurationLibrary.getMainPanel()) configurationLibrary.focusGained();
         //if (trackMatePanel!=null && tabs.getSelectedComponent() == trackMatePanel.getPanel()) trackMatePanel.updateComponents(db, this);
@@ -3344,6 +3407,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         });
         runDockerTrainer.setEnabled(Core.getCore().getDockerGateway()!=null);
         runMenu.add(runDockerTrainer);
+
+        JMenuItem runParameterTuning = new JMenuItem("Tune Processing Parameters");
+        runParameterTuning.setToolTipText("Optimizes the parameters of the processing pipeline of an object class on curated data (locally or on a remote host)");
+        runParameterTuning.addActionListener(evt -> ensureParameterTuningTab());
+        runMenu.add(runParameterTuning);
 
         JMenuItem startDataAnalysis = new JMenuItem("Data Analysis");
         startDataAnalysis.addActionListener(new java.awt.event.ActionListener() {
@@ -5252,7 +5320,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             Action delete = new AbstractAction("Delete") {
                 @Override
                 public void actionPerformed(ActionEvent e) {
-                    if (!Utils.promptBoolean("Delete "+(positions.size()>1?"all":"")+" selected position"+(positions.size()>1?"s":""), INSTANCE)) return;
+                    if (!Utils.promptBoolean("Delete "+(positions.size()>1?"all":"")+" selected position"+(positions.size()>1?"s":"")+" ?"+safeModePermanentDeletionWarning(), INSTANCE)) return;
                     for (String pos : positions) {
                         db.getExperiment().getPosition(pos).eraseData();
                         db.getExperiment().getPosition(pos).removeFromParent();
@@ -5687,6 +5755,27 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         if (!this.checkConnection()) return;
         List<Selection> selList = this.getAddObjectsSelection(selNumber);
         if (selList.isEmpty()) return;
+        if (selList.size() == 1 && selList.get(0).getObjectClassIdx() >= 0) { // objects of another class: offer to change their class (e.g. background object drawn in the foreground class)
+            Selection target = selList.get(0);
+            List<SegmentedObject> currentObjects = ImageWindowManagerFactory.getImageManager().getSelectedLabileObjectsOrTracks(null);
+            List<SegmentedObject> otherClass = currentObjects.stream().filter(o -> o.getStructureIdx() != target.getObjectClassIdx() && o.getStructureIdx() >= 0).distinct().collect(Collectors.toList());
+            if (!otherClass.isEmpty() && !db.isConfigurationReadOnly()) {
+                String classes = otherClass.stream().map(o -> db.getExperiment().getStructure(o.getStructureIdx()).getName()).distinct().collect(Collectors.joining(", "));
+                String targetClass = db.getExperiment().getStructure(target.getObjectClassIdx()).getName();
+                if (Utils.promptBoolean(otherClass.size() + " selected object(s) of class " + classes + " cannot be added to selection " + target.getName() + " (class " + targetClass + "). Change their object class to " + targetClass + " ? (they are deleted from " + classes + ", created in " + targetClass + " and added to the selection)", this)) {
+                    List<SegmentedObject> created = ManualEdition.changeObjectClass(db, otherClass, target.getObjectClassIdx(), getManualEditionRelabel());
+                    if (!created.isEmpty()) {
+                        target.addElements(created);
+                        db.getSelectionDAO().store(target);
+                        ManualEdition.updateDisplayAndSelectObjects(created, true);
+                    }
+                    selectionList.repaint();
+                    GUI.updateRoiDisplayForSelections();
+                    resetSelectionHighlight();
+                    return;
+                }
+            }
+        }
         SelectionUtils.addCurrentObjectsToSelections(selList, db.getSelectionDAO());
         selectionList.updateUI();
         GUI.updateRoiDisplayForSelections();
@@ -5734,6 +5823,14 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     public static MasterDAO getDBConnection() {
         if (getInstance()==null) return null;
         return getInstance().db;
+    }
+
+    /**
+     * @return a warning to append to the confirmation of a deletion that bypasses safe mode (deletion of files) if safe mode is ON, an empty string otherwise
+     */
+    public static String safeModePermanentDeletionWarning() {
+        MasterDAO db = getDBConnection();
+        return db != null && db.getSafeMode() ? " WARNING: Safe Mode is ON but this deletion is permanent and cannot be reverted." : "";
     }
     
     public void setInteractiveStructureIdx(int structureIdx) {

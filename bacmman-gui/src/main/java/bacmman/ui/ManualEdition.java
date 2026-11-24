@@ -604,7 +604,7 @@ public class ManualEdition {
         objects = objects.stream().map(SegmentedObject::getTrackHead).distinct().collect(Collectors.toList());
         List<SegmentedObject> modifiedObjectAll = Collections.synchronizedList(new ArrayList<>());
         List<SegmentedObject> toRemoveAll = Collections.synchronizedList(new ArrayList<>());
-        Set<SegmentedObject> toUpdate = updateDisplay ? Sets.newHashSet() : null;
+        Set<SegmentedObject> toUpdate = updateDisplay ? Sets.newConcurrentHashSet() : null; // filled in parallel
         SegmentedObjectUtils.splitByParentTrackHead(objects).entrySet().parallelStream().forEach(e -> {
             // re-create a parent track with only subset of objects at this OC.
             SegmentedObject pth = e.getKey();
@@ -635,7 +635,12 @@ public class ManualEdition {
         if (!modifiedObjectAll.isEmpty()) db.getDao(position).store(modifiedObjectAll);
         if (updateDisplay) {
             ImageWindowManagerFactory.getImageManager().removeObjects(toUpdate, false);
-            if (!modifiedObjectAll.isEmpty()) updateDisplayAndSelectTracks(modifiedObjectAll, true);
+            if (!modifiedObjectAll.isEmpty()) updateDisplayAndSelectTracks(modifiedObjectAll, true); // also resets objects of interactive images
+            else if (!toRemoveAll.isEmpty()) { // whole tracks removed: no modified object, interactive images must still drop the removed objects
+                ImageWindowManagerFactory.getImageManager().resetObjects(position, objectClassIdx);
+                GUI.updateRoiDisplayForSelections();
+                if (GUI.getInstance().trackTreeController!=null) GUI.getInstance().trackTreeController.updateTrackTree();
+            }
         }
     }
 
@@ -840,7 +845,12 @@ public class ManualEdition {
         if (!modifiedObjectAll.isEmpty()) db.getDao(position).store(modifiedObjectAll);
         if (updateDisplay) {
             if (!toRemoveAll.isEmpty()) ImageWindowManagerFactory.getImageManager().removeObjects(toRemoveAll, false);
-            if (!modifiedObjectAll.isEmpty()) updateDisplayAndSelectObjects(modifiedObjectAll, false);
+            if (!modifiedObjectAll.isEmpty()) updateDisplayAndSelectObjects(modifiedObjectAll, false); // also resets objects of interactive images
+            else if (!toRemoveAll.isEmpty()) { // only removed objects: interactive images must still drop them
+                ImageWindowManagerFactory.getImageManager().resetObjects(position, structureIdx);
+                GUI.updateRoiDisplayForSelections();
+                if (GUI.getInstance().trackTreeController!=null) GUI.getInstance().trackTreeController.updateTrackTree();
+            }
         }
     }
 
@@ -922,6 +932,51 @@ public class ManualEdition {
         }
         // update trackTree
         if (GUI.getInstance().trackTreeController!=null) GUI.getInstance().trackTreeController.updateTrackTree();
+    }
+
+    /**
+     * Changes the object class of {@code objects}: for each object, an object with the same region is created in {@code targetObjectClassIdx} (within the parent of the target class that contains it), and the original object is deleted. Links are not kept.
+     * @return created objects
+     */
+    public static List<SegmentedObject> changeObjectClass(MasterDAO db, Collection<SegmentedObject> objects, int targetObjectClassIdx, boolean relabel) {
+        if (objects.isEmpty() || !canEdit(objects.stream(), db)) return Collections.emptyList();
+        int targetParentOC = db.getExperiment().getStructure(targetObjectClassIdx).getParentStructure();
+        List<SegmentedObject> toConvert = new ArrayList<>();
+        Map<SegmentedObject, List<Region>> regionsByParent = new LinkedHashMap<>();
+        for (SegmentedObject o : objects) {
+            if (o.getStructureIdx() == targetObjectClassIdx) continue;
+            SegmentedObject parent = targetParentOC < 0 ? o.getRoot() : o.getParent(targetParentOC);
+            if (parent == null) {
+                logger.warn("Object: {} has no parent of class {}: its object class cannot be changed", o, targetParentOC);
+                continue;
+            }
+            Region r = o.getRegion().duplicate();
+            if (!r.isAbsoluteLandMark()) r.translate(o.getParent().getBounds()).setIsAbsoluteLandmark(true);
+            regionsByParent.computeIfAbsent(parent, p -> new ArrayList<>()).add(r);
+            toConvert.add(o);
+        }
+        if (toConvert.isEmpty()) return Collections.emptyList();
+        deleteObjects(db, toConvert, ALWAYS_MERGE(), relabel, true);
+        SegmentedObjectFactory factory = getFactory(targetObjectClassIdx);
+        List<SegmentedObject> created = new ArrayList<>();
+        for (Map.Entry<SegmentedObject, List<Region>> e : regionsByParent.entrySet()) {
+            SegmentedObject parent = e.getKey();
+            List<SegmentedObject> newChildren = e.getValue().stream().map(r -> new SegmentedObject(parent.getFrame(), targetObjectClassIdx, 0, r, parent)).collect(Collectors.toList());
+            List<SegmentedObject> children = parent.getChildren(targetObjectClassIdx).collect(Collectors.toList());
+            factory.reassignDuplicateIndices(newChildren);
+            children.addAll(newChildren);
+            Collections.sort(children);
+            factory.setChildren(parent, children);
+            List<SegmentedObject> modified = new ArrayList<>(newChildren);
+            if (relabel) {
+                factory.relabelChildren(parent, modified);
+                Utils.removeDuplicates(modified, false);
+            }
+            db.getDao(parent.getPositionName()).store(modified);
+            created.addAll(newChildren);
+        }
+        ImageWindowManagerFactory.getImageManager().resetObjects(null, targetObjectClassIdx);
+        return created;
     }
 
     public static void deleteObjects(MasterDAO db, Collection<SegmentedObject> objects, BiPredicate<SegmentedObject, SegmentedObject> mergeTracks, boolean relabel, boolean updateDisplay) {

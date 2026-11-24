@@ -171,6 +171,7 @@ public class MemoryObjectDAO<ID> implements ObjectDAO<ID> {
     }
 
     public void store(SegmentedObject object) {
+        bacmman.data_structure.SelectionTracker.objectsStored(object); // tracked selections (e.g. human-in-the-loop annotations)
         SegmentedObjectAccessor accessor = getMasterDAO().getAccess();
         accessor.setDAO(object, this);
         if (object.getStructureIdx()==-1) {
@@ -190,6 +191,7 @@ public class MemoryObjectDAO<ID> implements ObjectDAO<ID> {
     }
 
     public void store(Collection<SegmentedObject> objects) {
+        bacmman.data_structure.SelectionTracker.objectsStored(objects); // tracked selections (e.g. human-in-the-loop annotations)
         SegmentedObjectAccessor accessor = getMasterDAO().getAccess();
         //Map<Integer, List<StructureObject>> bySIdx = StructureObjectUtils.splitByStructureIdx(objects);
         //for (Entry<Integer, List<StructureObject>> e : bySIdx.entrySet()) logger.debug("storing : {} objects from structure: {}", e.getValue().size(), e.getKey());
