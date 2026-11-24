@@ -171,25 +171,48 @@ public class EDMCellSegmenter<I extends InterfaceRegionImpl<I> & RegionCluster.I
     }
     @Override
     public double split(Image input, SegmentedObject parent, int objectClassIdx, Region o, List<Region> result) {
+        double value = splitInterfaceValue(input, parent, objectClassIdx, o, result);
+        if (Double.isNaN(value)) return Double.POSITIVE_INFINITY;
+        if (Double.isInfinite(value)) return 0; // parts not in contact
+        return getCost(value, splitThreshold.getValue().doubleValue(), invert.getSelected());
+    }
+
+    /**
+     * Splits {@param o} and returns the interface value between the parts (see <em>Interface Computation Mode</em>, <em>Normalize Interface</em>, <em>Invert</em>), without the split threshold: e.g. normalized and not inverted, median EDM at the interface / median EDM of the local maxima of the parts (close to 1: the interface is inside a cell)
+     * @param result receives the parts
+     * @return NaN if the object cannot be split, +∞ (resp. -∞ when inverted) if the parts are not in contact (more than two parts or no interface)
+     */
+    public double splitInterfaceValue(Image input, SegmentedObject parent, int objectClassIdx, Region o, List<Region> result) {
         result.clear();
-        if (input==null) parent.getPreFilteredImage(objectClassIdx);
+        if (input==null) input = parent.getPreFilteredImage(objectClassIdx);
         SplitAndMerge<I> sm = initSplitAndMerge(input, contourImages==null?null:contourImages.get(parent));
         RegionPopulation pop =  splitObject(input, parent, objectClassIdx, o, sm); // after this step pop is in same landmark as o's landmark
-        if (pop.getRegions().size()<=1) return Double.POSITIVE_INFINITY;
-        else {
-            result.addAll(pop.getRegions());
-            if (pop.getRegions().size()>2) return 0; //   objects could not be merged during step process means no contact (effect of local threshold)
-            I inter = getInterface(result.get(0), result.get(1), sm, new ImageByte("split mask", parent.getMask()));
-            //logger.debug("split @ {}-{}, inter size: {} value: {}/{}", parent, o.getLabel(), inter.getVoxels().size(), inter.value, splitAndMerge.splitThresholdValue);
-            if (inter.getVoxels().size()<=1) return 0;
-            double cost = getCost(inter.getValue(), splitThreshold.getValue().doubleValue(), invert.getSelected());
-            return cost;
-        }
+        if (pop.getRegions().size()<=1) return Double.NaN;
+        result.addAll(pop.getRegions());
+        boolean inv = invert.getSelected();
+        if (pop.getRegions().size()>2) return inv ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY; // objects could not be merged during step process means no contact (effect of local threshold)
+        I inter = getInterface(result.get(0), result.get(1), sm, new ImageByte("split mask", parent.getMask()));
+        if (inter.getVoxels().size()<=1) return inv ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
+        return inter.getValue();
+    }
 
+    public EDMCellSegmenter setInvert(boolean invert) {
+        this.invert.setSelected(invert);
+        return this;
     }
 
     @Override public double computeMergeCost(Image input, SegmentedObject parent, int objectClassIdx, List<Region> objects) {
         if (objects.isEmpty() || objects.size()==1) return 0;
+        double value = mergeInterfaceValue(input, parent, objectClassIdx, objects);
+        if (Double.isNaN(value)) return Double.POSITIVE_INFINITY;
+        return getCost(value, splitThreshold.getValue().doubleValue(), !invert.getSelected());
+    }
+
+    /**
+     * @return the weakest interface value between the objects (see {@link #splitInterfaceValue}), without the split threshold; NaN if the objects are not connected
+     */
+    public double mergeInterfaceValue(Image input, SegmentedObject parent, int objectClassIdx, List<Region> objects) {
+        if (objects.size() < 2) return Double.NaN;
         if (input==null) input = parent.getPreFilteredImage(objectClassIdx);
         RegionPopulation mergePop = new RegionPopulation(objects, objects.get(0).isAbsoluteLandMark() ? input : new BlankMask(input).resetOffset());
         mergePop.relabel(false); // ensure distinct labels , if not cluster cannot be found
@@ -199,7 +222,7 @@ public class EDMCellSegmenter<I extends InterfaceRegionImpl<I> & RegionCluster.I
         List<Set<Region>> clusters = c.getClusters();
         if (clusters.size()>1) { // merge impossible : presence of disconnected objects
             if (stores!=null) logger.debug("merge impossible: {} disconnected clusters detected", clusters.size());
-            return Double.POSITIVE_INFINITY;
+            return Double.NaN;
         }
         boolean invert = this.invert.getSelected();
         double maxCost = invert? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY;
@@ -213,8 +236,8 @@ public class EDMCellSegmenter<I extends InterfaceRegionImpl<I> & RegionCluster.I
             }
         }
 
-        if (Double.isInfinite(maxCost)) return Double.POSITIVE_INFINITY;
-        return getCost(maxCost, splitThreshold.getValue().doubleValue(), !invert);
+        if (Double.isInfinite(maxCost)) return Double.NaN;
+        return maxCost;
 
     }
     public static double getCost(double value, double threshold, boolean valueShouldBeBelowThresholdForAPositiveCost)  {

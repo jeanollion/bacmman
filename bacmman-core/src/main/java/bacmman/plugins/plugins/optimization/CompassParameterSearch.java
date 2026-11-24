@@ -15,6 +15,14 @@ public class CompassParameterSearch implements ParameterSearch, Hint {
     final BoundedNumberParameter initialStep = new BoundedNumberParameter("Initial Step", 4, 0.25, 0.001, 1).setHint("Initial step, as a fraction of the range of each parameter (normalized coordinates)");
     final BoundedNumberParameter minStep = new BoundedNumberParameter("Min. Step", 5, 1. / 64, 0.00001, 1).setHint("The search stops when the step is below this value");
 
+    double minRelativeImprovement = 0;
+
+    /** @param minRelativeImprovement see {@link CompassSearch#setMinRelativeImprovement} */
+    public CompassParameterSearch setMinRelativeImprovement(double minRelativeImprovement) {
+        this.minRelativeImprovement = minRelativeImprovement;
+        return this;
+    }
+
     public CompassParameterSearch setSteps(double initial, double min) {
         initialStep.setValue(initial);
         minStep.setValue(min);
@@ -23,7 +31,7 @@ public class CompassParameterSearch implements ParameterSearch, Hint {
 
     @Override
     public List<CompassSearch.Evaluation> minimize(List<TunableParameter> parameters, ToDoubleFunction<List<TunableParameter>> score, int maxEvaluations, Consumer<String> log) {
-        return new CompassSearch(parameters).setSteps(initialStep.getDoubleValue(), minStep.getDoubleValue()).setMaxEvaluations(maxEvaluations).setLogger(log).minimize(score);
+        return new CompassSearch(parameters).setSteps(initialStep.getDoubleValue(), minStep.getDoubleValue()).setMaxEvaluations(maxEvaluations).setMinRelativeImprovement(minRelativeImprovement).setLogger(log).minimize(score);
     }
 
     @Override

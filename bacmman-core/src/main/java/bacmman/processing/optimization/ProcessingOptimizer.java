@@ -29,6 +29,7 @@ public class ProcessingOptimizer {
     SegmentationObjective segmentationObjective;
     TrackingObjective trackingObjective;
     int maxEvaluations = 60;
+    double minRelativeImprovement = 0;
     Consumer<String> logger = s -> {};
     ParameterSearch parameterSearch;
     Consumer<Progress> progressListener;
@@ -189,6 +190,14 @@ public class ProcessingOptimizer {
 
     public ProcessingOptimizer setMaxEvaluations(int maxEvaluations) {
         this.maxEvaluations = maxEvaluations;
+        return this;
+    }
+
+    /**
+     * @param minRelativeImprovement see {@link CompassSearch#setMinRelativeImprovement}
+     */
+    public ProcessingOptimizer setMinRelativeImprovement(double minRelativeImprovement) {
+        this.minRelativeImprovement = minRelativeImprovement;
         return this;
     }
 
@@ -623,6 +632,7 @@ public class ProcessingOptimizer {
             history.add(new CompassSearch.Evaluation(new double[0], score));
         } else {
             List<TunableParameter> params = numeric.stream().map(s -> s.tunable(pipeline)).collect(Collectors.toList());
+            if (minRelativeImprovement > 0 && getParameterSearch() instanceof bacmman.plugins.plugins.optimization.CompassParameterSearch) ((bacmman.plugins.plugins.optimization.CompassParameterSearch) getParameterSearch()).setMinRelativeImprovement(minRelativeImprovement);
             List<CompassSearch.Evaluation> leaf = new ArrayList<>(); // evaluations of this leaf, kept if the search is cancelled
             List<CompassSearch.Evaluation> h;
             try {

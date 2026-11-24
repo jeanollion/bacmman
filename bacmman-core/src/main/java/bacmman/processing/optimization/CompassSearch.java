@@ -16,6 +16,7 @@ public class CompassSearch {
     final List<TunableParameter> parameters;
     double initialStep = 0.25, minStep = 1. / 64;
     int maxEvaluations = 200;
+    double minRelativeImprovement = 0;
     Consumer<String> log = logger::info;
 
     public static class Evaluation {
@@ -46,6 +47,14 @@ public class CompassSearch {
         return this;
     }
 
+    /**
+     * @param minRelativeImprovement a move is accepted only if it decreases the score by at least this fraction of the current score (e.g. 0.002): on flat objectives, differences below the noise level of the evaluation (a few ambiguous objects) do not move the parameters away from their initial values
+     */
+    public CompassSearch setMinRelativeImprovement(double minRelativeImprovement) {
+        this.minRelativeImprovement = minRelativeImprovement;
+        return this;
+    }
+
     public CompassSearch setLogger(Consumer<String> log) {
         this.log = log;
         return this;
@@ -72,7 +81,7 @@ public class CompassSearch {
                     cand[i] = Math.max(0, Math.min(1, u[i] + dir * step));
                     if (cand[i] == u[i]) continue;
                     double s = evaluate(cand, score, cache, history);
-                    if (s < best - 1e-9) {
+                    if (s < best - Math.max(1e-9, minRelativeImprovement * Math.abs(best))) {
                         best = s;
                         u = cand;
                         improved = true;
@@ -82,7 +91,7 @@ public class CompassSearch {
                             further[i] = Math.max(0, Math.min(1, u[i] + dir * step));
                             if (further[i] == u[i]) break;
                             double s2 = evaluate(further, score, cache, history);
-                            if (s2 < best - 1e-9) {
+                            if (s2 < best - Math.max(1e-9, minRelativeImprovement * Math.abs(best))) {
                                 best = s2;
                                 u = further;
                             } else break;

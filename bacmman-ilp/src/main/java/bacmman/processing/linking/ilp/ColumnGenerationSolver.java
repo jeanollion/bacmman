@@ -37,6 +37,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
     public ColumnGenerationSolver(CandidateGraph<S> graph, ILPCosts costs) {
         super(graph, costs);
         if (hasSecondary()) throw new IllegalArgumentException("secondary objects (gap filling / continuation) are only supported by the compact method");
+        if (graph.problem.hasCoverGroups()) throw new UnsupportedOperationException("Segmentation alternatives (cover groups) are only supported by the compact model (ILPSolver)");
     }
 
     /** cumulated statistics over components */

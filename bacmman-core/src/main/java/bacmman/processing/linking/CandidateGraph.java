@@ -37,6 +37,10 @@ public class CandidateGraph<S extends GraphObject<S>> {
     final Map<S, Integer> index;
     public final List<Edge> edges;
     final int[][] in, out; // edge indices by node
+    /** node indices of the cover groups of the problem (see {@link LinkingProblem#addCoverGroup}) */
+    public final List<int[]> coverGroups = new ArrayList<>();
+    /** cover groups of each node */
+    final Map<Integer, List<int[]>> coverGroupsByNode = new HashMap<>();
 
     /**
      * @param parallel compute distances in parallel (the distance function of the problem must be thread-safe)
@@ -108,6 +112,12 @@ public class CandidateGraph<S extends GraphObject<S>> {
             in[i] = new int[inCount[i]];
             out[i] = new int[outCount[i]];
         }
+        for (List<S> g : problem.getCoverGroups()) {
+            int[] idx = g.stream().map(index::get).filter(Objects::nonNull).mapToInt(Integer::intValue).toArray();
+            if (idx.length < 2) continue;
+            coverGroups.add(idx);
+            for (int i : idx) coverGroupsByNode.computeIfAbsent(i, k -> new ArrayList<>()).add(idx);
+        }
         Arrays.fill(inCount, 0);
         Arrays.fill(outCount, 0);
         for (int e = 0; e < edges.size(); ++e) {
@@ -115,6 +125,17 @@ public class CandidateGraph<S extends GraphObject<S>> {
             out[ed.source][outCount[ed.source]++] = e;
             in[ed.target][inCount[ed.target]++] = e;
         }
+    }
+
+    /**
+     * @return cover groups containing node {@param node} (empty if none)
+     */
+    public List<int[]> coverGroups(int node) {
+        return coverGroupsByNode.getOrDefault(node, Collections.emptyList());
+    }
+
+    public boolean inCoverGroup(int node) {
+        return coverGroupsByNode.containsKey(node);
     }
 
     public int nodeIndex(S object) {
@@ -142,6 +163,7 @@ public class CandidateGraph<S extends GraphObject<S>> {
     public List<int[]> connectedComponents() {
         int[] parent = IntStream.range(0, nodes.size()).toArray();
         for (Edge e : edges) union(parent, e.source, e.target);
+        for (int[] g : coverGroups) for (int i = 1; i < g.length; ++i) union(parent, g[0], g[i]); // exclusive objects are decided together
         Map<Integer, List<Integer>> comps = new HashMap<>();
         for (int i = 0; i < nodes.size(); ++i) comps.computeIfAbsent(find(parent, i), k -> new ArrayList<>()).add(i);
         return comps.values().stream().map(l -> l.stream().mapToInt(Integer::intValue).toArray()).collect(Collectors.toList());

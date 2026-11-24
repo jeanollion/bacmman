@@ -72,6 +72,12 @@ public class CuratedTracks {
         }
     }
 
+    CuratedTracks(MasterDAO<?, ?> db, int objectClassIdx, int parentObjectClassIdx) {
+        this.db = db;
+        this.objectClassIdx = objectClassIdx;
+        this.parentObjectClassIdx = parentObjectClassIdx;
+    }
+
     CuratedTracks(MasterDAO<?, ?> db, int objectClassIdx) {
         this.db = db;
         this.objectClassIdx = objectClassIdx;
@@ -95,6 +101,15 @@ public class CuratedTracks {
         tracks.clear();
         tracks.addAll(filtered);
         return this;
+    }
+
+    /**
+     * @return curated tracks made of {@param tracks} (e.g. pooled from several datasets), for {@link #splitFrames}
+     */
+    public static CuratedTracks of(List<Track> tracks) {
+        CuratedTracks res = new CuratedTracks(null, -1, -1);
+        res.tracks.addAll(tracks);
+        return res;
     }
 
     public List<Track> getTracks() {
@@ -242,6 +257,51 @@ public class CuratedTracks {
     }
 
     /**
+     * Curated objects of a class, processed in another object class whose parent class is different (e.g. curated bacteria in microchannels, processed in extended copies of the microchannels as used to train a neural network). Objects are compared in absolute coordinates.
+     * @param curatedObjectClassIdx class of the curated objects
+     * @param curatedScope selection of objects containing curated objects (their parents or ancestors): all their curated objects are the ground truth
+     * @param processedObjectClassIdx class processed by the optimized pipeline (its objects are re-created in memory)
+     * @param processedParents selection of objects of the parent class of {@param processedObjectClassIdx}: their whole tracks are copied and processed. Their curated objects are those of the selected objects of {@param curatedScope} at the same frame whose bounds intersect them; result objects are evaluated at the frames of these selected objects
+     */
+    public static CuratedTracks fromSelections(MasterDAO<?, ?> db, int curatedObjectClassIdx, Selection curatedScope, int processedObjectClassIdx, Selection processedParents) {
+        CuratedTracks res = new CuratedTracks(db, processedObjectClassIdx);
+        if (processedParents.getObjectClassIdx() != res.parentObjectClassIdx) throw new IllegalArgumentException("Processed parents must be of class " + res.parentObjectClassIdx);
+        for (String position : processedParents.getAllPositions()) {
+            List<SegmentedObject> parents = processedParents.getElements(position);
+            List<SegmentedObject> scope = curatedScope.getElements(position);
+            if (parents == null || parents.isEmpty() || scope == null || scope.isEmpty()) continue;
+            Map<Integer, List<SegmentedObject>> scopeByFrame = scope.stream().collect(Collectors.groupingBy(SegmentedObject::getFrame));
+            ObjectDAO<?> dao = db.getDao(position);
+            Processor.ensureScalerConfiguration(dao, processedObjectClassIdx);
+            List<SegmentedObject> heads = parents.stream().map(SegmentedObject::getTrackHead).distinct().sorted().collect(Collectors.toList());
+            for (SegmentedObject head : heads) {
+                List<SegmentedObject> pt = SegmentedObjectUtils.getTrack(head);
+                Map<Integer, List<SegmentedObject>> gt = new HashMap<>();
+                Set<Integer> frames = new HashSet<>();
+                for (SegmentedObject p : pt) {
+                    List<SegmentedObject> sc = scopeByFrame.get(p.getFrame());
+                    if (sc == null) continue;
+                    for (SegmentedObject s : sc) {
+                        if (!bacmman.image.BoundingBox.intersect2D(s.getBounds(), p.getBounds(), 0)) continue;
+                        frames.add(p.getFrame());
+                        java.util.stream.Stream<SegmentedObject> children = s.getChildren(curatedObjectClassIdx);
+                        if (children != null) children.forEach(c -> gt.computeIfAbsent(c.getFrame(), f -> new ArrayList<>()).add(c));
+                    }
+                }
+                if (frames.isEmpty() || gt.isEmpty()) continue;
+                DuplicateMasterDAO<?, String> mDup = new DuplicateMasterDAO<>(db, UUID.generator(), Collections.singleton(processedObjectClassIdx));
+                DuplicateObjectDAO<?, String> dupDAO = mDup.getDao(position);
+                dupDAO.setFrameRange(pt.get(0).getFrame(), pt.get(pt.size() - 1).getFrame());
+                List<SegmentedObject> ptDup = dupDAO.getDuplicated(pt).sorted().collect(Collectors.toList());
+                ptDup.get(0).getRawImage(processedObjectClassIdx);
+                pt.get(0).getRawImage(processedObjectClassIdx);
+                res.tracks.add(new Track(position, ptDup, gt, o -> frames.contains(o.getFrame())));
+            }
+        }
+        return res;
+    }
+
+    /**
      * @return errors: parent tracks with several intervals when the pipeline needs a single interval (a single interval is accepted instead of a whole parent track)
      */
     public static List<String> checkContinuity(String position, Collection<SegmentedObject> parents, bacmman.plugins.ProcessingPipeline.PARENT_TRACK_MODE mode) {
@@ -287,6 +347,25 @@ public class CuratedTracks {
         ptDup.get(0).getRawImage(objectClassIdx);
         pt.get(0).getRawImage(objectClassIdx);
         tracks.add(new Track(position, ptDup, gt, scope));
+    }
+
+    /**
+     * Split in time: each track gives a track restricted to its first frames (curated objects and evaluated results before the cut) and a track restricted to the other frames. Both share the same copied parent track, processed as a whole (they must not be processed concurrently). Curated links across the cut are not evaluated
+     * @param fraction fraction of the frames of each track in the first subset
+     * @return first frames of all tracks (to optimize parameters), last frames of all tracks (to evaluate them)
+     */
+    public List<List<Track>> splitFrames(double fraction) {
+        List<Track> a = new ArrayList<>(), b = new ArrayList<>();
+        for (Track t : tracks) {
+            int first = t.parentTrack.get(0).getFrame(), last = t.parentTrack.get(t.parentTrack.size() - 1).getFrame();
+            int cut = first + (int) Math.round((last - first + 1) * fraction);
+            Map<Integer, List<SegmentedObject>> gtA = new HashMap<>(), gtB = new HashMap<>();
+            t.groundTruth.forEach((f, l) -> (f < cut ? gtA : gtB).put(f, l));
+            Predicate<SegmentedObject> scope = t.scope;
+            if (!gtA.isEmpty()) a.add(new Track(t.position, t.parentTrack, gtA, o -> o.getFrame() < cut && scope.test(o)));
+            if (!gtB.isEmpty()) b.add(new Track(t.position, t.parentTrack, gtB, o -> o.getFrame() >= cut && scope.test(o)));
+        }
+        return Arrays.asList(a, b);
     }
 
     /**

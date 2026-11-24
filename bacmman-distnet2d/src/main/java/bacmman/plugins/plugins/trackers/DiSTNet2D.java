@@ -55,7 +55,7 @@ import java.util.stream.Stream;
 import static bacmman.plugins.plugins.trackers.DiSTNet2D.LINK_MULTIPLICITY.*;
 import static bacmman.processing.track_post_processing.Track.getTrack;
 
-public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
+public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
     public final static Logger logger = LoggerFactory.getLogger(DiSTNet2D.class);
     // prediction
     public enum FRAME_AWARE_MODE {NORMAL, SUCCESSIVE, ZERO}
@@ -168,9 +168,31 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
 
     // misc
     BoundedNumberParameter manualCurationMargin = new BoundedNumberParameter("Margin for manual curation", 0, 50, 0,  null).setHint("Semi-automatic Segmentation / Split requires prediction of EDM, which is performed in a minimal area. This parameter allows to add the margin (in pixel) around the minimal area in other to avoid side effects at prediction.");
-    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
+    FileChooser predictionCache = new FileChooser("Prediction Cache", FileChooser.FileChooserOption.DIRECTORIES_ONLY, true).setHint("Optional directory where the predicted maps are stored (one folder per parent object), and re-opened instead of running the network again when the prediction parameters (this group and <em>Gap Closing</em>) are unchanged: useful to test or optimize segmentation and tracking parameters. Track pre-filters are not checked: empty the directory when they change.");
+    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode, predictionCache).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
     GroupParameter segmentation = new GroupParameter("Segmentation", edmThreshold, minMaxEDM, objectThickness, minObjectSize, centerParameters, mergeCriterion, useGDCMGradientCriterionCond, manualCurationMargin).setEmphasized(true).setHint("Segmentation parameters");
-    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
+    PluginParameter<Linker> linker = new PluginParameter<>("Linking Algorithm", Linker.class, true).setEmphasized(true).setHint("Optional global linking algorithm (e.g. ILPLinker) used instead of the greedy frame-by-frame matching. The links of the whole parent track are chosen at once, using the predictions: <ul><li>link distance: the distance of the greedy matching (0 when the center of an object translated by its predicted displacement falls into the other object, otherwise the distance to its contour), forward and backward combined according to <em>Link Distance</em> (default MIN: a link is possible when one of the objects points to the other, as in the greedy matching; the forward displacement of a dividing cell does not point into both daughters). Distances of the linking algorithm are in pixels: the maximal linking distance plays the role of <em>Link Distance Tolerance</em></li><li>event probabilities: predicted link multiplicity (no link: track start / end; one link; several links: division / merge)</li><li>object quality: maximal predicted EDM value of the object</li></ul>Splits (cell divisions) and merges are allowed as set in the linking algorithm. The maximal gap is limited by <em>Gap Closing</em>. Post-processing is then applied on the whole parent track.<br/>No selection: greedy matching");
+    EnumChoiceParameter<DiSTNet2DLinking.DISTANCE> linkDistance = new EnumChoiceParameter<>("Link Distance", DiSTNet2DLinking.DISTANCE.values(), DiSTNet2DLinking.DISTANCE.MIN).setHint("Only used with a <em>Linking Algorithm</em>: combination of the forward distance (center of the previous object translated by its forward displacement, to the next object) and the backward distance (center of the next object translated by its backward displacement, to the previous object) of a link. When only one is predicted (first / last frame) it is used");
+    BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", false).setHint("Only used with a <em>Linking Algorithm</em> that supports them (ILPLinker, compact method): each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, the segmenter (EDM) is asked for split / merge hypotheses around the objects involved in a split, a merge, a track start or a track end: the split of the object, its merges with the connected objects at the same frame; it tells whether they are possible and gives their interface value, whose calibrated log-odds give their cost. Then the linking is solved again with all hypotheses, each region being covered by at most one object");
+    BoundedNumberParameter alternativeCost = new BoundedNumberParameter("Alternative Cost", 3, 0, null, null).setHint("Constant cost of changing the segmentation of an object (a merge, or a split shared by its parts), in the cost units of the linking algorithm (cost of a link at the maximal distance), added to the calibrated segmenter cost. The higher, the more the initial segmentation is preferred");
+    BoundedNumberParameter segmenterCostWeight = new BoundedNumberParameter("Segmenter Cost Weight", 3, 1, 0, null).setHint("Weight of the segmenter cost of a hypothesis: - log-odds that the split / merge is correct, given the interface value of the segmenter (median EDM at the interface / median EDM of the local maxima: close to 1 inside a cell, close to 0 between cells). The log-odds are logistic in the interface value (see <em>Merge / Split Calibration</em>, estimable on curated data)");
+    BoundedNumberParameter mergeQ50 = new BoundedNumberParameter("Merge Interface Value at P=0.5", 4, 0.8, null, null).setHint("Interface value at which a merge of two objects is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter mergeSlope = new BoundedNumberParameter("Merge Slope", 4, 10, null, null).setHint("Log-odds that a merge is correct per unit of interface value (calibration; positive: a merge is more likely correct when the interface is inside a cell)");
+    BoundedNumberParameter splitQ50 = new BoundedNumberParameter("Split Interface Value at P=0.5", 4, 0.5, null, null).setHint("Interface value at which a split of an object is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter splitSlope = new BoundedNumberParameter("Split Slope", 4, -10, null, null).setHint("Log-odds that a split is correct per unit of interface value (calibration; negative: a split is more likely correct when the interface between the parts is low)");
+    BoundedNumberParameter dispSplitQ50 = new BoundedNumberParameter("Displacement Split Fraction at P=0.5", 4, 0.25, null, null).setHint("Split of an object by its backward displacement (its pixels point into several objects of the previous frame): fraction of the pixels of the smallest part at which the split is as likely correct as not (calibration, estimable on curated data)");
+    BoundedNumberParameter dispSplitSlope = new BoundedNumberParameter("Displacement Split Slope", 4, 20, null, null).setHint("Log-odds that a displacement split is correct per unit of fraction of the smallest part (calibration)");
+    GroupParameter alternativeCalibration = new GroupParameter("Calibration", mergeQ50, mergeSlope, splitQ50, splitSlope, dispSplitQ50, dispSplitSlope).setHint("Probability that a split / merge proposed by the segmenter is correct, logistic in its interface value");
+    BoundedNumberParameter alternativeRounds = new BoundedNumberParameter("Rounds", 0, 2, 1, 10).setHint("Number of rounds of hypothesis generation and linking (each round starts from the segmentation chosen by the previous one)");
+    ConditionalParameter<Boolean> segAlternativesCond = new ConditionalParameter<>(segAlternatives).setActionParameters(true, alternativeCost, segmenterCostWeight, alternativeCalibration, alternativeRounds);
+    BooleanParameter linkCalibration = new BooleanParameter("Calibrated Link Evidence", false).setHint("Only used with a <em>Linking Algorithm</em>: each candidate link costs - <em>Link Evidence Weight</em> × log(probability that it is a true link), logistic in: the smallest pointing distance (forward / backward), the logit of the predicted probability of a single forward link of the source and of a single backward link of the target. It replaces the single-link probabilities of the event costs and weighs the displacement against the link multiplicity when they disagree. The coefficients can be estimated on curated data (logistic regression on candidate links)");
+    BoundedNumberParameter linkEvidenceWeight = new BoundedNumberParameter("Link Evidence Weight", 3, 1, 0, null).setHint("Weight of - log(calibrated probability) of a link, in the cost units of the linking algorithm");
+    BoundedNumberParameter linkCoefDistance = new BoundedNumberParameter("Pointing Distance Coefficient", 4, -1, null, null).setHint("Log-odds per pixel of pointing distance (calibration)");
+    BoundedNumberParameter linkCoefFW = new BoundedNumberParameter("Forward Single-Link Coefficient", 4, 0.5, null, null).setHint("Log-odds per unit of logit of the predicted probability of a single forward link of the source (calibration)");
+    BoundedNumberParameter linkCoefBW = new BoundedNumberParameter("Backward Single-Link Coefficient", 4, 0.5, null, null).setHint("Log-odds per unit of logit of the predicted probability of a single backward link of the target (calibration)");
+    BoundedNumberParameter linkIntercept = new BoundedNumberParameter("Link Intercept", 4, 2, null, null).setHint("Log-odds of a link at pointing distance 0 with even single-link probabilities (calibration)");
+    ConditionalParameter<Boolean> linkCalibrationCond = new ConditionalParameter<>(linkCalibration).setActionParameters(true, linkEvidenceWeight, linkCoefDistance, linkCoefFW, linkCoefBW, linkIntercept);
+    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange, linker, linkDistance, segAlternativesCond, linkCalibrationCond).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
     Parameter[] parameters = new Parameter[]{prediction, segmentation, tracking};
 
     // for test display
@@ -185,12 +207,432 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
 
     @Override
     public void segmentAndTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
-        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor);
+        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor, true, true);
     }
 
     @Override
     public void track(int objectClassIdx, List<SegmentedObject> parentTrack, TrackLinkEditor editor) {
-        segmentTrack(objectClassIdx, parentTrack, null, null, null, editor);
+        segmentTrack(objectClassIdx, parentTrack, null, null, null, editor, false, true);
+    }
+
+    /**
+     * Segmentation step (predictions + segmentation, no links). With a <em>Prediction Cache</em>, predictions are stored for the tracking step
+     */
+    @Override
+    public void segment(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        segmentTrack(objectClassIdx, parentTrack, trackPreFilters, postFilters, factory, editor, true, false);
+    }
+
+    /**
+     * Tracking step (linking + post-processing) of objects segmented by {@link #segment}. Predictions are re-opened from the <em>Prediction Cache</em> if set, otherwise computed again (without track pre-filters)
+     */
+    @Override
+    public void trackSegmented(int objectClassIdx, List<SegmentedObject> parentTrack, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+        segmentTrack(objectClassIdx, parentTrack, null, null, factory, editor, false, true);
+    }
+
+    public DiSTNet2D setLinker(Linker linker) {
+        this.linker.setPlugin(linker);
+        return this;
+    }
+
+    DiSTNet2DPredictionCache getPredictionCache(List<SegmentedObject> parentTrack, DiskBackedImageManager dbim) {
+        String dir = predictionCache.getFirstSelectedFilePath();
+        if (dir == null || dir.isEmpty() || dbim == null) return null;
+        java.nio.file.Path root = java.nio.file.Paths.get(dir);
+        StringBuilder key = new StringBuilder();
+        for (Parameter p : prediction.getChildren()) if (p != predictionCache) key.append(p.getName()).append('=').append(p.toJSONEntry()).append(';');
+        key.append("Gap Closing=").append(nGaps.getIntValue());
+        return new DiSTNet2DPredictionCache(root, DiSTNet2DPredictionCache.key(key.toString()), nGaps.getIntValue(), dbim);
+    }
+
+    /**
+     * Removes the objects that are not selected by the linker and adds the selected hypotheses to their parents
+     * @return number of removed objects
+     */
+    static int applySelection(int objectClassIdx, List<SegmentedObject> parentTrack, Linker.LinkingResult<SegmentedObject> res, List<SegmentedObject> hypotheses, SegmentedObjectFactory factory) {
+        int removed = 0;
+        for (SegmentedObject p : parentTrack) {
+            List<SegmentedObject> toRemove = p.getChildren(objectClassIdx).filter(o -> !res.isSelected(o)).collect(Collectors.toList());
+            if (!toRemove.isEmpty()) {
+                factory.removeFromParent(toRemove.toArray(new SegmentedObject[0]));
+                removed += toRemove.size();
+            }
+        }
+        Map<SegmentedObject, List<SegmentedObject>> added = hypotheses.stream().filter(res::isSelected).collect(Collectors.groupingBy(SegmentedObject::getParent));
+        added.forEach((p, l) -> factory.addToParent(p, false, l.toArray(new SegmentedObject[0])));
+        for (SegmentedObject p : parentTrack) factory.relabelChildren(p);
+        return removed;
+    }
+
+    /**
+     * Segmenter asked for split / merge hypotheses (as the post-processing): EDM split and merge with the interface criterion of the EDM (median EDM at the interface normalized by the median EDM of the local maxima of the regions, not inverted: close to 1 when the interface is inside a cell)
+     */
+    EDMCellSegmenter alternativeSegmenter() {
+        return new EDMCellSegmenter<>()
+                .setMinimalEDMValue(this.edmThreshold.getDoubleValue())
+                .setMinSizePropagation(Math.max(4, this.objectThickness.getIntValue()/2))
+                .setInterfaceParameters(SplitAndMerge.INTERFACE_VALUE.MEDIAN, true)
+                .setInvert(false);
+    }
+
+    /**
+     * @return interface value of the merge of {@param a} and {@param b} given by the segmenter, NaN if the merge is impossible. Objects whose regions touch: weakest interface between them. Objects in contact according to the <em>Contact Criterion</em> but separated by background: the segmenter is asked to split their union: the interface value of the split, or 1 if the union cannot be split (one object for the segmenter)
+     */
+    double mergeValue(EDMCellSegmenter seg, PredictionResults prediction, SegmentedObject a, SegmentedObject b, ToDoubleBiFunction<Region, Region> contact) {
+        Image edm = prediction.edm.get(a.getParent());
+        if (edm == null || a.getParent() != b.getParent()) return Double.NaN;
+        double tol = Math.max(1, contactDistThld.getDoubleValue());
+        if (!BoundingBox.intersect2D(a.getBounds(), b.getBounds(), (int) Math.ceil(tol))) return Double.NaN;
+        Image edmI = edm instanceof DiskBackedImage ? ((DiskBackedImage) edm).getImage() : edm;
+        // EDM cropped around the two objects (the segmenter works on the whole image it is given)
+        MutableBoundingBox bds = new MutableBoundingBox(a.getBounds()).union(b.getBounds());
+        int m = (int) Math.ceil(tol) + 2;
+        bds.extend(new SimpleBoundingBox(-m, m, -m, m, 0, 0));
+        BoundingBox inter = BoundingBox.getIntersection(bds, edmI.getBoundingBox());
+        if (inter.sizeX() > 0 && inter.sizeY() > 0 && (inter.sizeX() < edmI.sizeX() || inter.sizeY() < edmI.sizeY())) edmI = edmI.cropWithOffset(inter);
+        List<Region> l = new ArrayList<>(2);
+        l.add(a.getRegion().duplicate());
+        l.add(b.getRegion().duplicate());
+        try {
+            double v = seg.mergeInterfaceValue(edmI, a.getParent(), a.getStructureIdx(), l);
+            if (!Double.isNaN(v)) return v;
+            if (contact == null || contact.applyAsDouble(a.getRegion(), b.getRegion()) != 0) return Double.NaN;
+            Region union = Region.merge(true, a.getRegion(), b.getRegion());
+            List<Region> parts = new ArrayList<>();
+            double vs = seg.splitInterfaceValue(edmI, a.getParent(), a.getStructureIdx(), union, parts);
+            if (Double.isNaN(vs)) return 1;
+            return Double.isInfinite(vs) ? 0 : vs;
+        } catch (RuntimeException e) {
+            return Double.NaN;
+        }
+    }
+
+    /**
+     * @param parts receives the parts
+     * @return interface value of the split of {@param o} given by the segmenter (-∞ if the parts are not in contact), NaN if the object cannot be split
+     */
+    static double splitValue(EDMCellSegmenter seg, PredictionResults prediction, SegmentedObject o, List<Region> parts) {
+        Image edm = prediction.edm.get(o.getParent());
+        if (edm == null) return Double.NaN;
+        try {
+            double v = seg.splitInterfaceValue(edm instanceof DiskBackedImage ? ((DiskBackedImage) edm).getImage() : edm, o.getParent(), o.getStructureIdx(), o.getRegion().duplicate(), parts);
+            if (parts.size() < 2) return Double.NaN;
+            return v;
+        } catch (RuntimeException e) {
+            parts.clear();
+            return Double.NaN;
+        }
+    }
+
+    /**
+     * Calibrated cost of a hypothesis: Alternative Cost - Segmenter Cost Weight × log-odds that the hypothesis is correct (logistic in the interface value, clipped to ± 5)
+     */
+    double alternativeCost(double interfaceValue, boolean merge) {
+        double q50 = (merge ? mergeQ50 : splitQ50).getDoubleValue(), slope = (merge ? mergeSlope : splitSlope).getDoubleValue();
+        double v = Double.isInfinite(interfaceValue) ? (interfaceValue > 0 ? 10 : -10) : interfaceValue;
+        double logOdds = Math.max(-5, Math.min(5, slope * (v - q50)));
+        return alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * logOdds;
+    }
+
+    /**
+     * Sets the calibration of the hypothesis costs (see {@link #alternativeCalibrationData})
+     */
+    public DiSTNet2D setDisplacementSplitCalibration(double q50, double slope) {
+        this.dispSplitQ50.setValue(q50);
+        this.dispSplitSlope.setValue(slope);
+        return this;
+    }
+
+    double displacementSplitCost(List<Region> parts) {
+        double total = parts.stream().mapToDouble(Region::size).sum(), min = parts.stream().mapToDouble(Region::size).min().orElse(0);
+        double logOdds = Math.max(-5, Math.min(5, dispSplitSlope.getDoubleValue() * (min / total - dispSplitQ50.getDoubleValue())));
+        return alternativeCost.getDoubleValue() - segmenterCostWeight.getDoubleValue() * logOdds;
+    }
+
+    public DiSTNet2D setAlternativeCalibration(double mergeQ50, double mergeSlope, double splitQ50, double splitSlope) {
+        this.mergeQ50.setValue(mergeQ50);
+        this.mergeSlope.setValue(mergeSlope);
+        this.splitQ50.setValue(splitQ50);
+        this.splitSlope.setValue(splitSlope);
+        return this;
+    }
+
+    public DiSTNet2D setLinkCalibration(double[] coefficients) {
+        linkCoefDistance.setValue(coefficients[0]);
+        linkCoefFW.setValue(coefficients[1]);
+        linkCoefBW.setValue(coefficients[2]);
+        linkIntercept.setValue(coefficients[3]);
+        return this;
+    }
+
+    /**
+     * Calibration data of the link evidence on curated objects: candidate links between successive frames (smallest pointing distance at most {@param maxDistance}) between the current objects, with their features (see {@link DiSTNet2DLinking#linkFeatures}) and whether they are curated links (the objects mostly overlap curated objects linked to each other). Predictions are read from the Prediction Cache (required)
+     * @return features then label (1: true link) of each candidate
+     */
+    public List<double[]> linkCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth, double maxDistance) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
+        linking.maxDistance = maxDistance;
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        Map<SegmentedObject, SegmentedObject> match = new HashMap<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            List<SegmentedObject> gt = groundTruth.get(e.getKey());
+            if (gt == null) continue;
+            for (SegmentedObject o : e.getValue()) {
+                SegmentedObject b = null;
+                double bo = 0.5 * o.getRegion().size();
+                for (SegmentedObject g : gt) {
+                    double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                    if (ov > bo) {
+                        bo = ov;
+                        b = g;
+                    }
+                }
+                if (b != null) match.put(o, b);
+            }
+        }
+        List<double[]> res = new ArrayList<>();
+        for (int f : byFrame.keySet()) {
+            List<SegmentedObject> prev = byFrame.get(f - 1), cur = byFrame.get(f);
+            if (prev == null || groundTruth.get(f) == null || groundTruth.get(f - 1) == null) continue;
+            for (SegmentedObject t : cur) for (SegmentedObject s : prev) {
+                if (!BoundingBox.intersect2D(s.getBounds(), t.getBounds(), (int) Math.ceil(maxDistance + linking.maxDisplacement(t)))) continue;
+                double[] feat = linking.linkFeatures(s, t);
+                if (feat[0] > maxDistance) continue;
+                SegmentedObject gs = match.get(s), gt = match.get(t);
+                boolean label = gs != null && gt != null && SegmentedObjectEditor.getPrevious(gt).anyMatch(gs::equals);
+                double[] r = Arrays.copyOf(feat, feat.length + 1);
+                r[feat.length] = label ? 1 : 0;
+                res.add(r);
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the Prediction Cache (required)
+     * @param objects current objects by frame (e.g. the segmentation of the parent track)
+     * @param groundTruth curated objects by frame
+     * @return merge data, split data: (interface value, 1 if correct else 0), then displacement split data: (fraction of the smallest part, 1 if correct else 0)
+     */
+    public List<List<double[]>> alternativeCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        EDMCellSegmenter seg = alternativeSegmenter();
+        ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
+        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>(), dispSplit = new ArrayList<>();
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
+        double minSize = Math.max(minObjectSize.getDoubleValue(), 1);
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        BiFunction<Region, List<SegmentedObject>, SegmentedObject> best = (r, gt) -> {
+            SegmentedObject b = null;
+            double bo = 0.5 * r.size();
+            for (SegmentedObject g : gt) {
+                double ov = r.getOverlapArea(g.getRegion(), null, null);
+                if (ov > bo) {
+                    bo = ov;
+                    b = g;
+                }
+            }
+            return b;
+        };
+        for (SegmentedObject p : parentTrack) {
+            List<SegmentedObject> gt = groundTruth.get(p.getFrame());
+            if (gt == null || gt.isEmpty()) continue;
+            List<SegmentedObject> objects = p.getChildren(objectClassIdx).collect(Collectors.toList());
+            Map<SegmentedObject, SegmentedObject> match = new HashMap<>();
+            for (SegmentedObject o : objects) match.put(o, best.apply(o.getRegion(), gt));
+            for (int i = 0; i < objects.size(); ++i) {
+                SegmentedObject a = objects.get(i);
+                for (int j = i + 1; j < objects.size(); ++j) {
+                    double v = mergeValue(seg, prediction, a, objects.get(j), contactF);
+                    if (Double.isNaN(v)) continue;
+                    SegmentedObject ga = match.get(a), gb = match.get(objects.get(j));
+                    merge.add(new double[]{v, ga != null && ga == gb ? 1 : 0});
+                }
+                List<Region> parts = new ArrayList<>();
+                double v = splitValue(seg, prediction, a, parts);
+                if (Double.isNaN(v)) continue;
+                Set<SegmentedObject> gp = new HashSet<>();
+                boolean ok = true;
+                for (Region r : parts) {
+                    SegmentedObject g = best.apply(r, gt);
+                    if (g == null || !gp.add(g)) ok = false;
+                }
+                split.add(new double[]{Double.isInfinite(v) ? -10 : v, ok ? 1 : 0});
+            }
+            List<SegmentedObject> prevF = byFrame.get(p.getFrame() - 1);
+            if (prevF != null) for (SegmentedObject a : objects) {
+                int margin = (int) Math.ceil(linking.maxDisplacement(a)) + 2;
+                List<SegmentedObject> near = prevF.stream().filter(q -> BoundingBox.intersect2D(a.getBounds(), q.getBounds(), margin)).collect(Collectors.toList());
+                List<Region> parts = linking.displacementSplit(a, near, minSize);
+                if (parts.size() < 2) continue;
+                Set<SegmentedObject> gp = new HashSet<>();
+                boolean ok = true;
+                for (Region r : parts) {
+                    SegmentedObject g = best.apply(r, gt);
+                    if (g == null || !gp.add(g)) ok = false;
+                }
+                double total = parts.stream().mapToDouble(Region::size).sum(), min = parts.stream().mapToDouble(Region::size).min().orElse(0);
+                dispSplit.add(new double[]{min / total, ok ? 1 : 0});
+            }
+        }
+        return Arrays.asList(merge, split, dispSplit);
+    }
+
+    /**
+     * Segmentation alternatives around the objects involved in an event of {@param res} (split, merge, track start or end away from the first / last frame), asked to the segmenter (see {@link #alternativeSegmenter}): split of the object, merges with the connected objects at the same frame, and merges of the objects linked to a split (resp. merge) object. The segmenter tells whether a split / merge is possible and gives its interface value, from which the cost of the hypothesis is computed (see {@link #alternativeCost}).
+     * Atoms (regions that must be covered at most once) are the parts of split objects and the other objects; each atom gives a group: the objects (initial, split part, merges) that contain it
+     * @param hypotheses receives the hypothesis objects (not added to their parents)
+     * @param rewardScale receives the reward scale of hypotheses: number of initial objects of a merge, size proportion of a part
+     * @param costOffset receives the cost of hypotheses (a split cost is shared by its parts)
+     * @return cover groups
+     */
+    List<List<SegmentedObject>> alternatives(int objectClassIdx, List<SegmentedObject> parentTrack, Linker.LinkingResult<SegmentedObject> res, PredictionResults prediction, DiSTNet2DLinking linking, List<SegmentedObject> hypotheses, Map<SegmentedObject, Double> rewardScale, Map<SegmentedObject, Double> costOffset) {
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        if (byFrame.isEmpty()) return Collections.emptyList();
+        int minF = byFrame.keySet().stream().mapToInt(i -> i).min().getAsInt(), maxF = byFrame.keySet().stream().mapToInt(i -> i).max().getAsInt();
+        ObjectGraph<SegmentedObject> g = res.graph;
+        EDMCellSegmenter seg = alternativeSegmenter();
+        ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
+        Set<SegmentedObject> toSplit = new LinkedHashSet<>();
+        Map<UnaryPair<SegmentedObject>, Double> toMerge = new LinkedHashMap<>();
+        BiConsumer<SegmentedObject, SegmentedObject> tryMerge = (a, b) -> {
+            if (a == b || a.getFrame() != b.getFrame()) return;
+            UnaryPair<SegmentedObject> key = a.compareTo(b) <= 0 ? new UnaryPair<>(a, b) : new UnaryPair<>(b, a);
+            if (toMerge.containsKey(key)) return;
+            double v = mergeValue(seg, prediction, key.key, key.value, contactF);
+            if (!Double.isNaN(v)) toMerge.put(key, v);
+        };
+        Map<SegmentedObject, List<Region>> displacementSplits = new HashMap<>();
+        double minSize = Math.max(minObjectSize.getDoubleValue(), 1);
+        for (List<SegmentedObject> l : byFrame.values()) for (SegmentedObject o : l) {
+            List<SegmentedObject> next = g.getAllNexts(o), prev = g.getAllPrevious(o);
+            // under-segmentation: several predicted backward links, or a merge: split by the backward displacement
+            List<SegmentedObject> prevF = byFrame.get(o.getFrame() - 1);
+            if (prevF != null) { // previous objects near o (bounds within the largest displacement)
+                BoundingBox ob = o.getBounds();
+                int margin = (int) Math.ceil(linking.maxDisplacement(o)) + 2;
+                List<SegmentedObject> near = prevF.stream().filter(q -> BoundingBox.intersect2D(ob, q.getBounds(), margin)).collect(Collectors.toList());
+                List<Region> parts = linking.displacementSplit(o, near, minSize);
+                if (parts.size() >= 2) displacementSplits.put(o, parts);
+            }
+            boolean event = next.size() > 1 || prev.size() > 1 || (prev.isEmpty() && o.getFrame() > minF) || (next.isEmpty() && o.getFrame() < maxF);
+            if (!event) continue;
+            toSplit.add(o);
+            for (SegmentedObject n : l) tryMerge.accept(o, n);
+            for (List<SegmentedObject> linked : Arrays.asList(next, prev)) if (linked.size() > 1) for (int i = 0; i < linked.size(); ++i) for (int j = i + 1; j < linked.size(); ++j) tryMerge.accept(linked.get(i), linked.get(j));
+        }
+        int[] idx = new int[]{100000};
+        Map<SegmentedObject, List<SegmentedObject>> parts = new HashMap<>();
+        Set<SegmentedObject> allSplit = new LinkedHashSet<>(displacementSplits.keySet());
+        allSplit.addAll(toSplit);
+        for (SegmentedObject o : allSplit) {
+            List<Region> regions;
+            double cost;
+            if (displacementSplits.containsKey(o)) { // cost from the calibrated fraction of the smallest part
+                regions = displacementSplits.get(o);
+                cost = displacementSplitCost(regions);
+            } else {
+                regions = new ArrayList<>();
+                double v = splitValue(seg, prediction, o, regions);
+                if (Double.isNaN(v)) continue;
+                cost = alternativeCost(v, false);
+            }
+            double size = o.getRegion().size();
+            List<SegmentedObject> pl = new ArrayList<>();
+            for (Region r : regions) {
+                r.setCenter(Medoid.computeMedoid(r));
+                SegmentedObject h = new SegmentedObject(o.getFrame(), objectClassIdx, idx[0]++, r, o.getParent());
+                pl.add(h);
+                rewardScale.put(h, r.size() / size);
+                costOffset.put(h, cost / regions.size());
+            }
+            parts.put(o, pl);
+            hypotheses.addAll(pl);
+        }
+        Map<SegmentedObject, List<SegmentedObject>> mergesOf = new HashMap<>();
+        toMerge.forEach((p, v) -> {
+            Region r = Region.merge(true, p.key.getRegion(), p.value.getRegion());
+            r.setCenter(Medoid.computeMedoid(r));
+            SegmentedObject h = new SegmentedObject(p.key.getFrame(), objectClassIdx, idx[0]++, r, p.key.getParent());
+            rewardScale.put(h, 2.);
+            costOffset.put(h, alternativeCost(v, true));
+            hypotheses.add(h);
+            mergesOf.computeIfAbsent(p.key, k -> new ArrayList<>()).add(h);
+            mergesOf.computeIfAbsent(p.value, k -> new ArrayList<>()).add(h);
+        });
+        List<List<SegmentedObject>> groups = new ArrayList<>();
+        Set<SegmentedObject> initial = new HashSet<>(parts.keySet());
+        initial.addAll(mergesOf.keySet());
+        for (SegmentedObject o : initial) {
+            List<SegmentedObject> merges = mergesOf.getOrDefault(o, Collections.emptyList());
+            List<SegmentedObject> atoms = parts.getOrDefault(o, Collections.singletonList(o));
+            for (SegmentedObject a : atoms) {
+                List<SegmentedObject> group = new ArrayList<>();
+                group.add(a);
+                if (a != o) group.add(o);
+                group.addAll(merges);
+                if (group.size() > 1) groups.add(group);
+            }
+        }
+        return groups;
+    }
+
+    /**
+     * Global linking of the objects of the parent track with {@param linker} (see {@link DiSTNet2DLinking}). Objects discarded by the linker are removed
+     * @param linkMultiplicityMapContainer receives the predicted link multiplicity, forward and backward
+     * @return links that could not be set in the objects (complex links)
+     */
+    protected Set<UnaryPair<SegmentedObject>> linkGlobally(int objectClassIdx, List<SegmentedObject> parentTrack, PredictionResults prediction, Linker linker, SegmentedObjectFactory factory, TrackLinkEditor editor, Map<SegmentedObject, LinkMultiplicity>[] linkMultiplicityMapContainer) {
+        long t0 = System.currentTimeMillis();
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
+        if (linkCalibration.getSelected()) {
+            linking.linkCoefficients = new double[]{linkCoefDistance.getDoubleValue(), linkCoefFW.getDoubleValue(), linkCoefBW.getDoubleValue(), linkIntercept.getDoubleValue()};
+            linking.linkWeight = linkEvidenceWeight.getDoubleValue();
+        }
+        bacmman.processing.linking.LinkingProblem<SegmentedObject> problem = linking.problem(linker, objectClassIdx, parentTrack);
+        Linker.LinkingResult<SegmentedObject> res = linker.link(problem);
+        int removed = applySelection(objectClassIdx, parentTrack, res, Collections.emptyList(), factory);
+        int rounds = segAlternatives.getSelected() ? alternativeRounds.getIntValue() : 0;
+        for (int r = 0; r < rounds; ++r) {
+            long tr = System.currentTimeMillis();
+            List<SegmentedObject> hypotheses = new ArrayList<>();
+            Map<SegmentedObject, Double> rewardScale = new HashMap<>(), costOffset = new HashMap<>();
+            List<List<SegmentedObject>> groups = alternatives(objectClassIdx, parentTrack, res, prediction, linking, hypotheses, rewardScale, costOffset);
+            if (hypotheses.isEmpty()) break;
+            problem = linking.problem(linker, objectClassIdx, parentTrack, hypotheses);
+            groups.forEach(problem::addCoverGroup);
+            problem.setObjectCostModifiers(o -> rewardScale.getOrDefault(o, 1.), o -> costOffset.getOrDefault(o, 0.));
+            res = linker.link(problem);
+            Linker.LinkingResult<SegmentedObject> fres = res;
+            long chosen = hypotheses.stream().filter(fres::isSelected).count();
+            removed += applySelection(objectClassIdx, parentTrack, res, hypotheses, factory);
+            logger.debug("DiSTNet2D segmentation alternatives round {}: {} hypotheses, {} groups, {} chosen ({}ms)", r, hypotheses.size(), groups.size(), chosen, System.currentTimeMillis() - tr);
+            if (chosen == 0) break;
+        }
+        Map<Integer, List<SegmentedObject>> objectsF = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        Set<UnaryPair<SegmentedObject>> addLinks = res.graph.setTrackLinks(objectsF, editor, true, true, true);
+        Map<SegmentedObject, LinkMultiplicity> lmFW = new HashMap<>(), lmBW = new HashMap<>();
+        Function<double[], LinkMultiplicity> toLM = p -> {
+            if (p == null) return new LinkMultiplicity(NULL, 1);
+            if (p[0] >= p[1] && p[0] >= p[2]) return new LinkMultiplicity(SINGLE, p[0]);
+            return p[2] >= p[1] ? new LinkMultiplicity(NULL, p[2]) : new LinkMultiplicity(MULTIPLE, p[1]);
+        };
+        objectsF.values().forEach(l -> l.forEach(o -> {
+            lmFW.put(o, toLM.apply(linking.linkMultiplicity(o, true)));
+            lmBW.put(o, toLM.apply(linking.linkMultiplicity(o, false)));
+        }));
+        linkMultiplicityMapContainer[0] = lmFW;
+        linkMultiplicityMapContainer[1] = lmBW;
+        logger.debug("DiSTNet2D global linking ({}): {} objects, {} removed, {} links, {}ms", linker.getClass().getSimpleName(), problem.getMapper().graphObjects().size(), removed, res.graph.edgeCount(), System.currentTimeMillis() - t0);
+        return addLinks;
     }
     public static class InputImages {
         Map<Integer, Image> mainChannel;
@@ -350,7 +792,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         return additionalInputLabels.getActivatedChildren().stream().mapToInt(IndexChoiceParameter::getSelectedIndex).toArray();
     }
 
-    public void segmentTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
+    public void segmentTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor, boolean doSegment, boolean doTrack) {
         if (parentTrack.isEmpty()) return;
         DiskBackedImageManager imageManager = Core.getDiskBackedManager(parentTrack.get(0));
         Consumer<Image> detach = im -> {
@@ -361,8 +803,10 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         };
         boolean testMode = stores != null;
         if (testMode) dlResizeAndScale.setScaleLogger( Core::userLog );
-        boolean segment = factory != null;
+        boolean segment = doSegment && factory != null;
         if (factory==null) factory = getFactory(objectClassIdx); // in case called from track only method -> for post-processing
+        Linker globalLinker = doTrack && linker.isOnePluginSet() ? linker.instantiatePlugin() : null;
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, imageManager);
         PredictionResults predictions = null;
         TRACK_POST_PROCESSING_WINDOW_MODE ppMode = trackPPRange.getSelectedEnum();
         // progress in frames: track pre-filters, prediction + segmentation + tracking of each frame, + post-processing of the whole track
@@ -402,7 +846,17 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             int windowSize = maxIdx - i;
             progress.setMessage("DiSTNet2D: preparing inputs for " + windowFrames);
             inputImages.ensureSubTrack(parentTrack.subList(i, effectiveMaxIdxIncl+1)); // computes all needed EDM / GCDM input maps in parallel if any
-            predictions = predict(inputImages, sortedFrames, subParentTrack, predictions, null, progress); // actually appends to prevPrediction
+            if (cache != null && cache.contains(subParentTrack)) {
+                try {
+                    predictions = cache.load(subParentTrack, predictions);
+                } catch (IOException e) {
+                    throw new RuntimeException("Error reading DiSTNet2D prediction cache", e);
+                }
+                progress.increment(windowSize);
+            } else {
+                predictions = predict(inputImages, sortedFrames, subParentTrack, predictions, null, progress); // actually appends to prevPrediction
+                if (cache != null) cache.save(predictions, subParentTrack);
+            }
             assigner.setPrediction(predictions);
             if (segment) {
                 progress.setMessage("DiSTNet2D: segmenting " + windowFrames);
@@ -413,16 +867,18 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             progress.setMessage("DiSTNet2D: tracking " + windowFrames);
             int nGaps = this.nGaps.getIntValue();
             if (i>0) subParentTrack = parentTrack.subList(i-1, maxIdx); // add last frame of previous window for tracking (in order to have overlap)
-            logger.debug("Tracking window: [{}; {}]", subParentTrack.get(0).getFrame(), subParentTrack.get(subParentTrack.size()-1).getFrame());
-            Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null);
-            if (lwFW==null) lwFW = linkMultiplicityMapContainer[0];
-            else lwFW.putAll(linkMultiplicityMapContainer[0]);
-            if (lmBW==null) lmBW = linkMultiplicityMapContainer[1];
-            else lmBW.putAll(linkMultiplicityMapContainer[1]);
-            logger.debug("additional links detected: {}", additionalLinks);
-            allAdditionalLinks.addAll(additionalLinks);
-            for (int gap = 1; gap<=nGaps; ++gap) {
-                track(objectClassIdx, subParentTrack, predictions, gap, editor, linkMultiplicityMapContainer, additionalLinks);
+            if (doTrack && globalLinker == null) { // greedy matching per window. Global linking is done on the whole parent track after the loop
+                logger.debug("Tracking window: [{}; {}]", subParentTrack.get(0).getFrame(), subParentTrack.get(subParentTrack.size() - 1).getFrame());
+                Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null);
+                if (lwFW == null) lwFW = linkMultiplicityMapContainer[0];
+                else lwFW.putAll(linkMultiplicityMapContainer[0]);
+                if (lmBW == null) lmBW = linkMultiplicityMapContainer[1];
+                else lmBW.putAll(linkMultiplicityMapContainer[1]);
+                logger.debug("additional links detected: {}", additionalLinks);
+                allAdditionalLinks.addAll(additionalLinks);
+                for (int gap = 1; gap <= nGaps; ++gap) {
+                    track(objectClassIdx, subParentTrack, predictions, gap, editor, linkMultiplicityMapContainer, additionalLinks);
+                }
             }
             progress.increment(windowSize);
             // clear images / voxels / masks to free-memory and leave the last item for next prediction
@@ -440,7 +896,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                 if (last || p.getFrame()<nextMinFrame) p.flushImages(true, trackPreFilters==null || trackPreFilters.isEmpty());
             }
             System.gc();
-            switch (ppMode) {
+            if (doTrack && globalLinker == null) switch (ppMode) {
                 case PER_SEGMENT: {
                     progress.setMessage("DiSTNet2D: post-processing tracks of " + windowFrames);
                     postFilterTracking(objectClassIdx, subParentTrack, false, allAdditionalLinks, predictions, lwFW, lmBW, assigner, editor, factory);
@@ -469,7 +925,13 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                 }
             }
         }
-        if (TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode)) {
+        if (globalLinker != null && predictions != null) {
+            progress.setMessage("DiSTNet2D: global linking");
+            allAdditionalLinks.addAll(linkGlobally(objectClassIdx, parentTrack, predictions, globalLinker, factory, editor, linkMultiplicityMapContainer));
+            lwFW = linkMultiplicityMapContainer[0];
+            lmBW = linkMultiplicityMapContainer[1];
+        }
+        if (doTrack && (globalLinker != null || TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode))) {
             progress.setMessage("DiSTNet2D: post-processing tracks");
             postFilterTracking(objectClassIdx, parentTrack, true, allAdditionalLinks, predictions, lwFW, lmBW, assigner, editor, factory);
             progress.increment(nFrames);
@@ -493,10 +955,10 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
             }
         }
         progress.setMessage("DiSTNet2D: finalizing links");
-        fixLinks(objectClassIdx, parentTrack, editor);
+        if (doTrack) fixLinks(objectClassIdx, parentTrack, editor);
         if (!testMode) parentTrack.forEach(factory::relabelChildren);
-        setTrackingAttributes(objectClassIdx, parentTrack, lwFW, lmBW);
-        if (!testMode) imageManager.clear(true);
+        if (doTrack) setTrackingAttributes(objectClassIdx, parentTrack, lwFW, lmBW);
+        if (!testMode && cache == null) imageManager.clear(true); // with a cache, predictions were detached above; the manager may be used by other parent tracks processed concurrently
     }
 
 
@@ -642,6 +1104,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         if (postFilters != null) postFilters.filter(pop, objectClassIdx, parent);
         pop.getRegions().forEach(r -> { // set centers & save memory // absolute offset
             r.setCenter(Medoid.computeMedoid(r));
+            r.setQuality(BasicMeasurements.getMaxValue(r, edmI)); // quality: maximal EDM value (see Min Max EDM Threshold), used by global linking
             r.freeMemory();
         });
         return pop;
@@ -2547,7 +3010,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         }
     }
 
-    private static class PredictionResults {
+    static class PredictionResults {
         Map<SegmentedObject, Image> edm, gcdm;
         Map<SegmentedObject, Image[]> cat;
         Map<SegmentedObject, Image> lastCat;
