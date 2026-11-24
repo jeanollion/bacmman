@@ -152,6 +152,13 @@ public class FrameWindowProcessor {
         return children != null && children.anyMatch(protectedObject);
     }
 
+    /**
+     * @return whether the links of {@param o} (outside a processed window) must be kept: curated object, or object of a protected frame. Links are only added to such objects when they have none in that direction
+     */
+    boolean keepsLinks(SegmentedObject o) {
+        return protectedObject.test(o) || protectedFrame.test(o.getFrame());
+    }
+
     public static POST_FILTER_MODE postFilterMode(ProcessingPipeline pipeline) {
         if (!(pipeline instanceof ProcessingPipelineWithTracking)) return POST_FILTER_MODE.NONE;
         TrackPostFilterSequence tpf = ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTrackPostFilters();
@@ -240,7 +247,8 @@ public class FrameWindowProcessor {
     // ---------- segmentation / tracking ----------
 
     /**
-     * Segments and / or tracks the parents of indices {@param fromIdx} to {@param toIdx} (included) in memory
+     * Segments and / or tracks the parents of indices {@param fromIdx} to {@param toIdx} (included) in memory.
+     * When tracking, the context frames before the window are tracked with it, and so is the frame right after the window when it is protected (see {@link #isProtected}): its objects are not modified, the window is only linked to its objects that have no previous object.
      * @param pipeline processing pipeline (a copy that is not modified concurrently)
      * @return result, to be applied with {@link Window#apply}
      */
@@ -251,10 +259,21 @@ public class FrameWindowProcessor {
         if (!action.segment() && mode == ProcessingSteps.MODE.JOINT) throw new IllegalArgumentException("Tracking alone is not possible: the tracker of this pipeline also segments");
         boolean joint = mode == ProcessingSteps.MODE.JOINT;
         int ctxIdx = action.track() ? Math.max(0, fromIdx - contextFrames) : fromIdx;
-        Duplicate d = new Duplicate(ctxIdx, toIdx, true);
+        int lastIdx = action.track() && toIdx + 1 < parentTrack.size() && isProtected(toIdx + 1) ? toIdx + 1 : toIdx; // protected frame after the window: linked to the window
+        Duplicate d = new Duplicate(ctxIdx, lastIdx, true);
         List<SegmentedObject> dupWindow = d.dup(fromIdx, toIdx);
         List<SegmentedObject> dupContext = d.dup.subList(0, fromIdx - ctxIdx);
-        Window w = new Window(fromIdx, toIdx, ctxIdx, toIdx);
+        List<SegmentedObject> dupNext = lastIdx > toIdx ? d.dup(toIdx + 1, lastIdx) : null;
+        Window w = new Window(fromIdx, toIdx, ctxIdx, lastIdx);
+        Map<SegmentedObject, SegmentedObject> nextSources = new HashMap<>();
+        Map<SegmentedObject, List<SegmentedObject>> realNextObjects = new HashMap<>();
+        if (dupNext != null) {
+            for (int i = 0; i < dupNext.size(); ++i) {
+                Stream<SegmentedObject> rc = d.real.get(toIdx + 1 - ctxIdx + i).getChildren(objectClassIdx);
+                realNextObjects.put(dupNext.get(i), rc == null ? new ArrayList<>() : rc.collect(Collectors.toList()));
+            }
+            if (!joint) d.mapSources(toIdx + 1, lastIdx, nextSources);
+        }
         w.replace = action.segment();
         // context objects: stored objects of the frames before the window
         Map<SegmentedObject, List<SegmentedObject>> realContextObjects = new HashMap<>();
@@ -271,12 +290,19 @@ public class FrameWindowProcessor {
                 setPreFilteredImages(pipeline, segReal, seg);
                 ProcessingSteps.segment(pipeline, objectClassIdx, seg, true);
             }
-            if (joint && action.track()) { // context frames were segmented again: match their objects to stored objects
+            if (joint && action.track()) { // context frames (and the protected frame after the window) were segmented again: match their objects to stored objects
                 for (SegmentedObject dp : dupContext) {
                     Stream<SegmentedObject> dc = dp.getChildren(objectClassIdx);
                     if (dc != null) dc.forEach(o -> {
                         SegmentedObject m = bestMatch(o, realContextObjects.get(dp));
                         if (m != null) w.dupMapReal.put(o, m);
+                    });
+                }
+                if (dupNext != null) for (SegmentedObject dp : dupNext) {
+                    Stream<SegmentedObject> dc = dp.getChildren(objectClassIdx);
+                    if (dc != null) dc.forEach(o -> {
+                        SegmentedObject m = bestMatch(o, realNextObjects.get(dp));
+                        if (m != null) nextSources.put(o, m);
                     });
                 }
             }
@@ -285,7 +311,8 @@ public class FrameWindowProcessor {
             d.flush();
         }
         w.links = action.track() || joint;
-        w.setResult(dupWindow, null);
+        w.setResult(dupWindow, dupNext);
+        w.sources = nextSources;
         return w;
     }
 
@@ -456,7 +483,7 @@ public class FrameWindowProcessor {
                     if (o == null || dp == null) continue;
                     SegmentedObject op = dupMapReal.get(dp);
                     if (op == null) continue;
-                    if (op.getFrame() < firstFrame && protectedObject.test(op) && op.getNext() != null) continue; // a curated object keeps its links
+                    if (op.getFrame() < firstFrame && keepsLinks(op) && op.getNext() != null) continue; // a curated or edited object keeps its links (links are only added)
                     editor.setTrackLinks(op, o, true, dp.getNext() == d, false, false);
                     toStore.add(op);
                 }
@@ -472,7 +499,7 @@ public class FrameWindowProcessor {
                     if (dp == null || ra == null) continue;
                     SegmentedObject rp = dupMapReal.get(dp);
                     if (rp == null || rp.getFrame() > parents.get(parents.size() - 1).getFrame()) continue;
-                    if (ra.getPrevious() != null) continue; // still linked: kept
+                    if (ra.getPrevious() != null) continue; // still linked: kept (curated or edited objects: links are only added)
                     boolean single = dp.getNext() == a;
                     editor.setTrackLinks(rp, ra, true, single, false, false);
                     if (single) editor.setTrackHead(ra, rp.getTrackHead(), false, true);

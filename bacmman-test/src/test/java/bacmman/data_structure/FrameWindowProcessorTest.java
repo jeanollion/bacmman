@@ -204,6 +204,36 @@ public class FrameWindowProcessorTest {
     }
 
     @Test
+    public void windowIsLinkedToTheFollowingProtectedFrame() throws Exception {
+        MasterDAO<?, ?> db = dataset();
+        List<SegmentedObject> roots = db.getDao(POS).getRoots();
+        ProcessingPipeline pp = db.getExperiment().getStructure(0).getProcessingPipelineParameter().instantiatePlugin();
+        new FrameWindowProcessor(db, 0, roots).compute(0, FRAMES - 1, pp).apply();
+        // frame 5 edited by the user: the window 0-4 (computed again) is linked to its objects, that are not modified
+        for (FrameWindowProcessor.ACTION action : new FrameWindowProcessor.ACTION[]{FrameWindowProcessor.ACTION.SEGMENT_AND_TRACK, FrameWindowProcessor.ACTION.TRACK}) {
+            List<SegmentedObject> edited = cells(roots).stream().filter(c -> c.getFrame() == 5).collect(Collectors.toList());
+            FrameWindowProcessor proc = new FrameWindowProcessor(db, 0, roots).setAction(action).setProtectedFrames(f -> f == 5);
+            FrameWindowProcessor.Window w = proc.compute(0, 4, pp);
+            assertEquals("edits in frame 5 invalidate the window", 5, w.lastFrame());
+            w.apply();
+            List<SegmentedObject> cells = cells(roots);
+            assertEquals(2 * FRAMES, cells.size());
+            assertTrue("objects of frame 5 are kept", cells.containsAll(edited));
+            for (SegmentedObject c : edited) {
+                assertNotNull(action + ": previous of " + c, c.getPrevious());
+                assertEquals(c.getIdx(), c.getPrevious().getIdx());
+                assertEquals(c, c.getPrevious().getNext());
+                assertEquals("track head of " + c, 0, c.getTrackHead().getFrame());
+            }
+            for (SegmentedObject c : cells) assertEquals("track head of " + c, 0, c.getTrackHead().getFrame());
+        }
+        db.getDao(POS).clearCache();
+        List<SegmentedObject> stored = cells(db.getDao(POS).getRoots());
+        assertEquals("two tracks", 2, stored.stream().map(SegmentedObject::getTrackHead).distinct().count());
+        db.clearCache(true, true, true);
+    }
+
+    @Test
     public void protectedFrames() throws Exception {
         MasterDAO<?, ?> db = dataset();
         List<SegmentedObject> roots = db.getDao(POS).getRoots();
