@@ -17,20 +17,12 @@ public interface SpotProbabilityModel extends Plugin {
      */
     Map<SegmentedObject, Prediction> predict(int spotObjectClass, List<SegmentedObject> parentTrack, SpotPositionProjection defaultProjection);
 
-    /**
-     * @return dimension of the vectors returned by {@link #predict}, 0 if none
-     */
-    int vectorDimension();
-
     class Prediction {
         /** calibrated log-odds of being a true spot */
         public final double logOdds;
-        /** vector of the spot (null if none) */
-        public final double[] vector;
 
-        public Prediction(double logOdds, double[] vector) {
+        public Prediction(double logOdds) {
             this.logOdds = logOdds;
-            this.vector = vector;
         }
     }
 }

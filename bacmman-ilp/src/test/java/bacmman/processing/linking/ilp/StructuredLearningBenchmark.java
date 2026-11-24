@@ -26,9 +26,10 @@ import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.*;
 
 /**
  * Structured learning of the ILP costs (see {@link StructuredCostLearner}) on curated spot datasets, compared by STM errors on the test half.
- * Setting of the PKZ benchmark variant: spot probability model and link probability model (DISTANCE_PROBABILITY) fitted on the training half, log-odds link cost, generous fixed distances (1.0 / 1.8 µm, gap distance penalty 0, maximal gap 3); no track-length term.
+ * Setting of the PKZ benchmark variant: spot probability model and link probability model (DISTANCE_PROBABILITY) fitted on the training half, log-odds link cost, generous fixed distances (1.0 / 1.8 µm, gap distance penalty 0, maximal gap 3).
  * The weights (object log-odds weight and bias, link log-odds weight and bias, gap cost, distance weight, start and end costs) are learned on the training half in one run instead of the compass search.
- * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.segmentation.DBNAME=... [-Dilp.slIterations=30 -Dilp.slLambda=1e-3 -Dilp.slStep=1]
+ * Optionally (-Dilp.slLength=MEAN or curated), an expected track length set as by a user (gaussian, -Dilp.slLengthCV relative standard deviation, default 0.4; cap -Dilp.slLengthCap in units of its cost, default 5): only its weight is learned.
+ * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.segmentation.DBNAME=... [-Dilp.slIterations=30 -Dilp.slLambda=1e-3 -Dilp.slStep=1 -Dilp.slLength=curated]
  */
 public class StructuredLearningBenchmark {
     @Test
@@ -72,6 +73,11 @@ public class StructuredLearningBenchmark {
                 ObjectMatcher matcher = ((AOGMObjective) opt.getTrackingObjective()).getMatcher();
                 long t0 = System.currentTimeMillis();
                 fitProbabilityModel(name, pp, oc, opt, train, test, matcher);
+                if (System.getProperty("ilp.spotModel") != null) { // spot classifier DNN (-Dilp.spotModel=DIR, see ProcessingOptimizationBenchmark#setDNNSpotModel) instead of the logistic spot model: log-odds of the DNN as spot quality and in the link features
+                    setDNNSpotModel(name, pp, xp);
+                    opt.setQualityFilter(); // clears the cached candidates
+                    set(pp, "Quality Slope", 1);
+                }
                 fitLinkModel(name, pp, oc, opt, train, test, matcher, "DISTANCE_PROBABILITY");
                 long t1 = System.currentTimeMillis();
                 // training problems
@@ -112,10 +118,28 @@ public class StructuredLearningBenchmark {
                 }
                 long t2 = System.currentTimeMillis();
                 log(name, String.format("structured learning: %d training problems, %d curated candidates, %d curated links; models fitted in %ds, problems built in %ds", training.instances.size(), nGt, nGtLinks, (t1 - t0) / 1000, (t2 - t1) / 1000));
+                String lengthOpt = System.getProperty("ilp.slLength", "none");
+                double lengthMean = Double.NaN, lengthCV = Double.parseDouble(System.getProperty("ilp.slLengthCV", "0.4"));
+                if (!lengthOpt.equals("none")) { // expected track length set as by a user: gaussian of given mean ("curated": mean of the curated interior tracks of the training half) and relative standard deviation; only its weight is learned
+                    if (lengthOpt.equals("curated")) {
+                        LengthStats st = curatedLengthStats(train, oc, xp.getStructureIdx("Bacteria"));
+                        lengthMean = st.interiorNatural.stream().mapToInt(i -> i).average().orElse(20);
+                        log(name, String.format("curated interior tracks (training half): %d, mean length %.1f, histogram %s", st.interiorNatural.size(), lengthMean, histogram(st.interiorNatural)));
+                    } else lengthMean = Double.parseDouble(lengthOpt);
+                    findChoice(pp, "Expected Track Length").setSelectedItem("GAUSSIAN");
+                    set(pp, "Mean Length", lengthMean);
+                    set(pp, "Relative Standard Deviation", lengthCV);
+                    ((BooleanParameter) findByName(pp, "Weight Relative to Start / End Costs")).setSelected(false);
+                }
                 ILPCosts costs = ((ILPLinker) linkerParam.instantiatePlugin()).getCosts();
-                costs.trackLength = null;
-                costs.trackLengthWeight = 0;
-                StructuredCostLearner.setWeights(costs, new double[]{1, 0, 0.3, 0, 0, 0, 0.17, 0.17}); // initial weights: close to the PKZ variant
+                if (costs.trackLength != null) {
+                    StructuredCostLearner.setTrackLength(costs, costs.trackLength, Double.parseDouble(System.getProperty("ilp.slLengthWeight", "0.1")), Double.parseDouble(System.getProperty("ilp.slLengthCap", "5")));
+                    log(name, String.format("expected track length: gaussian, mean %.1f, relative sd %.2f, cap %s (units of the distribution cost)", lengthMean, lengthCV, System.getProperty("ilp.slLengthCap", "5")));
+                    StructuredCostLearner.setWeights(costs, new double[]{1, 0, 0.3, 0, 0, 0, 0.17, 0.17, costs.trackLengthWeight});
+                } else {
+                    costs.trackLengthWeight = 0;
+                    StructuredCostLearner.setWeights(costs, new double[]{1, 0, 0.3, 0, 0, 0, 0.17, 0.17}); // initial weights: close to the PKZ variant
+                }
                 // initial weights on the test half
                 setLinkerCosts(linkerParam, costs);
                 ObjectiveScore init = evaluateWithMetrics(pp, oc, test);
