@@ -104,6 +104,7 @@ public class CandidateGraph<S extends GraphObject<S>> {
         int[][][] adj = adjacency(nodes.size(), edges);
         in = adj[0];
         out = adj[1];
+        initCoverGroups();
     }
 
     /**
@@ -118,6 +119,7 @@ public class CandidateGraph<S extends GraphObject<S>> {
         int[][][] adj = adjacency(nodes.size(), edges);
         in = adj[0];
         out = adj[1];
+        initCoverGroups();
     }
 
     /**
@@ -143,6 +145,16 @@ public class CandidateGraph<S extends GraphObject<S>> {
         return new CandidateGraph<>(problem, subNodes, subEdges);
     }
 
+    /** cover groups of the problem restricted to the nodes of this graph (groups with less than 2 nodes are ignored) */
+    private void initCoverGroups() {
+        for (List<S> g : problem.getCoverGroups()) {
+            int[] idx = g.stream().map(index::get).filter(Objects::nonNull).mapToInt(Integer::intValue).toArray();
+            if (idx.length < 2) continue;
+            coverGroups.add(idx);
+            for (int i : idx) coverGroupsByNode.computeIfAbsent(i, k -> new ArrayList<>()).add(idx);
+        }
+    }
+
     /**
      * @return {incoming, outgoing} edge indices by node
      */
@@ -156,12 +168,6 @@ public class CandidateGraph<S extends GraphObject<S>> {
         for (int i = 0; i < nNodes; ++i) {
             in[i] = new int[inCount[i]];
             out[i] = new int[outCount[i]];
-        }
-        for (List<S> g : problem.getCoverGroups()) {
-            int[] idx = g.stream().map(index::get).filter(Objects::nonNull).mapToInt(Integer::intValue).toArray();
-            if (idx.length < 2) continue;
-            coverGroups.add(idx);
-            for (int i : idx) coverGroupsByNode.computeIfAbsent(i, k -> new ArrayList<>()).add(idx);
         }
         Arrays.fill(inCount, 0);
         Arrays.fill(outCount, 0);
