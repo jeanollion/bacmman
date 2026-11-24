@@ -86,13 +86,18 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
     BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (relative to the maximal linking distance between successive frames, gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
     TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model of the selected link features (DISTANCE or DISTANCE_PROBABILITY), fitted on curated spots in bacteria with a maximal frame-to-frame linking distance of 1 µm and no gap distance penalty; distances are relative to the maximal frame-to-frame linking distance, so the default model scales with it");
-    public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY}
+    public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
     EnumChoiceParameter<LINK_FEATURE_SET> linkFeatureSet = new EnumChoiceParameter<>("Link Features", LINK_FEATURE_SET.values(), LINK_FEATURE_SET.DISTANCE).setHint("Features of the link model, in addition to the distance (relative to the maximal linking distance between successive frames, gap penalty included), its square and the number of missing frames:<ul>" +
             "<li>DISTANCE: none</li>" +
             "<li>DISTANCE_BRIGHTNESS: normalized median gaussian value of the two spots (see Spot Probability Model) and the lower of the two</li>" +
-            "<li>DISTANCE_PROBABILITY: log-odds of the two spots given by the spot probability model, and the lower of the two (requires the spot probability model)</li></ul>");
-    ConditionalParameter<Boolean> linkModelCond = new ConditionalParameter<>(linkModel).setActionParameters(true, linkFeatureSet, linkModelJSON);
-    BooleanParameter dnnSpotModel = new BooleanParameter("Spot Model Plugin", false).setHint("Replaces the quality of each spot by the calibrated log-odds that it is a true spot given by a spot model plugin (e.g. DLSpotModel: spot classifier DNN trained with SpotClassTraining), and, with the link probability model (DISTANCE_PROBABILITY), gives the log-odds of the spots to the link model. Takes precedence over the logistic <em>Spot Probability Model</em>.<br />The minimal quality and the quality threshold of the linking algorithm are then in log-odds units (quality threshold 0: P(true) = 0.5, quality slope 1).<br />Only used when segmentation and tracking are run together");
+            "<li>DISTANCE_PROBABILITY: log-odds of the two spots given by the spot probability model, and the lower of the two (requires the spot probability model)</li>" +
+            "<li>DISTANCE_PROBABILITY_VECTOR: DISTANCE_PROBABILITY and the differences between the spot vectors of the two spots (absolute differences of the normalized median gaussian and laplacian values, of the maximal gaussian value and of the logarithm of the size): similar spots are more likely the same spot</li></ul>");
+    public enum VECTOR_DIFFERENCE {NORM, PER_COMPONENT}
+    EnumChoiceParameter<VECTOR_DIFFERENCE> vectorDifference = new EnumChoiceParameter<>("Vector Difference", VECTOR_DIFFERENCE.values(), VECTOR_DIFFERENCE.NORM).setLegacyInitializationValue(VECTOR_DIFFERENCE.PER_COMPONENT).setHint("With DISTANCE_PROBABILITY_VECTOR: how the spot vectors of the two spots are compared. NORM: norm of the difference and its square (2 features whatever the vector dimension). PER_COMPONENT: absolute difference of each component (one feature per component)");
+    TextParameter vectorProjectionJSON = new TextParameter("Spot Vector Projection", "", true, true).setHint("With DISTANCE_PROBABILITY_VECTOR and the logistic spot model: learned linear projection of the spot features used as spot vector (JSON: mean, sd, W; v = W (f - mean) / sd), set by the processing optimization (pair loss on curated links). Empty: hand-crafted spot vector (G median, L median, G max, log size). Not used with a spot model plugin, which gives its own vector");
+    ConditionalParameter<LINK_FEATURE_SET> linkFeatureSetCond = new ConditionalParameter<>(linkFeatureSet).setActionParameters(LINK_FEATURE_SET.DISTANCE_PROBABILITY_VECTOR, vectorDifference, vectorProjectionJSON);
+    ConditionalParameter<Boolean> linkModelCond = new ConditionalParameter<>(linkModel).setActionParameters(true, linkFeatureSetCond, linkModelJSON);
+    BooleanParameter dnnSpotModel = new BooleanParameter("Spot Model Plugin", false).setHint("Replaces the quality of each spot by the calibrated log-odds that it is a true spot given by a spot model plugin (e.g. DLSpotModel: spot classifier DNN trained with SpotClassTraining), and, with the link probability model (DISTANCE_PROBABILITY / DISTANCE_PROBABILITY_VECTOR), gives the log-odds and the vector of the spots to the link model. Takes precedence over the logistic <em>Spot Probability Model</em>.<br />The minimal quality and the quality threshold of the linking algorithm are then in log-odds units (quality threshold 0: P(true) = 0.5, quality slope 1).<br />Only used when segmentation and tracking are run together");
     PluginParameter<bacmman.plugins.SpotProbabilityModel> spotModelPlugin = new PluginParameter<>("Spot Model", bacmman.plugins.SpotProbabilityModel.class, false).setEmphasized(true).setHint("Spot model plugin. Models with temporal inputs that have no projection of their own use the projection of this tracker (bacteria spine, <em>Bacteria Growth Mode</em>)");
     ConditionalParameter<Boolean> dnnSpotModelCond = new ConditionalParameter<>(dnnSpotModel).setActionParameters(true, spotModelPlugin);
     SpotQuality spotQuality = new SpotQuality();
@@ -319,10 +324,26 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         return res;
     }
 
+    /** spot vector: features of a spot compared between the two spots of a link (DISTANCE_PROBABILITY_VECTOR) */
+    static final String[] SPOT_VECTOR = {"G median", "L median", "G max", "log size"};
+    static final int[] SPOT_VECTOR_IDX = Arrays.stream(SPOT_VECTOR).mapToInt(n -> Arrays.asList(SpotFeatures.FIXED).indexOf(n)).toArray();
+
     public static String[] linkFeatureNames(LINK_FEATURE_SET set) {
+        return linkFeatureNames(set, VECTOR_DIFFERENCE.PER_COMPONENT, SPOT_VECTOR);
+    }
+
+    /**
+     * @param vectorNames names of the components of the spot vector (PER_COMPONENT)
+     */
+    public static String[] linkFeatureNames(LINK_FEATURE_SET set, VECTOR_DIFFERENCE vectorDifference, String[] vectorNames) {
         List<String> res = new ArrayList<>(Arrays.asList("distance", "distance^2", "gap"));
         switch (set) {
             case DISTANCE_BRIGHTNESS: res.addAll(Arrays.asList("source G median", "target G median", "min G median")); break;
+            case DISTANCE_PROBABILITY_VECTOR:
+                res.addAll(Arrays.asList("source log-odds", "target log-odds", "min log-odds"));
+                if (VECTOR_DIFFERENCE.NORM.equals(vectorDifference)) res.addAll(Arrays.asList("|delta vector|", "|delta vector|^2"));
+                else for (String v : vectorNames) res.add("|delta " + v + "|");
+                break;
             case DISTANCE_PROBABILITY: res.addAll(Arrays.asList("source log-odds", "target log-odds", "min log-odds")); break;
             default: break;
         }
@@ -330,37 +351,134 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     }
 
     public String[] linkFeatureNames() {
-        return linkFeatureNames(linkFeatureSet.getSelectedEnum());
+        return linkFeatureNames(dnnSpotModel.getSelected() ? Math.max(0, lastVectorDimension) : -1);
+    }
+
+    /** dimension of the vectors of the spot model plugin at its last prediction (-1 if none) */
+    int lastVectorDimension = -1;
+
+    /**
+     * @param vectorDim dimension of the spot vector of the spot model plugin, -1 for the hand-crafted spot vector (see {@link #SPOT_VECTOR})
+     */
+    String[] linkFeatureNames(int vectorDim) {
+        if (vectorDim < 0) {
+            double[][][] proj = vectorProjection();
+            if (proj != null) vectorDim = proj[2].length;
+        }
+        String[] vn = vectorDim < 0 ? SPOT_VECTOR : java.util.stream.IntStream.range(0, vectorDim).mapToObj(i -> "v" + i).toArray(String[]::new);
+        return linkFeatureNames(linkFeatureSet.getSelectedEnum(), vectorDifference.getSelectedEnum(), vn);
+    }
+
+    /** @return learned projection of the spot features {mean (1 x F), sd (1 x F), W (D x F)}, null if not set or not used */
+    double[][][] vectorProjection() {
+        if (!LINK_FEATURE_SET.DISTANCE_PROBABILITY_VECTOR.equals(linkFeatureSet.getSelectedEnum()) || dnnSpotModel.getSelected()) return null;
+        String json = vectorProjectionJSON.getValue();
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            org.json.simple.JSONObject o = (org.json.simple.JSONObject) new org.json.simple.parser.JSONParser().parse(json);
+            java.util.function.Function<Object, double[]> arr = a -> ((List<?>) a).stream().mapToDouble(v -> ((Number) v).doubleValue()).toArray();
+            double[] mean = arr.apply(o.get("mean")), sd = arr.apply(o.get("sd"));
+            double[][] W = ((List<?>) o.get("W")).stream().map(arr).toArray(double[][]::new);
+            if (mean.length != featureNames().length) throw new IllegalArgumentException("Spot vector projection: " + mean.length + " features, expected " + featureNames().length);
+            return new double[][][]{{mean}, {sd}, W};
+        } catch (org.json.simple.parser.ParseException e) {
+            throw new IllegalArgumentException("Spot vector projection: invalid JSON", e);
+        }
+    }
+
+    /** v = W (f - mean) / sd, NaN features set to 0 */
+    static double[] project(double[][][] proj, double[] f) {
+        double[] mean = proj[0][0], sd = proj[1][0];
+        double[][] W = proj[2];
+        double[] v = new double[W.length];
+        for (int k = 0; k < W.length; ++k) {
+            double s = 0;
+            for (int j = 0; j < f.length; ++j) {
+                double z = (f[j] - mean[j]) / sd[j];
+                if (Double.isFinite(z)) s += W[k][j] * z;
+            }
+            v[k] = s;
+        }
+        return v;
+    }
+
+    public static String vectorProjectionToJSON(double[] mean, double[] sd, double[][] W) {
+        org.json.simple.JSONObject o = new org.json.simple.JSONObject();
+        o.put("mean", bacmman.utils.JSONUtils.toJSONArray(mean));
+        o.put("sd", bacmman.utils.JSONUtils.toJSONArray(sd));
+        org.json.simple.JSONArray w = new org.json.simple.JSONArray();
+        for (double[] r : W) w.add(bacmman.utils.JSONUtils.toJSONArray(r));
+        o.put("W", w);
+        return o.toJSONString();
+    }
+
+    /** hand-crafted spot vector (see {@link #SPOT_VECTOR}) from the spot features */
+    static double[] handCraftedVector(double[] f) {
+        if (f == null) return null;
+        double[] v = new double[SPOT_VECTOR_IDX.length];
+        for (int i = 0; i < v.length; ++i) v[i] = f[SPOT_VECTOR_IDX[i]];
+        return v;
+    }
+
+    /**
+     * @param fa features of the source spot (see {@link #featureNames()})
+     * @param la log-odds of the source spot (spot probability model), NaN if none
+     */
+    static double[] linkFeatures(NestedSpot a, NestedSpot b, double[] fa, double[] fb, double la, double lb, double maxD, LINK_FEATURE_SET set) {
+        return linkFeatures(a, b, fa, fb, la, lb, handCraftedVector(fa), handCraftedVector(fb), maxD, set, VECTOR_DIFFERENCE.PER_COMPONENT);
     }
 
     /**
      * @param fa features of the source spot (see {@link #featureNames()}), used by DISTANCE_BRIGHTNESS
      * @param la log-odds of the source spot (spot probability model), NaN if none
+     * @param va vector of the source spot (DISTANCE_PROBABILITY_VECTOR)
      */
-    static double[] linkFeatures(NestedSpot a, NestedSpot b, double[] fa, double[] fb, double la, double lb, double maxD, LINK_FEATURE_SET set) {
+    static double[] linkFeatures(NestedSpot a, NestedSpot b, double[] fa, double[] fb, double la, double lb, double[] va, double[] vb, double maxD, LINK_FEATURE_SET set, VECTOR_DIFFERENCE vectorDifference) {
         double d = Math.sqrt(a.squareDistanceTo(b)) / (maxD > 0 ? maxD : 1);
-        double gap = b.getFrame() - a.getFrame() - 1;
+        double[] base = {d, d * d, b.getFrame() - a.getFrame() - 1};
         switch (set) {
-            case DISTANCE_BRIGHTNESS: return new double[]{d, d * d, gap, fa[G_MEDIAN], fb[G_MEDIAN], Math.min(fa[G_MEDIAN], fb[G_MEDIAN])};
-            case DISTANCE_PROBABILITY: return new double[]{d, d * d, gap, la, lb, Math.min(la, lb)};
-            default: return new double[]{d, d * d, gap};
+            case DISTANCE_BRIGHTNESS: return new double[]{d, d * d, base[2], fa[G_MEDIAN], fb[G_MEDIAN], Math.min(fa[G_MEDIAN], fb[G_MEDIAN])};
+            case DISTANCE_PROBABILITY: return new double[]{d, d * d, base[2], la, lb, Math.min(la, lb)};
+            case DISTANCE_PROBABILITY_VECTOR: {
+                boolean norm = VECTOR_DIFFERENCE.NORM.equals(vectorDifference);
+                int nv = norm ? 2 : (va != null ? va.length : (vb != null ? vb.length : 0));
+                double[] r = new double[6 + nv];
+                r[0] = d; r[1] = d * d; r[2] = base[2]; r[3] = la; r[4] = lb; r[5] = Math.min(la, lb);
+                if (va == null || vb == null) Arrays.fill(r, 6, r.length, Double.NaN); // no vector: NaN (replaced by the training mean)
+                else if (norm) {
+                    double n2 = 0;
+                    for (int i = 0; i < va.length; ++i) n2 += Math.pow(va[i] - vb[i], 2);
+                    r[6] = Math.sqrt(n2);
+                    r[7] = n2;
+                } else for (int i = 0; i < va.length; ++i) r[6 + i] = Math.abs(va[i] - vb[i]);
+                return r;
+            }
+            default: return base;
         }
     }
 
     /**
-     * Log-odds of each spot used by the link features: spot model plugin if set, otherwise logistic spot model
+     * Log-odds and vector of each spot used by the link features: spot model plugin if set, otherwise logistic spot model (log-odds) and hand-crafted vector
      * @param sf hand-crafted features (see {@link #spotFeatures}), can be null with the spot model plugin
      * @param predictions predictions of the spot model plugin (null if not set)
-     * @return log-odds by region
+     * @return {log-odds map, vector map} by region
      */
-    Map<Region, Double> linkScores(Map<SegmentedObject, double[]> sf, Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> predictions) {
-        Map<Region, Double> logOdds = new HashMap<>();
-        if (predictions != null) predictions.forEach((o, p) -> logOdds.put(o.getRegion(), p.logOdds));
-        else if (sf != null) {
+    Map<Region, double[]>[] linkScores(Map<SegmentedObject, double[]> sf, Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> predictions) {
+        Map<Region, double[]> logOdds = new HashMap<>(), vectors = new HashMap<>();
+        if (predictions != null) {
+            predictions.forEach((o, p) -> {
+                logOdds.put(o.getRegion(), new double[]{p.logOdds});
+                if (p.vector != null) vectors.put(o.getRegion(), p.vector);
+            });
+        } else if (sf != null) {
             bacmman.processing.optimization.LogisticModel sm = spotModel();
-            if (sm != null) sf.forEach((o, f) -> logOdds.put(o.getRegion(), sm.logit(f)));
+            double[][][] proj = vectorProjection();
+            sf.forEach((o, f) -> {
+                if (sm != null) logOdds.put(o.getRegion(), new double[]{sm.logit(f)});
+                vectors.put(o.getRegion(), proj == null ? handCraftedVector(f) : project(proj, f));
+            });
         }
-        return logOdds;
+        return new Map[]{logOdds, vectors};
     }
 
     /**
@@ -372,6 +490,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         if (m == null) throw new IllegalArgumentException("Spot model plugin: no model set");
         bacmman.plugins.SpotPositionProjection proj = new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(compartmentStructure.getSelectedIndex(), projectionType.getSelectedEnum(), coordinates3D.getSelectedEnum());
         Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> res = m.predict(structureIdx, parentTrack, proj);
+        lastVectorDimension = m.vectorDimension();
         return res;
     }
 
@@ -420,7 +539,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
 
     boolean linkModelNeedsSpotModel() {
         LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
-        return LINK_FEATURE_SET.DISTANCE_PROBABILITY.equals(set);
+        return LINK_FEATURE_SET.DISTANCE_PROBABILITY.equals(set) || LINK_FEATURE_SET.DISTANCE_PROBABILITY_VECTOR.equals(set);
     }
 
     /**
@@ -447,9 +566,10 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> pred = spotModelPredictions(structureIdx, parentTrack);
         bacmman.processing.optimization.LogisticModel sm = spotModel();
         if (linkModelNeedsSpotModel() && sm == null && pred == null) throw new IllegalArgumentException("Link features " + linkFeatureSet.getSelectedEnum() + " require a spot probability model");
-        Map<Region, Double> scores = linkScores(sf, pred);
+        Map<Region, double[]>[] scores = linkScores(sf, pred);
         LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
-        java.util.function.Function<SegmentedObject, Double> lo = o -> scores.getOrDefault(o.getRegion(), Double.NaN);
+        VECTOR_DIFFERENCE vd = vectorDifference.getSelectedEnum();
+        java.util.function.Function<SegmentedObject, Double> lo = o -> {double[] l = scores[0].get(o.getRegion()); return l == null ? Double.NaN : l[0];};
         List<Object[]> res = new ArrayList<>();
         for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
             for (int d = 1; d <= ctx.maxFrameDiff; ++d) {
@@ -460,7 +580,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
                     double d2 = spots.get(a).squareDistanceTo(spots.get(b));
                     if (!(d2 <= maxD * maxD)) continue;
                     double[] fa = sf.get(a), fb = sf.get(b);
-                    res.add(new Object[]{a, b, linkFeatures(spots.get(a), spots.get(b), fa, fb, lo.apply(a), lo.apply(b), ctx.maxLinkingDistance, set)});
+                    res.add(new Object[]{a, b, linkFeatures(spots.get(a), spots.get(b), fa, fb, lo.apply(a), lo.apply(b), scores[1].get(a.getRegion()), scores[1].get(b.getRegion()), ctx.maxLinkingDistance, set, vd)});
                 }
             }
         }
@@ -750,16 +870,17 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
             String json = linkModelJSONValue();
             if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Link probability model: no model set, and no default model for link features " + linkFeatureSet.getSelectedEnum());
             bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
-            String[] lfn = linkFeatureNames();
+            String[] lfn = linkFeatureNames(pred != null ? lastVectorDimension : -1);
             if (lm.numFeatures() != lfn.length) throw new IllegalArgumentException("Link probability model: " + lm.numFeatures() + " features, expected " + lfn.length + " (" + linkFeatureSet.getSelectedEnum() + ")");
             if (linkModelNeedsSpotModel() && spotModel() == null && pred == null) throw new IllegalArgumentException("Link features " + linkFeatureSet.getSelectedEnum() + " require a spot probability model");
             Map<Region, double[]> features = new HashMap<>();
             if (sf != null) sf.forEach((o, f) -> features.put(o.getRegion(), f));
-            Map<Region, Double> scores = linkScores(sf, pred);
+            Map<Region, double[]>[] scores = linkScores(sf, pred);
             double maxD = ctx.maxLinkingDistance;
             LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
-            java.util.function.Function<Region, Double> lo = r -> scores.getOrDefault(r, Double.NaN);
-            problem.setLinkProbability((a, b) -> lm.probability(linkFeatures(a, b, features.get(a.getRegion()), features.get(b.getRegion()), lo.apply(a.getRegion()), lo.apply(b.getRegion()), maxD, set)));
+            VECTOR_DIFFERENCE vd = vectorDifference.getSelectedEnum();
+            java.util.function.Function<Region, Double> lo = r -> {double[] l = scores[0].get(r); return l == null ? Double.NaN : l[0];};
+            problem.setLinkProbability((a, b) -> lm.probability(linkFeatures(a, b, features.get(a.getRegion()), features.get(b.getRegion()), lo.apply(a.getRegion()), lo.apply(b.getRegion()), scores[1].get(a.getRegion()), scores[1].get(b.getRegion()), maxD, set, vd)));
         }
         if (LQSpots) {
             problem.setQuality(s -> s.getFeature(bacmman.processing.matching.trackmate.Spot.QUALITY), minSpotQuality.getDoubleValue(), problem.getQualityThreshold());

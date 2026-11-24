@@ -274,7 +274,7 @@ public class ProcessingOptimizationBenchmark {
                             ((BooleanParameter) findByName(ppL, "Link Cost as Log-Odds")).setSelected(true);
                         }
                         if (linkerName.substring(4).contains("K")) { // K: link probability model (logistic model of the link features fitted on the candidate links of the training tracks), link cost w × (-log P)
-                            String lf = linkerName.substring(4).contains("P") || linkerName.substring(4).contains("J") ? "DISTANCE_PROBABILITY" : linkerName.substring(4).contains("U") ? "DISTANCE_BRIGHTNESS" : "DISTANCE"; // K: link model; with the spot model (P): log-odds of the spots; without: distance only (U: and brightness)
+                            String lf = linkerName.substring(4).contains("P") || linkerName.substring(4).contains("J") ? (linkerName.substring(4).contains("V") ? "DISTANCE_PROBABILITY_VECTOR" : "DISTANCE_PROBABILITY") : linkerName.substring(4).contains("U") ? "DISTANCE_BRIGHTNESS" : "DISTANCE"; // K: link model; with the spot model (P): log-odds of the spots (V: and spot vector differences); without: distance only (U: and brightness)
                             fitLinkModel(name + " " + linkerName, ppL, oc, optL, train, test, aogmObj.getMatcher(), lf);
                             set(ppL, "Link Probability Weight", 1);
                             linkModel = true;
@@ -751,6 +751,73 @@ public class ProcessingOptimizationBenchmark {
         ((TextParameter) findByName(pp, "Model")).setValue(model.toJSON().toJSONString());
     }
 
+    /** mean and sd of each spot feature over the sources and targets of the training links (NaN ignored) */
+    static double[][] meanSd(List<double[]> fa, List<double[]> fb) {
+        int n = fa.get(0).length;
+        double[] s = new double[n], s2 = new double[n], c = new double[n];
+        for (List<double[]> l : Arrays.asList(fa, fb)) for (double[] f : l) for (int j = 0; j < n; ++j) if (Double.isFinite(f[j])) {s[j] += f[j]; s2[j] += f[j] * f[j]; ++c[j];}
+        double[][] res = new double[2][n];
+        for (int j = 0; j < n; ++j) {res[0][j] = c[j] > 0 ? s[j] / c[j] : 0; double v = c[j] > 0 ? s2[j] / c[j] - res[0][j] * res[0][j] : 1; res[1][j] = v > 1e-12 ? Math.sqrt(v) : 1;}
+        return res;
+    }
+
+    /** standardized feature difference (NaN -> 0) */
+    static double[] delta(double[] a, double[] b, double[][] ms) {
+        double[] d = new double[a.length];
+        for (int j = 0; j < a.length; ++j) {double v = (a[j] - b[j]) / ms[1][j]; d[j] = Double.isFinite(v) ? v : 0;}
+        return d;
+    }
+
+    static double metricSq(double[][] W, double[] a, double[] b, double[][] ms) {
+        double[] d = delta(a, b, ms);
+        double n2 = 0;
+        for (double[] w : W) {double v = 0; for (int j = 0; j < d.length; ++j) v += w[j] * d[j]; n2 += v * v;}
+        return n2;
+    }
+
+    /**
+     * Fits W (D x number of spot features) and w0 maximizing the likelihood of sigmoid(w0 - |W (za - zb)|²) on the candidate links (Adam, full batch), z: standardized spot features
+     * @return W
+     */
+    static double[][] fitLinearMetric(List<double[]> fa, List<double[]> fb, List<Boolean> y, int D, String name) {
+        double[][] ms = meanSd(fa, fb);
+        int n = fa.size(), F = fa.get(0).length;
+        double[][] dl = new double[n][];
+        for (int i = 0; i < n; ++i) dl[i] = delta(fa.get(i), fb.get(i), ms);
+        Random r = new Random(0);
+        double[][] W = new double[D][F];
+        for (double[] w : W) for (int j = 0; j < F; ++j) w[j] = r.nextGaussian() * 0.1;
+        double w0 = 0;
+        int P = D * F + 1;
+        double[] m = new double[P], v = new double[P];
+        double lr = 0.05, b1 = 0.9, b2 = 0.999;
+        double loss = Double.NaN;
+        for (int it = 1; it <= Integer.getInteger("ilp.linkMetricIterations", 300); ++it) {
+            double[] g = new double[P];
+            loss = 0;
+            for (int i = 0; i < n; ++i) {
+                double[] d = dl[i];
+                double[] wd = new double[D];
+                double n2 = 0;
+                for (int k = 0; k < D; ++k) {double s = 0; for (int j = 0; j < F; ++j) s += W[k][j] * d[j]; wd[k] = s; n2 += s * s;}
+                double z = w0 - n2, p = 1 / (1 + Math.exp(-z)), t = y.get(i) ? 1 : 0;
+                loss += -(t * Math.log(Math.max(p, 1e-12)) + (1 - t) * Math.log(Math.max(1 - p, 1e-12)));
+                double e = p - t; // dL/dz
+                g[P - 1] += e;
+                for (int k = 0; k < D; ++k) for (int j = 0; j < F; ++j) g[k * F + j] += e * -2 * wd[k] * d[j];
+            }
+            for (int q = 0; q < P; ++q) {
+                double gq = g[q] / n;
+                m[q] = b1 * m[q] + (1 - b1) * gq;
+                v[q] = b2 * v[q] + (1 - b2) * gq * gq;
+                double step = lr * (m[q] / (1 - Math.pow(b1, it))) / (Math.sqrt(v[q] / (1 - Math.pow(b2, it))) + 1e-8);
+                if (q == P - 1) w0 -= step; else W[q / F][q % F] -= step;
+            }
+        }
+        log(name, String.format("learned metric: D=%d, %d features, %d training links, pair log-loss %.4f, w0 %.3f", D, F, n, loss / n, w0));
+        return W;
+    }
+
     /**
      * Sets the spot model plugin of the tracker to the spot classifier DNN {@code -Dilp.spotModel=DIR} (DLSpotModel, TF2 engine; crop size -Dilp.spotCrop=16, normalization compartment: Bacteria, pre-filtered image unless -Dilp.spotSource=RAW, temporal channels with -Dilp.spotTemporal=true)
      */
@@ -811,10 +878,14 @@ public class ProcessingOptimizationBenchmark {
         Parameter lm = findByName(pp, "Link Probability Model");
         ((BooleanParameter) (lm instanceof ConditionalParameterAbstract ? ((ConditionalParameterAbstract<?, ?>) lm).getActionableParameter() : lm)).setSelected(true);
         findChoice(pp, "Link Features").setSelectedItem(linkFeatureSet);
-        log(name, "link features: " + linkFeatureSet);
+        AbstractChoiceParameter<?, ?> vd = findChoice(pp, "Vector Difference"); // only with the spot vector features
+        if (vd != null) vd.setSelectedItem(System.getProperty("ilp.vectorDiff", "PER_COMPONENT")); // NORM: |delta vector| and its square; PER_COMPONENT: |delta| per component (hand-crafted vector: former behaviour)
+        log(name, "link features: " + linkFeatureSet + (linkFeatureSet.endsWith("VECTOR") ? ", vector difference: " + System.getProperty("ilp.vectorDiff", "PER_COMPONENT") : ""));
         bacmman.plugins.plugins.trackers.NestedSpotTracker[] lastTracker = new bacmman.plugins.plugins.trackers.NestedSpotTracker[1];
         List<double[]>[] X = new List[]{new ArrayList<>(), new ArrayList<>()};
         List<Boolean>[] y = new List[]{new ArrayList<>(), new ArrayList<>()};
+        boolean metric = Boolean.getBoolean("ilp.linkMetric"); // learned linear metric on the spot features (see fitLinearMetric)
+        List<double[]>[] FA = new List[]{new ArrayList<>(), new ArrayList<>()}, FB = new List[]{new ArrayList<>(), new ArrayList<>()};
         for (int k = 0; k < 2; ++k) {
             List<CuratedTracks.Track> tracks = k == 0 ? train : test;
             ProcessingOptimizer o = k == 0 ? opt : new ProcessingOptimizer(pp, oc, test);
@@ -831,22 +902,50 @@ public class ProcessingOptimizationBenchmark {
                     Set<bacmman.data_structure.SegmentedObject> inScope = s.result.values().stream().flatMap(List::stream).collect(java.util.stream.Collectors.toSet());
                     Set<bacmman.data_structure.SegmentedObject> gtAll = s.groundTruth.values().stream().flatMap(List::stream).collect(java.util.stream.Collectors.toSet());
                     Set<bacmman.data_structure.SegmentedObject> detected = new HashSet<>(toGt.values());
+                    Map<bacmman.data_structure.SegmentedObject, double[]> sfE = metric ? tracker.spotFeatures(oc, t.parentTrack) : null;
                     for (Object[] l : tracker.candidateLinks(oc, t.parentTrack)) {
                         bacmman.data_structure.SegmentedObject a = (bacmman.data_structure.SegmentedObject) l[0], b = (bacmman.data_structure.SegmentedObject) l[1];
                         if (!inScope.contains(a) || !inScope.contains(b)) continue;
+                        if (metric) {
+                            FA[k].add(sfE.get(a));
+                            FB[k].add(sfE.get(b));
+                        }
                         X[k].add((double[]) l[2]);
                         y[k].add(curatedPath(toGt.get(a), toGt.get(b), gtAll, detected));
                     }
                 }
             }
         }
-        String[] names = lastTracker[0].linkFeatureNames();
+        String[] names = lastTracker[0].linkFeatureNames(); // depends on the vector difference and on the dimension of the vector of the spot model plugin
         double l2 = Double.parseDouble(System.getProperty("ilp.modelL2", "1"));
         bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fit(names, X[0], y[0], l2);
         List<double[]>[] Xd = new List[]{X[0].stream().map(x -> new double[]{x[0], x[1], x[2]}).collect(java.util.stream.Collectors.toList()), X[1].stream().map(x -> new double[]{x[0], x[1], x[2]}).collect(java.util.stream.Collectors.toList())};
         bacmman.processing.optimization.LogisticModel dModel = bacmman.processing.optimization.LogisticModel.fit(new String[]{"distance", "distance^2", "gap"}, Xd[0], y[0], l2);
         log(name, "link probability model: " + model);
         for (int k = 0; k < 2; ++k) log(name, String.format("link probability model, %s candidate links: %d (true %d): features: log-likelihood %.4f AUC %.4f | distance and gap alone: log-likelihood %.4f AUC %.4f", k == 0 ? "training" : "test", X[k].size(), y[k].stream().filter(v -> v).count(), model.meanLogLikelihood(X[k], y[k]), model.auc(X[k], y[k]), dModel.meanLogLikelihood(Xd[k], y[k]), dModel.auc(Xd[k], y[k])));
+        if (metric) { // link model where the spot vector is a linear projection v = W z of the standardized spot features, W fitted on the training candidate links with the pair loss sigmoid(w0 - |W (za - zb)|²) (the spot logistic model and W have no shared parameter: fitting them jointly is fitting them separately)
+            int D = Integer.getInteger("ilp.linkMetricDim", 4);
+            double[][] W = fitLinearMetric(FA[0], FB[0], y[0], D, name);
+            double[][] ms = meanSd(FA[0], FB[0]);
+            List<double[]>[] Xm = new List[2];
+            for (int k = 0; k < 2; ++k) {
+                Xm[k] = new ArrayList<>();
+                for (int i = 0; i < X[k].size(); ++i) {
+                    double n2 = metricSq(W, FA[k].get(i), FB[k].get(i), ms);
+                    double[] x = X[k].get(i);
+                    Xm[k].add(new double[]{x[0], x[1], x[2], x[3], x[4], x[5], Math.sqrt(n2), n2});
+                }
+            }
+            bacmman.processing.optimization.LogisticModel mm = bacmman.processing.optimization.LogisticModel.fit(new String[]{"distance", "distance^2", "gap", "source log-odds", "target log-odds", "min log-odds", "|W delta|", "|W delta|^2"}, Xm[0], y[0], l2);
+            for (int k = 0; k < 2; ++k) log(name, String.format("link probability model with learned metric (D=%d), %s candidate links: log-likelihood %.4f AUC %.4f", D, k == 0 ? "training" : "test", mm.meanLogLikelihood(Xm[k], y[k]), mm.auc(Xm[k], y[k])));
+            if (Boolean.getBoolean("ilp.linkMetricUse")) { // the tracker uses the learned spot vector: projection set, NORM vector difference, link model = this model
+                ((TextParameter) findByName(pp, "Spot Vector Projection")).setValue(bacmman.plugins.plugins.trackers.NestedSpotTracker.vectorProjectionToJSON(ms[0], ms[1], W));
+                findChoice(pp, "Vector Difference").setSelectedItem("NORM");
+                ((TextParameter) findByName(pp, "Link Model")).setValue(mm.toJSON().toJSONString());
+                log(name, "link model with the learned metric set in the tracker");
+                return;
+            }
+        }
         log(name, "link probability model JSON: " + model.toJSON().toJSONString());
         ((TextParameter) findByName(pp, "Link Model")).setValue(model.toJSON().toJSONString());
     }

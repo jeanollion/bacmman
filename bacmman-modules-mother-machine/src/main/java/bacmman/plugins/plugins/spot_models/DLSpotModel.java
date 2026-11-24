@@ -18,15 +18,15 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Spot classifier DNN (trained with SpotClassTraining, python module spot_class): predicts for each spot a calibrated log-odds of being a true spot.
+ * Spot classifier DNN (trained with SpotClassTraining, python module spot_class): predicts for each spot a calibrated log-odds of being a true spot and, optionally, a vector (embedding) of the spot.
  * Input: crops centred on the spot (see {@link SpotCropExtractor}), built by the same code as the training dataset (SpotCandidateCrops).
- * Model output: calibrated logit, shape (N, 1, 1, 1)
+ * Model outputs: calibrated logit, shape (N, 1, 1, 1), and optionally the vector, shape (N, 1, 1, D)
  */
 public class DLSpotModel implements SpotProbabilityModel, Hint {
     public static final Logger logger = LoggerFactory.getLogger(DLSpotModel.class);
     public enum SOURCE {PRE_FILTERED, RAW}
 
-    PluginParameter<DLEngine> dlEngine = new PluginParameter<>("DLEngine", DLEngine.class, false).setEmphasized(true).addNewInstanceConfiguration(dle -> dle.setInputNumber(1).setOutputNumber(1)).setHint("Deep learning engine that runs the spot classifier (model exported by the SpotClassTraining trainer)");
+    PluginParameter<DLEngine> dlEngine = new PluginParameter<>("DLEngine", DLEngine.class, false).setEmphasized(true).addNewInstanceConfiguration(dle -> dle.setInputNumber(1).setOutputNumber(2)).setHint("Deep learning engine that runs the spot classifier (model exported by the SpotClassTraining trainer)");
     EnumChoiceParameter<SOURCE> source = new EnumChoiceParameter<>("Input Image", SOURCE.values(), SOURCE.PRE_FILTERED).setHint("Image cropped around each spot: PRE_FILTERED: pre-filtered image of the spot object class (the pre-filters must be those used when the training dataset was extracted); RAW: raw image of the channel of the spot object class");
     ChannelImageParameter otherChannels = new ChannelImageParameter("Additional Channels", new int[0]).setHint("Raw images of these channels are added as input channels, after the input image");
     ObjectClassParameter compartment = new ObjectClassParameter("Normalization Compartment", -1, true, false).setHint("Object class of the compartments (e.g. bacteria) inside which the background intensity is estimated for normalization; if none, the parent of the spots is used");
@@ -36,13 +36,20 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
     PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, true).setHint("Projection of the spot position into the neighbouring frames. If none is set, the projection of the tracker is used (NestedSpotTracker: along the bacteria spine, with the tracker's growth mode)");
     BooleanParameter availability = new BooleanParameter("Availability Channels", false).setHint("One constant channel per neighbouring frame (1 if the spot could be projected, 0 otherwise) is added after the crops");
     ConditionalParameter<Boolean> temporalCond = new ConditionalParameter<>(temporal).setActionParameters(true, projection, availability);
+    BooleanParameter vectorOutput = new BooleanParameter("Vector Output", false).setHint("If the model has a second output (similarity vector of the spot), it is read and can be used by the link model (link features DISTANCE_PROBABILITY_VECTOR). Disabled by default");
     BoundedNumberParameter batchSize = new BoundedNumberParameter("Batch Size", 0, 4096, 1, null).setHint("Number of spots given to the engine at once");
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{dlEngine, source, otherChannels, compartment, background.getParameter(), cropSize, temporalCond, batchSize};
+        return new Parameter[]{dlEngine, source, otherChannels, compartment, background.getParameter(), cropSize, temporalCond, vectorOutput, batchSize};
     }
 
+    int vectorDim = -1;
+
+    @Override
+    public int vectorDimension() {
+        return vectorOutput.getSelected() ? Math.max(0, vectorDim) : 0;
+    }
 
     public DLSpotModel setEngine(DLEngine engine) {
         dlEngine.setPlugin(engine);
@@ -99,8 +106,10 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
         List<SegmentedObject> toPredict = new ArrayList<>();
         for (SegmentedObject o : spots) {
             Prediction p = cache == null ? null : cache.get(o.getRegion());
-            if (p != null) res.put(o, p);
-            else toPredict.add(o);
+            if (p != null) {
+                res.put(o, p);
+                if (p.vector != null) vectorDim = p.vector.length;
+            } else toPredict.add(o);
         }
         if (toPredict.isEmpty()) return res;
         SpotCropExtractor extractor = cropExtractor(spotObjectClass, parentTrack, defaultProjection);
@@ -119,8 +128,17 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
                 out = engine.process(inputNC);
             }
             if (out == null || out.length == 0 || out[0].length != batch.size()) throw new RuntimeException("DLSpotModel: invalid model output");
+            int vIdx = vectorOutput.getSelected() && out.length > 1 ? 1 : -1;
             for (int i = 0; i < batch.size(); ++i) {
-                Prediction p = new Prediction(out[0][i][0].getPixel(0, 0, 0));
+                double logit = out[0][i][0].getPixel(0, 0, 0);
+                double[] v = null;
+                if (vIdx > 0) {
+                    Image[] vc = out[vIdx][i];
+                    v = new double[vc.length];
+                    for (int c = 0; c < vc.length; ++c) v[c] = vc[c].getPixel(0, 0, 0);
+                    vectorDim = v.length;
+                }
+                Prediction p = new Prediction(logit, v);
                 res.put(batch.get(i), p);
                 if (cache != null) cache.put(batch.get(i).getRegion(), p);
             }
@@ -137,6 +155,6 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
 
     @Override
     public String getHintText() {
-        return "Spot classifier DNN (trained with the <em>SpotClassTraining</em> trainer): predicts for each spot a calibrated log-odds of being a true spot (used as spot quality, e.g. by NestedSpotTracker with ILPLinker: quality threshold 0, slope 1).<br />The input crops are centred on the spot center and normalized by the background intensity (MEAN, SD) of the compartment (e.g. bacterium) that contains the spot. All parameters must be those of the extraction of the training dataset";
+        return "Spot classifier DNN (trained with the <em>SpotClassTraining</em> trainer): predicts for each spot a calibrated log-odds of being a true spot (used as spot quality, e.g. by NestedSpotTracker with ILPLinker: quality threshold 0, slope 1), and optionally a vector of the spot used by the link probability model.<br />The input crops are centred on the spot center and normalized by the background intensity (MEAN, SD) of the compartment (e.g. bacterium) that contains the spot. All parameters must be those of the extraction of the training dataset";
     }
 }
