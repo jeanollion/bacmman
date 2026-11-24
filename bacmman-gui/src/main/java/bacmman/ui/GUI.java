@@ -142,6 +142,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     Runnable startPythonGateway;
     // shortcuts
     private Shortcuts shortcuts;
+    public Shortcuts getShortcuts() {return shortcuts;}
 
     // test panel
     private IntervalParameter testFrameRange = new IntervalParameter("", 0, 0, null, 0, 0);
@@ -1069,6 +1070,20 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             @Override
             public void actionPerformed(ActionEvent e) {
                 toggleDisplaySelection(1);
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.PROCESS_NEXT_FRAMES, new AbstractAction(Shortcuts.ACTION.PROCESS_NEXT_FRAMES.description) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                bacmman.ui.gui.ParameterTuningPanel p = parameterTuning != null ? parameterTuning : ensureParameterTuningTab();
+                p.processNextFrames();
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, new AbstractAction(Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES.description) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (parameterTuning != null) parameterTuning.stopNextFrames();
             }
         });
         actionMap.put(Shortcuts.ACTION.TOGGLE_SAFE_MODE, new AbstractAction(Shortcuts.ACTION.TOGGLE_SAFE_MODE.description) {

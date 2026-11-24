@@ -98,6 +98,22 @@ public class ParameterTuningPanel {
     Future<OptimizationRun> future;
     SshOptimizationExecutor.RemoteRun remoteRun;
     final OptimizationExecutor.Local localExecutor = new OptimizationExecutor.Local();
+    // human in the loop
+    final JCheckBox hitl = new JCheckBox("HITL mode");
+    final JComboBox<String> frameAction = new JComboBox<>(new String[]{"Seg. + track", "Segment", "Track"});
+    final JSpinner windowSize = new JSpinner(new SpinnerNumberModel(10, 1, 100000, 1)), contextFrames = new JSpinner(new SpinnerNumberModel(1, 0, 1000, 1));
+    final JButton nextFrames = new JButton("Start"), stopFrames = new JButton("Stop");
+    final JLabel nextFramesStatus = new JLabel();
+    NextFramesProcessing nextFramesProcessing;
+    /** whether the processing chain before the HITL session was stored in the library */
+    boolean initialStored;
+    /** best score copied to the processing chain, by stage (HITL mode) */
+    final Map<String, Double> copiedBest = new HashMap<>();
+    bacmman.processing.optimization.ProcessingOptimizer.Progress pendingBest;
+    final javax.swing.Timer copyTimer = new javax.swing.Timer(2000, e -> copyPendingBest());
+    final javax.swing.Timer restartTimer = new javax.swing.Timer(10000, e -> restartOnCuration());
+    boolean restartPending, hitlRunStarted;
+    bacmman.data_structure.SelectionTracker.Listener curationListener;
     // library
     final JPanel libraryContainer = new JPanel(new BorderLayout());
     bacmman.ui.gui.configurationIO.ConfigurationLibrary configurationLibrary;
@@ -211,9 +227,33 @@ public class ParameterTuningPanel {
         runButtons.add(pause);
         runButtons.add(cancel);
         runButtons.add(status);
+        JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain before the first copy is stored in the library).<br>When the curated selections change (objects added, removed or edited), the optimization restarts from the current configuration on the updated curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
+        hitl.addActionListener(e -> setHITL(hitl.isSelected()));
+        frameAction.setToolTipText("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")");
+        windowSize.setToolTipText("Number of frames processed (and written) at once");
+        contextFrames.setToolTipText("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>");
+        nextFrames.setToolTipText("<html>Segments and / or tracks, in the background and by windows of frames, the frames that follow:<ul><li>the displayed frame of the active hyperstack</li><li>the last selected object of the active kymograph</li></ul>until the end of the parent track (frames containing curated objects are not modified).<br>Shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + " (stop: " + shortcut(bacmman.ui.Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, "alt + G") + ")</html>");
+        stopFrames.setToolTipText("Stops the background processing of the next frames (frames already written are kept)");
+        nextFrames.addActionListener(e -> processNextFrames());
+        stopFrames.addActionListener(e -> stopNextFrames());
+        for (JSpinner sp : new JSpinner[]{windowSize, contextFrames}) ((JSpinner.DefaultEditor) sp.getEditor()).getTextField().setColumns(3);
+        hitlRow.add(hitl);
+        hitlRow.add(new JLabel("| Next frames:"));
+        hitlRow.add(frameAction);
+        hitlRow.add(new JLabel("window"));
+        hitlRow.add(windowSize);
+        hitlRow.add(new JLabel("context"));
+        hitlRow.add(contextFrames);
+        hitlRow.add(nextFrames);
+        hitlRow.add(stopFrames);
+        hitlRow.add(nextFramesStatus);
+        copyTimer.setRepeats(false);
+        restartTimer.setRepeats(false);
         JPanel controls = new JPanel(new GridLayout(0, 1));
         controls.add(selectors);
         controls.add(runButtons);
+        controls.add(hitlRow);
         runPanel.add(controls, BorderLayout.NORTH);
         plot.setPreferredSize(new Dimension(400, 260));
         plot.setMinimumSize(new Dimension(300, 200));
@@ -1002,8 +1042,14 @@ public class ParameterTuningPanel {
                 .setLogger(s -> SwingUtilities.invokeLater(() -> log(s)))
                 .setProgressListener(p -> SwingUtilities.invokeLater(() -> {
                     plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
+            onProgress(p);
                     status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
+                    onProgress(p);
                 }));
+        if (hitl.isSelected()) {
+            hitlRunStarted = true;
+            copiedBest.clear();
+        }
         String st = (String) stageChoice.getSelectedItem();
         if (STAGE_SEG.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
         else if (STAGE_TRACK.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.TRACKING);
@@ -1079,6 +1125,13 @@ public class ParameterTuningPanel {
             SwingUtilities.invokeLater(() -> {
                 status.setText(fres != null ? fres.status.name().toLowerCase() + (fres.message == null ? "" : ": " + fres.message) : "failed: " + ferror);
                 updateButtons();
+                if (restartPending) {
+                    restartPending = false;
+                    if (hitl.isSelected()) {
+                        log("HITL: curated data changed: the optimization restarts from the current configuration");
+                        startRun();
+                    }
+                }
                 refreshLibrary();
                 if (fres != null) selectRun(fres.name);
             });
@@ -1427,12 +1480,249 @@ public class ParameterTuningPanel {
     /**
      * @return false if the user does not want to close (a local run is running)
      */
+    static String shortcut(bacmman.ui.Shortcuts.ACTION a, String defaultKey) {
+        try {
+            if (GUI.getInstance() != null && GUI.getInstance().getShortcuts() != null) return describe(a, GUI.getInstance().getShortcuts());
+        } catch (RuntimeException e) { }
+        return defaultKey;
+    }
+
+    static String describe(bacmman.ui.Shortcuts.ACTION a, bacmman.ui.Shortcuts sc) {
+        KeyStroke k = sc.getKeyStroke(a);
+        if (k == null) return "none";
+        String m = java.awt.event.InputEvent.getModifiersExText(k.getModifiers());
+        return (m.isEmpty() ? "" : m + " + ") + java.awt.event.KeyEvent.getKeyText(k.getKeyCode());
+    }
+
+    // ---------- human in the loop ----------
+
+    void setHITL(boolean on) {
+        if (hitl.isSelected() != on) hitl.setSelected(on);
+        if (on) {
+            initialStored = false;
+            copiedBest.clear();
+            hitlRunStarted = running();
+            trackCuratedSelections();
+            if (curationListener == null) {
+                curationListener = (selection, change, position, objects) -> {
+                    if (nextFramesProcessing != null && nextFramesProcessing.isProcessingThread()) return; // written by the background processing
+                    if (selection == null || !curatedSelectionNames().contains(selection.getName())) return;
+                    SwingUtilities.invokeLater(restartTimer::restart);
+                };
+                bacmman.data_structure.SelectionTracker.addListener(curationListener);
+            }
+            log("HITL mode on: new best configurations are copied to the processing chain of " + objectClass.getSelectedItem());
+        } else {
+            copyTimer.stop();
+            restartTimer.stop();
+            restartPending = false;
+            if (curationListener != null) bacmman.data_structure.SelectionTracker.removeListener(curationListener);
+            curationListener = null;
+        }
+    }
+
+    /** names of the curated selections of the current dataset */
+    Set<String> curatedSelectionNames() {
+        return setModel.sets.stream().filter(r -> r.dataset == null && r.selection != null).map(r -> r.selection).collect(Collectors.toSet());
+    }
+
+    /** curated selections are tracked (see {@link bacmman.data_structure.SelectionTracker}) so that their modifications are notified */
+    void trackCuratedSelections() {
+        MasterDAO<?, ?> db = db();
+        if (db == null || db.getSelectionDAO() == null) return;
+        for (String name : curatedSelectionNames()) {
+            Selection sel = db.getSelectionDAO().getSelections().stream().filter(x -> x.getName().equals(name)).findFirst().orElse(null);
+            if (sel != null && !sel.isTracked()) {
+                sel.setTracked(true);
+                db.getSelectionDAO().store(sel);
+            }
+        }
+    }
+
+    void onProgress(bacmman.processing.optimization.ProcessingOptimizer.Progress p) {
+        if (!hitl.isSelected() || p.score == null || p.score.value > p.bestScore) return;
+        Double last = copiedBest.get(p.stage);
+        if (last == null && p.stageEvaluation <= 1) { // first evaluation of the stage: values of the processing chain
+            copiedBest.put(p.stage, p.bestScore);
+            return;
+        }
+        if (last != null && p.bestScore >= last) return;
+        copiedBest.put(p.stage, p.bestScore);
+        pendingBest = p;
+        copyTimer.restart(); // several improvements in a short time: only the last one is copied
+    }
+
+    void copyPendingBest() {
+        bacmman.processing.optimization.ProcessingOptimizer.Progress p = pendingBest;
+        pendingBest = null;
+        ProcessingChain pc = chain();
+        if (p == null || pc == null || !hitl.isSelected()) return;
+        Map<List<String>, Object> values = p.pathValues != null ? p.pathValues : valuesByPath(p.values);
+        if (values.isEmpty()) return;
+        storeInitialConfiguration(pc);
+        List<List<String>> unresolved = OptimizationRun.setValues(pc, values);
+        if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+        refreshParameters();
+        log("HITL: best configuration of the " + p.stage + " stage (score " + format(p.bestScore) + ") copied to the processing chain" + (unresolved.isEmpty() ? "" : "; not set: " + unresolved));
+        if (nextFramesProcessing != null && nextFramesProcessing.isRunning() || nextFramesProcessing != null && nextFramesProcessing.finished) nextFramesProcessing.configurationChanged();
+    }
+
+    /** values by name (e.g. progress of a remote run) → values by path of the optimized parameters of the table */
+    Map<List<String>, Object> valuesByPath(Map<String, Object> values) {
+        Map<List<String>, Object> res = new LinkedHashMap<>();
+        Map<String, List<List<String>>> byName = new HashMap<>();
+        for (OptimizationSettings.Resolved r : parameterModel.rows) if (r.spec.isOptimized()) byName.computeIfAbsent(r.spec.getName(), n -> new ArrayList<>()).add(r.spec.getPath());
+        values.forEach((n, v) -> {
+            List<List<String>> paths = byName.get(n);
+            if (paths != null && paths.size() == 1) res.put(paths.get(0), v instanceof Number ? ((Number) v).doubleValue() : v);
+        });
+        return res;
+    }
+
+    void storeInitialConfiguration(ProcessingChain pc) {
+        if (initialStored) return;
+        initialStored = true;
+        MasterDAO<?, ?> db = db();
+        if (db == null || db.getDatasetDir() == null) return;
+        String date = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
+        try {
+            new OptimizationLibrary(db.getDatasetDir()).publishChain((String) objectClass.getSelectedItem(), "initial-" + date, "Processing chain before the HITL session of " + date, (org.json.simple.JSONObject) pc.toJSONEntry());
+            log("HITL: processing chain before the session stored in the library (initial-" + date + ")");
+            refreshLibrary();
+        } catch (Exception e) {
+            log("HITL: could not store the initial processing chain in the library: " + e.getMessage());
+        }
+    }
+
+    void restartOnCuration() {
+        if (!hitl.isSelected() || !hitlRunStarted) return;
+        if (running()) {
+            if (restartPending) return;
+            restartPending = true;
+            log("HITL: curated data changed: the optimization is stopped and will restart on the updated data");
+            cancelRun();
+        } else {
+            log("HITL: curated data changed: the optimization restarts from the current configuration");
+            startRun();
+        }
+    }
+
+    /**
+     * Starts the background segmentation / tracking of the frames that follow the displayed frame of the active hyperstack, or the last selected object of the active kymograph (see {@link NextFramesProcessing})
+     */
+    public void processNextFrames() {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        if (db == null || oc < 0) {
+            bacmman.utils.Utils.displayTemporaryMessage("Next frames: select an object class in the Parameter Tuning tab", 5000);
+            return;
+        }
+        bacmman.ui.gui.image_interaction.ImageWindowManager iwm = bacmman.ui.gui.image_interaction.ImageWindowManagerFactory.getImageManager();
+        bacmman.image.Image im = iwm.getDisplayer().getCurrentImage();
+        bacmman.ui.gui.image_interaction.InteractiveImage ii = im == null ? null : iwm.getInteractiveImage(im);
+        if (!(ii instanceof bacmman.ui.gui.image_interaction.TimeLapseInteractiveImage)) {
+            bacmman.utils.Utils.displayTemporaryMessage("Next frames: the active image must be a hyperstack or a kymograph", 5000);
+            return;
+        }
+        List<bacmman.data_structure.SegmentedObject> parents = ii.getParents();
+        int parentOC = db.getExperiment().getStructure(oc).getParentStructure();
+        if (parents.isEmpty() || parents.get(0).getStructureIdx() != parentOC) {
+            bacmman.utils.Utils.displayTemporaryMessage("Next frames: the active image does not display parents of " + objectClass.getSelectedItem() + " (" + (parentOC < 0 ? "root" : db.getExperiment().getStructure(parentOC).getName()) + ")", 5000);
+            return;
+        }
+        int startFrame;
+        if (ii instanceof bacmman.ui.gui.image_interaction.HyperStack) {
+            int slice = iwm.getDisplayer().getFrame(im);
+            startFrame = parents.get(Math.max(0, Math.min(slice, parents.size() - 1))).getFrame() + 1;
+        } else {
+            List<bacmman.data_structure.SegmentedObject> selected = iwm.getSelectedLabileObjects(im);
+            if (selected.isEmpty()) {
+                bacmman.utils.Utils.displayTemporaryMessage("Next frames: select an object on the kymograph: processing starts after the last selected object", 5000);
+                return;
+            }
+            startFrame = selected.stream().mapToInt(bacmman.data_structure.SegmentedObject::getFrame).max().getAsInt() + 1;
+        }
+        List<bacmman.data_structure.SegmentedObject> track = bacmman.data_structure.SegmentedObjectUtils.getTrack(parents.get(0).getTrackHead());
+        stopNextFrames();
+        bacmman.data_structure.FrameWindowProcessor.ACTION action = frameAction.getSelectedIndex() == 1 ? bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT : (frameAction.getSelectedIndex() == 2 ? bacmman.data_structure.FrameWindowProcessor.ACTION.TRACK : bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT_AND_TRACK);
+        bacmman.data_structure.FrameWindowProcessor proc;
+        try {
+            proc = new bacmman.data_structure.FrameWindowProcessor(db, oc, track).setAction(action).setContextFrames((Integer) contextFrames.getValue()).setProtectedObjects(curatedObjects(db));
+        } catch (RuntimeException e) {
+            bacmman.utils.Utils.displayTemporaryMessage("Next frames: " + e.getMessage(), 5000);
+            return;
+        }
+        int startIdx = proc.indexOfFrame(startFrame);
+        if (startIdx >= track.size()) {
+            bacmman.utils.Utils.displayTemporaryMessage("Next frames: no frame after frame " + (startFrame - 1), 5000);
+            return;
+        }
+        String position = track.get(0).getPositionName();
+        int ocIdx = oc;
+        nextFramesProcessing = new NextFramesProcessing(db, proc, startIdx, (Integer) windowSize.getValue(), () -> currentPipeline(db, ocIdx),
+                msg -> SwingUtilities.invokeLater(() -> {
+                    log("next frames: " + msg);
+                    nextFramesStatus.setText(msg);
+                }),
+                w -> SwingUtilities.invokeLater(() -> {
+                    iwm.resetObjects(position, ocIdx);
+                    GUI.updateRoiDisplayForSelections();
+                    if (GUI.getInstance() != null && GUI.getInstance().getTrackTrees() != null) GUI.getInstance().getTrackTrees().updateTrackTree();
+                }));
+        log("next frames: " + action.name().toLowerCase().replace('_', ' ') + " of " + objectClass.getSelectedItem() + " from frame " + startFrame + " (" + track.get(0).getTrackHead() + "), windows of " + windowSize.getValue() + " frames");
+        nextFramesProcessing.start();
+    }
+
+    public void stopNextFrames() {
+        if (nextFramesProcessing != null) {
+            nextFramesProcessing.stop();
+            nextFramesStatus.setText("stopped");
+        }
+        nextFramesProcessing = null;
+    }
+
+    static bacmman.plugins.ProcessingPipeline currentPipeline(MasterDAO<?, ?> db, int objectClassIdx) {
+        bacmman.plugins.ProcessingPipeline[] res = new bacmman.plugins.ProcessingPipeline[1];
+        Runnable r = () -> res[0] = db.getExperiment().getStructure(objectClassIdx).getProcessingPipelineParameter().duplicate().instantiatePlugin();
+        if (SwingUtilities.isEventDispatchThread()) r.run();
+        else try {
+            SwingUtilities.invokeAndWait(r);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        return res[0];
+    }
+
+    /**
+     * @return predicate: objects of the curated selections of the current dataset (curated objects, or objects within selected parents / ancestors)
+     */
+    java.util.function.Predicate<bacmman.data_structure.SegmentedObject> curatedObjects(MasterDAO<?, ?> db) {
+        if (db.getSelectionDAO() == null) return o -> false;
+        Set<String> names = curatedSelectionNames();
+        List<Selection> sels = db.getSelectionDAO().getSelections().stream().filter(x -> names.contains(x.getName())).collect(Collectors.toList());
+        if (sels.isEmpty()) return o -> false;
+        bacmman.data_structure.ExperimentStructure xps = db.getExperiment().experimentStructure;
+        return o -> {
+            for (Selection sel : sels) {
+                int sOC = sel.getObjectClassIdx();
+                bacmman.data_structure.SegmentedObject target;
+                if (sOC == o.getStructureIdx()) target = o;
+                else if (sOC >= 0 && xps.isChildOf(sOC, o.getStructureIdx())) target = o.getParent(sOC);
+                else continue;
+                if (target != null && sel.getElementStrings(o.getPositionName()).contains(Selection.indicesString(target))) return true;
+            }
+            return false;
+        };
+    }
+
     public boolean close() {
         if (running() && remoteRun == null) {
             if (JOptionPane.showConfirmDialog(mainPanel, "An optimization is running: cancel it? (the best values so far are kept in the library)", "Close Parameter Tuning", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return false;
             job.cancel();
         }
         if (remoteRun != null) remoteRun.detach(); // the remote job keeps running: it can be attached again
+        stopNextFrames();
+        setHITL(false);
         if (settingsTree != null) settingsTree.flush();
         localExecutor.close();
         return true;

@@ -162,6 +162,14 @@ public class OptimizationLibrary {
     }
 
     /**
+     * Adds a processing chain (e.g. the configuration before a human-in-the-loop session) to the configuration library of {@param objectClass} (see {@link #getLibraryRepository})
+     */
+    public void publishChain(String objectClass, String name, String description, JSONObject processingChain) throws IOException {
+        bacmman.github.gist.GistConfiguration g = new bacmman.github.gist.GistConfiguration(LIBRARY_FOLDER, name.replace("_", "-"), description, processingChain, bacmman.github.gist.GistConfiguration.TYPE.PROCESSING);
+        g.createNewGist(getLibraryRepository(objectClass));
+    }
+
+    /**
      * @return one-line summary of a run: status, scores (initial → optimized) of each stage on optimization and evaluation data, optimized values
      */
     public static String describe(OptimizationRun run) {

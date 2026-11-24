@@ -39,6 +39,33 @@ public class SelectionTracker {
     private static final Map<String, List<java.lang.ref.WeakReference<Selection>>> INSTANCES = new HashMap<>(); // name -> all registered instances
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
 
+    /**
+     * Notified of all objects stored or deleted through object DAOs / edition methods, whether they belong to a tracked selection or not (e.g. to locate where the user is editing). Called in the thread that stores the objects.
+     */
+    public interface StoreListener {
+        void objectsChanged(Collection<SegmentedObject> objects, boolean deleted);
+    }
+    private static final List<StoreListener> STORE_LISTENERS = new CopyOnWriteArrayList<>();
+
+    public static void addStoreListener(StoreListener l) {
+        STORE_LISTENERS.add(l);
+    }
+
+    public static void removeStoreListener(StoreListener l) {
+        STORE_LISTENERS.remove(l);
+    }
+
+    private static void notifyStore(Collection<SegmentedObject> objects, boolean deleted) {
+        if (objects == null || objects.isEmpty()) return;
+        for (StoreListener l : STORE_LISTENERS) {
+            try {
+                l.objectsChanged(objects, deleted);
+            } catch (Exception e) {
+                logger.error("Error in store listener", e);
+            }
+        }
+    }
+
     public static void addListener(Listener l) {
         LISTENERS.add(l);
     }
@@ -132,6 +159,7 @@ public class SelectionTracker {
      * @param deletedObjects
      */
     public static void objectsDeleted(Collection<SegmentedObject> deletedObjects) {
+        if (!STORE_LISTENERS.isEmpty()) notifyStore(deletedObjects, true);
         if (TRACKED.isEmpty() || deletedObjects == null || deletedObjects.isEmpty()) return;
         try {
             Map<Selection, List<SegmentedObject>> candidates = new HashMap<>();
@@ -163,6 +191,7 @@ public class SelectionTracker {
      * @param storedObjects
      */
     public static void objectsStored(Collection<SegmentedObject> storedObjects) {
+        if (!STORE_LISTENERS.isEmpty()) notifyStore(storedObjects, false);
         if (TRACKED.isEmpty() || LISTENERS.isEmpty() || storedObjects == null || storedObjects.isEmpty()) return;
         try {
             objectsStoredImpl(storedObjects);
@@ -190,8 +219,14 @@ public class SelectionTracker {
     }
 
     public static void objectsStored(SegmentedObject storedObject) {
-        if (TRACKED.isEmpty() || LISTENERS.isEmpty() || storedObject == null) return;
-        objectsStored(Collections.singletonList(storedObject));
+        if (storedObject == null) return;
+        if (!STORE_LISTENERS.isEmpty()) notifyStore(Collections.singletonList(storedObject), false);
+        if (TRACKED.isEmpty() || LISTENERS.isEmpty()) return;
+        try {
+            objectsStoredImpl(Collections.singletonList(storedObject));
+        } catch (Exception e) {
+            logger.error("Error while notifying modification of objects of tracked selections", e);
+        }
     }
 
     /**

@@ -356,7 +356,7 @@ public class RemoteInstaller {
         cmd.addAll(required.classes);
         RemoteHost.Result r = host.execShell(300, null, null, RemoteHost.commandLine(cmd.toArray(new String[0])) + " 2>/dev/null");
         List<String> errors = Arrays.stream(r.stdout.split("\n")).filter(l -> l.startsWith("MISSING ")).map(l -> l.substring(8)).collect(Collectors.toList());
-        if (!r.ok() && errors.isEmpty()) errors.add("check failed: " + r);
+        if (!r.ok() && errors.isEmpty()) errors.add("the check could not run on the host (bacmman missing or outdated in classpath " + host.getClasspath() + "): " + r);
         return errors;
     }
 

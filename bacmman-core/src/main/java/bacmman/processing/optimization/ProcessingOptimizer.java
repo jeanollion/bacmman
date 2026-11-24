@@ -72,6 +72,8 @@ public class ProcessingOptimizer {
         public final double bestScore;
         /** values of the optimized parameters (name: value or choice) */
         public final Map<String, Object> values;
+        /** values of the optimized parameters by path in the processing chain (see {@link ParameterSpec#getPath()}); null when unknown (e.g. progress read from the history of a remote run) */
+        public Map<List<String>, Object> pathValues;
 
         Progress(String stage, int evaluation, int stageEvaluation, ObjectiveScore score, double bestScore, Map<String, Object> values) {
             this.stage = stage;
@@ -434,11 +436,16 @@ public class ProcessingOptimizer {
             if (r.value < stageBest[0]) stageBest[0] = r.value;
             if (progressListener != null) {
                 Map<String, Object> values = new LinkedHashMap<>();
+                Map<List<String>, Object> pathValues = new LinkedHashMap<>();
                 for (ParameterSpec s : opt) {
                     if (!s.isActive(pipeline)) continue;
-                    values.put(s.getName(), s.isChoice(pipeline) ? s.resolveChoice(pipeline).getSelectedItem() : (Object) s.resolve(pipeline).getDoubleValue());
+                    Object v = s.isChoice(pipeline) ? s.resolveChoice(pipeline).getSelectedItem() : (Object) s.resolve(pipeline).getDoubleValue();
+                    values.put(s.getName(), v);
+                    pathValues.put(s.getPath(), v);
                 }
-                progressListener.accept(new Progress(stage, evaluationCount, stageCount[0], r, stageBest[0], values));
+                Progress p = new Progress(stage, evaluationCount, stageCount[0], r, stageBest[0], values);
+                p.pathValues = pathValues;
+                progressListener.accept(p);
             }
             return r;
         };
