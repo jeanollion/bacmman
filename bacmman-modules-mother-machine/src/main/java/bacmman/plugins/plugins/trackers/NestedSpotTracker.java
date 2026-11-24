@@ -78,14 +78,14 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     EnumChoiceParameter<SECONDARY_REFERENCE> secondaryReference = new EnumChoiceParameter<>("Ratio Reference", SECONDARY_REFERENCE.values(), SECONDARY_REFERENCE.ALL).setHint("Reference spots of the <em>Secondary Spot Ratio</em>. ALL: spots whose quality is at least <em>Min. Spot Quality</em>. MEDIUM: those of them whose quality is below the quality threshold of the linking algorithm (low-quality spots)");
     ConditionalParameter<Boolean> secondarySpotsCond = new ConditionalParameter<>(secondarySpots).setActionParameters(true, secondaryRatio, secondaryReference);
     BooleanParameter probabilityModel = new BooleanParameter("Spot Probability Model", false).setHint("Replaces the quality of each spot by the log-odds that it is a true spot, given by a logistic model of spot features (calibrated on curated data, e.g. by the processing optimization): intensity features normalized by the background of the bacterium (gaussian and laplacian at the center, median and maximal values over the spot, size), quality given by the segmenter, distance to the contour of the bacterium, number of spots in the bacterium, and the best quality and distance of the spots that can be linked in the previous and next frames.<br />The minimal quality and the quality threshold of the linking algorithm are then in log-odds units (quality threshold 0: P(true) = 0.5, quality slope 1).<br />Only used when segmentation and tracking are run together, with a linking algorithm that uses quality (ILPLinker)");
-    TextParameter probabilityModelJSON = new TextParameter("Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization");
+    TextParameter probabilityModelJSON = new TextParameter("Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model, fitted on curated spots in bacteria (two mother-machine datasets), valid with the default feature scales");
     BoundedNumberParameter featureGaussianScale = new BoundedNumberParameter("Feature Smooth Scale", 1, 1, 0, 10).setHint("Scale (pixels) of the gaussian transform of the intensity features");
     BoundedNumberParameter featureLaplacianScale = new BoundedNumberParameter("Feature Laplacian Scale", 1, 2, 1, 10).setHint("Scale (pixels) of the laplacian transform of the intensity features");
     BackgroundEstimation featureBackground = new BackgroundEstimation().setMethod(BackgroundEstimation.METHOD.MODE_FIT);
     ArrayNumberParameter featureScales = new ArrayNumberParameter("Feature Scales", 0, new BoundedNumberParameter("Scale", 2, 2, 0.5, 10)).setSorted(true).setValue(1, 1.5, 2, 2.5, 3).setHint("Scales (pixels) of the gaussian and laplacian transforms whose values at the center of the spot are features of the spot probability model");
     ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
     BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (relative to the maximal linking distance between successive frames, gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
-    TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization");
+    TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model of the selected link features (DISTANCE or DISTANCE_PROBABILITY), fitted on curated spots in bacteria with a maximal frame-to-frame linking distance of 1 µm and no gap distance penalty; distances are relative to the maximal frame-to-frame linking distance, so the default model scales with it");
     public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
     EnumChoiceParameter<LINK_FEATURE_SET> linkFeatureSet = new EnumChoiceParameter<>("Link Features", LINK_FEATURE_SET.values(), LINK_FEATURE_SET.DISTANCE).setHint("Features of the link model, in addition to the distance (relative to the maximal linking distance between successive frames, gap penalty included), its square and the number of missing frames:<ul>" +
             "<li>DISTANCE: none</li>" +
@@ -456,10 +456,34 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         });
     }
 
+    /**
+     * @return JSON of a default model (resource of this class, fitted on curated data, see DefaultSpotLinkModels in the tests), null if none
+     */
+    static String defaultModel(String resource) {
+        try (java.io.InputStream in = NestedSpotTracker.class.getResourceAsStream("nested_spot_tracker/" + resource)) {
+            if (in == null) return null;
+            return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            return null;
+        }
+    }
+
+    /** @return JSON of the spot probability model: the parameter, or the default model (fitted with the default feature scales) if the parameter is empty */
+    String spotModelJSON() {
+        String json = probabilityModelJSON.getValue();
+        return json == null || json.trim().isEmpty() ? defaultModel("default_spot_model.json") : json;
+    }
+
+    /** @return JSON of the link probability model: the parameter, or the default model of the selected link features if the parameter is empty (fitted with a maximal frame-to-frame linking distance of 1 µm, distances are relative to it) */
+    String linkModelJSONValue() {
+        String json = linkModelJSON.getValue();
+        return json == null || json.trim().isEmpty() ? defaultModel("default_link_model_" + linkFeatureSet.getSelectedEnum().name().toLowerCase() + ".json") : json;
+    }
+
     /** @return spot probability model, null if not set */
     bacmman.processing.optimization.LogisticModel spotModel() {
         if (!probabilityModel.getSelected()) return null;
-        String json = probabilityModelJSON.getValue();
+        String json = spotModelJSON();
         if (json == null || json.trim().isEmpty()) return null;
         return bacmman.processing.optimization.LogisticModel.fromJSON(json);
     }
@@ -520,10 +544,10 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
      */
     void applyProbabilityModel(Map<SegmentedObject, double[]> features) {
         if (!probabilityModel.getSelected()) return;
-        String json = probabilityModelJSON.getValue();
+        String json = spotModelJSON();
         if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Spot probability model: no model set");
         bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fromJSON(json);
-        if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length);
+        if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length + (probabilityModelJSON.getValue().trim().isEmpty() ? " (the default model is fitted with the default feature scales: fit a model for other scales)" : ""));
         features.forEach((o, f) -> {
             if (o.getAttribute(SEGMENTER_QUALITY) == null) o.setAttribute(SEGMENTER_QUALITY, o.getRegion().getQuality());
             o.getRegion().setQuality(model.logit(f));
@@ -794,8 +818,8 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         ctx.linker.configure(problem);
         problem.setSplitAndMerge(allowSplit, allowMerge);
         if (linkModel.getSelected()) {
-            String json = linkModelJSON.getValue();
-            if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Link probability model: no model set");
+            String json = linkModelJSONValue();
+            if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Link probability model: no model set, and no default model for link features " + linkFeatureSet.getSelectedEnum());
             bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
             String[] lfn = linkFeatureNames(pred != null ? lastVectorDimension : -1);
             if (lm.numFeatures() != lfn.length) throw new IllegalArgumentException("Link probability model: " + lm.numFeatures() + " features, expected " + lfn.length + " (" + linkFeatureSet.getSelectedEnum() + ")");
