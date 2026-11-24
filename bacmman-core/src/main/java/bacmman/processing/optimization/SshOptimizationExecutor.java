@@ -416,6 +416,7 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
                     }
                     library.writeRun(run);
                     log.accept("remote optimization " + run.name + ": " + run.status + (run.message == null ? "" : " " + run.message));
+                    if (library.publish(run)) log.accept("optimized processing chain added to the library of " + run.objectClass + " (" + run.name + ")");
                     complete(run);
                     return;
                 }

@@ -101,6 +101,13 @@ public class ConfigurationLibrary {
     JDialog dia;
 
     public ConfigurationLibrary(MasterDAO mDAO, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger) {
+        this(mDAO, gateway, onClose, configurationChanged, bacmmanLogger, "");
+    }
+
+    /**
+     * @param persistenceKeySuffix suffix of the keys that store the selected repositories (e.g. a restricted library embedded in another panel must not change the repositories of the main library)
+     */
+    public ConfigurationLibrary(MasterDAO mDAO, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger, String persistenceKeySuffix) {
         this.db = mDAO;
         this.bacmmanLogger = bacmmanLogger;
         this.xp = mDAO == null ? null : mDAO.getExperiment();
@@ -110,11 +117,11 @@ public class ConfigurationLibrary {
         this.repositoryCredentialPanel = new RepositoryCredentialPanel(gateway, () -> {
             gists = null;
             updateRemoteSelector();
-        }, "Configurations", bacmmanLogger);
+        }, "Configurations", bacmmanLogger, persistenceKeySuffix);
         this.repositoryCredentialPanelA = new RepositoryCredentialPanel(gateway, () -> {
             gistsA = null;
             updateLocalGistSelector();
-        }, "Configurations", bacmmanLogger, "_LIBRARY_A");
+        }, "Configurations", bacmmanLogger, "_LIBRARY_A" + persistenceKeySuffix);
         $$$setupUI$$$();
         setInitialDivider(mainSP, 0.33); // selectors take one third of the height, configuration trees the rest
         setInitialDivider(selectorSP, 0.5);
@@ -229,7 +236,7 @@ public class ConfigurationLibrary {
         remoteSelectorJSP.setToolTipText(formatHint("Choose the configuration to display, edit or copy. <br/>The first level of the tree represents the folders. <br/>When the Scope is not set to <em>Whole configuration</em>, entries can be either standalone blocks or part of a complete configuration entry. A suffix is added to the name to indicate the type of configuration block: <ul> <li>[PP] for a pre-processing block</li> <li>[P] for a processing block</li> <li>[M] for a measurement block</li> <li>If the scope is <em>Pre-Processing</em> or <em>Measurement</em>, the corresponding block from <em>Whole configuration</em> entries is added without a suffix.</li> <li>If the scope is <em>Processing</em>, for each object class of each <em>Whole configuration</em> entry, a processing block is added with the name of the object class as a suffix.</li> </ul> <br/>Without password, the public configurations of an account are loaded with <em>Load Public Configurations</em>, and they cannot be modified.", true));
         localGistSelectorJSP.setToolTipText(formatHint("Choose the configuration of repository A to display, edit or copy. See the hint of the configuration selector of repository B", true));
         modeJCB.setToolTipText(formatHint("<em>Current Dataset vs Repository</em>: compare / copy the configuration of the current dataset (left) with configurations of a repository (right)<br/><em>Repository A vs Repository B</em>: compare / copy configurations of two repositories (or of the same repository)", true));
-        PropertyUtils.setPersistent(modeJCB, "CONFIG_LIBRARY_MODE", "Current Dataset vs Repository");
+        PropertyUtils.setPersistent(modeJCB, "CONFIG_LIBRARY_MODE" + persistenceKeySuffix, "Current Dataset vs Repository");
         modeJCB.addItemListener(e -> {
             if (e.getStateChange() != ItemEvent.SELECTED || revertingSelection) return;
             boolean newMode = modeJCB.getSelectedIndex() == 1;
@@ -445,8 +452,8 @@ public class ConfigurationLibrary {
 
     protected void updateTitles() {
         boolean mA = repoMode && sideA.modified;
-        setTitle(localConfigJSP, (repoMode ? "Configuration A" : "Local Configuration") + (mA ? MODIFIED : ""), mA);
-        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : "Remote Configuration") + (sideB.modified ? MODIFIED : ""), sideB.modified);
+        setTitle(localConfigJSP, (repoMode ? "Configuration A" : (restricted ? "Current Processing Chain" : "Local Configuration")) + (mA ? MODIFIED : ""), mA);
+        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : (restricted ? "Optimized Processing Chain" : "Remote Configuration")) + (sideB.modified ? MODIFIED : ""), sideB.modified);
     }
 
     /**
@@ -1449,6 +1456,35 @@ public class ConfigurationLibrary {
                 SwingUtilities.invokeLater(() -> sp.setDividerLocation(proportion));
             }
         });
+    }
+
+    boolean restricted;
+
+    /**
+     * Restricts the library to the processing chain of one object class of the current dataset vs a fixed repository (e.g. the optimization runs of the object class): mode, scope, repository and object class choices are hidden
+     */
+    public ConfigurationLibrary restrict(GistRepository repository, String objectClass) {
+        restricted = true;
+        if (repoMode) setRepoMode(false);
+        nodePanel.setVisible(false);
+        credentialsContainer.setVisible(false);
+        repositoryCredentialPanel.setRepository(repository);
+        currentMode = null;
+        setProcessing(objectClass);
+        localSelectorJCB.setEnabled(false);
+        setTitle(remoteSelectorJSP, "Optimized Processing Chains");
+        setTitle(remoteConfigJSP, "Optimized Processing Chain");
+        setTitle(localConfigJSP, "Current Processing Chain");
+        setTitle(localSelectorPanel, "Current Dataset");
+        return this;
+    }
+
+    /**
+     * Reloads the items of the repository (e.g. after new items were written by another component)
+     */
+    public void reloadRepository() {
+        gists = null;
+        updateRemoteSelector();
     }
 
     public JPanel getMainPanel() {

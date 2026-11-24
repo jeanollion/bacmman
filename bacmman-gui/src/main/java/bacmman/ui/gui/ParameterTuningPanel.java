@@ -69,9 +69,20 @@ public class ParameterTuningPanel {
         }
 
         @Override
+        public Component prepareRenderer(javax.swing.table.TableCellRenderer renderer, int row, int column) {
+            if (parameterModel.res(row) == null && row < parameterModel.items.size()) { // plugin header row: label over the whole row
+                JLabel l = new JLabel(column == 1 ? "<html><b>" + parameterModel.items.get(row) + "</b></html>" : "");
+                l.setOpaque(true);
+                l.setBackground(new Color(225, 230, 240));
+                return l;
+            }
+            return super.prepareRenderer(renderer, row, column);
+        }
+
+        @Override
         public String getToolTipText(java.awt.event.MouseEvent e) {
             int row = rowAtPoint(e.getPoint());
-            if (parameterModel.res(row) == null) return row >= 0 && row < parameterModel.items.size() ? "<html>Plugin " + parameterModel.items.get(row) + "</html>" : null;
+            if (parameterModel.res(row) == null) return row >= 0 && row < parameterModel.items.size() ? "<html>Plugin <b>" + parameterModel.items.get(row) + "</b><br>" + parameterModel.headerPaths.getOrDefault(row, "") + "</html>" : null;
             return parameterHint(parameterModel.res(row));
         }
     };
@@ -88,8 +99,8 @@ public class ParameterTuningPanel {
     SshOptimizationExecutor.RemoteRun remoteRun;
     final OptimizationExecutor.Local localExecutor = new OptimizationExecutor.Local();
     // library
-    final DefaultListModel<OptimizationRun> runModel = new DefaultListModel<>();
-    final JList<OptimizationRun> runList = new JList<>(runModel);
+    final JPanel libraryContainer = new JPanel(new BorderLayout());
+    bacmman.ui.gui.configurationIO.ConfigurationLibrary configurationLibrary;
 
     public ParameterTuningPanel() {
         JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
@@ -108,14 +119,17 @@ public class ParameterTuningPanel {
 
         // left: settings + parameters + curated sets
         JPanel left = new JPanel(new BorderLayout());
+        left.setPreferredSize(new Dimension(640, 600));
         settingsScroll.setPreferredSize(new Dimension(380, 170));
         left.add(titled(settingsScroll, "Settings"), BorderLayout.NORTH);
         JPanel params = new JPanel(new BorderLayout());
         parameterTable.setAutoCreateRowSorter(false);
         parameterTable.getTableHeader().setToolTipText("<html><em>Opt.</em>: optimized. <em>Value</em>: current value in the processing chain (editable). <em>Min / Max / Log</em>: range of the search.<br><em>Choices</em>: choices tried for a choice parameter (double-click to edit). Hover a row for the help of the parameter</html>");
         parameterTable.getColumnModel().getColumn(0).setMaxWidth(40);
-        parameterTable.getColumnModel().getColumn(1).setPreferredWidth(330);
-        parameterTable.getColumnModel().getColumn(2).setPreferredWidth(80);
+        parameterTable.getColumnModel().getColumn(1).setPreferredWidth(300);
+        parameterTable.getColumnModel().getColumn(2).setPreferredWidth(90);
+        for (int c = 3; c <= 5; ++c) parameterTable.getColumnModel().getColumn(c).setPreferredWidth(60);
+        parameterTable.getColumnModel().getColumn(6).setMaxWidth(40);
         params.add(new JScrollPane(parameterTable), BorderLayout.CENTER);
         JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton prune = new JButton("Prune stale entries");
@@ -142,7 +156,7 @@ public class ParameterTuningPanel {
         JPanel sets = new JPanel(new BorderLayout());
         sets.add(new JScrollPane(setTable), BorderLayout.CENTER);
         JPanel setButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        JButton addSel = new JButton("Add selection…"), addPos = new JButton("Add positions…"), addOther = new JButton("Add from other dataset…"), removeSet = new JButton("Remove");
+        JButton addSel = new JButton("Selection…"), addPos = new JButton("Positions…"), addOther = new JButton("Other dataset…"), removeSet = new JButton("Remove");
         addSel.setToolTipText("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>");
         addPos.setToolTipText("Adds positions of the dataset whose objects are all curated");
         addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>Object classes of the other dataset are mapped to those of this dataset, and the curated tracks are extracted<br>(objects, links and images of the curated frames only) to a small dataset in Optimization/training_sets</html>");
@@ -194,39 +208,26 @@ public class ParameterTuningPanel {
         plot.setPreferredSize(new Dimension(400, 220));
         runPanel.add(plot, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
-        runList.setCellRenderer(new DefaultListCellRenderer() {
-            @Override
-            public Component getListCellRendererComponent(JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
-                Component c = super.getListCellRendererComponent(list, describe((OptimizationRun) value), index, isSelected, cellHasFocus);
-                ((JComponent) c).setToolTipText(details((OptimizationRun) value)); // details of the run as tooltip
-                return c;
-            }
-        });
-
-        lib.add(new JScrollPane(runList), BorderLayout.CENTER);
+        lib.add(libraryContainer, BorderLayout.CENTER);
         JPanel libButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        JButton apply = new JButton("Apply"), revert = new JButton("Revert"), applyBlock = new JButton("Apply whole block"), attach = new JButton("Attach"), delete = new JButton("Delete"), refresh = new JButton("Refresh");
-        runList.setToolTipText("Runs of this object class in the library of the dataset (Optimization folder): status, host, scores on the optimization (train) and evaluation (test) data, initial → optimized");
-        delete.setToolTipText("Deletes the selected run from the library (cannot be undone)");
-        refresh.setToolTipText("Reads the library again");
-        apply.setToolTipText("Sets the optimized values (only the optimized parameters) and the quality calibration to the processing chain");
-        revert.setToolTipText("Restores the initial values of the optimized parameters");
-        applyBlock.setToolTipText("Replaces the whole processing chain by the optimized processing chain stored with the run");
-        attach.setToolTipText("Follows a remote run started before (e.g. in a previous session)");
-        apply.addActionListener(e -> applyRun(false, false));
-        revert.addActionListener(e -> applyRun(true, false));
-        applyBlock.addActionListener(e -> applyRun(false, true));
+        JButton attach = new JButton("Attach remote run…");
+        attach.setToolTipText("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends");
         attach.addActionListener(e -> attachRun());
-        delete.addActionListener(e -> deleteRun());
-        refresh.addActionListener(e -> refreshLibrary());
-        for (JButton b : new JButton[]{apply, revert, applyBlock, attach, delete, refresh}) libButtons.add(b);
+        libButtons.add(attach);
         lib.add(libButtons, BorderLayout.SOUTH);
-        JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(runPanel, "Run"), titled(lib, "Library (Optimization folder of the dataset)"));
+        JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(runPanel, "Run"), titled(lib, "Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)"));
         rightSplit.setResizeWeight(0.55);
         right.add(rightSplit, BorderLayout.CENTER);
 
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, left, right);
         main.setResizeWeight(0.5);
+        boolean[] dividerSet = new boolean[1];
+        main.addHierarchyListener(e -> { // half of the width when first displayed (preferred sizes would favor the library)
+            if (!dividerSet[0] && (e.getChangeFlags() & java.awt.event.HierarchyEvent.SHOWING_CHANGED) != 0 && main.isShowing()) {
+                dividerSet[0] = true;
+                SwingUtilities.invokeLater(() -> main.setDividerLocation(0.5));
+            }
+        });
         mainPanel.add(main, BorderLayout.CENTER);
         updateButtons();
     }
@@ -421,6 +422,7 @@ public class ParameterTuningPanel {
     void refreshParameters() {
         ProcessingChain pc = chain();
         parameterModel.items.clear();
+        parameterModel.headerPaths.clear();
         if (pc != null && pc.isOnePluginSet()) {
             try {
                 List<String> header = null;
@@ -429,6 +431,7 @@ public class ParameterTuningPanel {
                     if (!pp.equals(header)) {
                         header = pp;
                         parameterModel.items.add(pluginLabel(pc, pp));
+                        parameterModel.headerPaths.put(parameterModel.items.size() - 1, String.join(" › ", pp));
                     }
                     parameterModel.items.add(r);
                     parameterModel.prefix.put(r, pp.size());
@@ -456,16 +459,20 @@ public class ParameterTuningPanel {
         return Collections.emptyList();
     }
 
+    /**
+     * @return label of a plugin header row: name of the plugin parameter and plugin (the full path is in the tooltip of the row)
+     */
     static String pluginLabel(ProcessingChain pc, List<String> pluginPath) {
         Parameter p = pluginPath.isEmpty() ? pc : new ParameterSpec(pluginPath).get(pc);
         String plugin = p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet() ? ((PluginParameter<?>) p).getPluginName() : "";
-        return (pluginPath.isEmpty() ? "" : String.join(" › ", pluginPath) + ": ") + plugin;
+        return (pluginPath.isEmpty() ? "" : pluginPath.get(pluginPath.size() - 1) + ": ") + plugin;
     }
 
     class ParameterTableModel extends AbstractTableModel {
         /** rows: plugin header (String) or parameter */
         final List<Object> items = new ArrayList<>();
         final Map<OptimizationSettings.Resolved, Integer> prefix = new IdentityHashMap<>();
+        final Map<Integer, String> headerPaths = new HashMap<>();
         final List<OptimizationSettings.Resolved> rows = new AbstractList<OptimizationSettings.Resolved>() { // parameter rows only
             @Override
             public OptimizationSettings.Resolved get(int index) {
@@ -1066,35 +1073,33 @@ public class ParameterTuningPanel {
         return db == null || db.getDatasetDir() == null ? null : new OptimizationLibrary(db.getDatasetDir());
     }
 
+    /**
+     * Library of optimized processing chains of the object class: configuration library restricted to the processing chain of the object class vs the local repository of its optimization runs
+     */
     void refreshLibrary() {
-        OptimizationLibrary lib = library();
+        MasterDAO<?, ?> db = db();
         String oc = (String) objectClass.getSelectedItem();
-        OptimizationRun sel = runList.getSelectedValue();
-        runModel.clear();
-        if (lib == null || oc == null) return;
-        try {
-            List<String> names = lib.listRuns(oc);
-            Collections.reverse(names); // most recent first
-            for (String n : names) {
-                try {
-                    OptimizationRun r = lib.readRun(oc, n);
-                    if (r.status == OptimizationRun.STATUS.FAILED) continue; // failed runs are not listed
-                    runModel.addElement(r);
-                } catch (IOException e) {
-                    logger.debug("invalid run file", e);
-                }
+        OptimizationLibrary lib = library();
+        libraryContainer.removeAll();
+        if (configurationLibrary != null) configurationLibrary = null;
+        if (db != null && oc != null && lib != null) {
+            try {
+                configurationLibrary = new bacmman.ui.gui.configurationIO.ConfigurationLibrary(db, Core.getCore().getGithubGateway(), null, () -> {
+                    ProcessingChain pc = chain();
+                    if (pc != null && GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+                    refreshParameters();
+                }, GUI.getInstance(), "_PARAMETER_TUNING").restrict(lib.getLibraryRepository(oc), oc);
+                libraryContainer.add(configurationLibrary.getMainPanel(), BorderLayout.CENTER);
+            } catch (RuntimeException e) {
+                logger.error("Could not display the library", e);
             }
-        } catch (IOException e) {
-            logger.error("Could not list runs", e);
         }
-        if (sel != null) selectRun(sel.name);
+        libraryContainer.revalidate();
+        libraryContainer.repaint();
     }
 
     void selectRun(String name) {
-        for (int i = 0; i < runModel.size(); ++i) if (runModel.get(i).name.equals(name)) {
-            runList.setSelectedIndex(i);
-            return;
-        }
+        if (configurationLibrary != null) configurationLibrary.reloadRepository();
     }
 
     static String describe(OptimizationRun r) {
@@ -1123,41 +1128,35 @@ public class ParameterTuningPanel {
         return sb.append("</html>").toString();
     }
 
-    void applyRun(boolean revert, boolean wholeBlock) {
-        OptimizationRun r = runList.getSelectedValue();
-        ProcessingChain pc = chain();
-        if (r == null || pc == null) return;
-        if (r.optimizedValues.isEmpty() && !wholeBlock) {
-            JOptionPane.showMessageDialog(mainPanel, "This run has no optimized values");
-            return;
-        }
-        try {
-            List<List<String>> unresolved;
-            if (wholeBlock) {
-                library().applyProcessingChain(r, pc, false);
-                unresolved = Collections.emptyList();
-            } else unresolved = revert ? OptimizationLibrary.revert(r, pc) : OptimizationLibrary.apply(r, pc);
-            if (!unresolved.isEmpty()) JOptionPane.showMessageDialog(mainPanel, "Some parameters could not be set (the processing chain changed):\n" + unresolved.stream().map(p -> String.join(" / ", p)).collect(Collectors.joining("\n")));
-            log((revert ? "reverted " : "applied ") + r.name + (wholeBlock ? " (whole processing chain)" : "") + ": save the configuration to keep the changes");
-            if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
-            refreshParameters();
-        } catch (IOException e) {
-            JOptionPane.showMessageDialog(mainPanel, "Error: " + e.getMessage());
-        }
-    }
-
+    /**
+     * Follows a remote run started before (e.g. in a previous session of the application)
+     */
     void attachRun() {
-        OptimizationRun r = runList.getSelectedValue();
-        if (r == null || r.remoteHost == null) {
-            JOptionPane.showMessageDialog(mainPanel, "Select a remote run");
-            return;
-        }
+        OptimizationLibrary lib = library();
+        String oc = (String) objectClass.getSelectedItem();
+        if (lib == null || oc == null) return;
         if (running()) {
             JOptionPane.showMessageDialog(mainPanel, "A run is already followed");
             return;
         }
+        List<OptimizationRun> remote = new ArrayList<>();
+        try {
+            for (String n : lib.listRuns(oc)) {
+                OptimizationRun r = lib.readRun(oc, n);
+                if (r.remoteHost != null && (r.status == OptimizationRun.STATUS.RUNNING || r.status == OptimizationRun.STATUS.CREATED)) remote.add(r);
+            }
+        } catch (IOException e) {
+            logger.error("Could not list runs", e);
+        }
+        if (remote.isEmpty()) {
+            JOptionPane.showMessageDialog(mainPanel, "No remote run in progress for " + oc);
+            return;
+        }
+        JComboBox<String> runs = new JComboBox<>(remote.stream().map(r -> r.name + " @" + r.remoteHost).toArray(String[]::new));
+        if (JOptionPane.showConfirmDialog(mainPanel, runs, "Attach remote run", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
+        OptimizationRun r = remote.get(runs.getSelectedIndex());
         plot.clear();
-        remoteRun = SshOptimizationExecutor.attach(r, library(), p -> SwingUtilities.invokeLater(() -> {
+        remoteRun = SshOptimizationExecutor.attach(r, lib, p -> SwingUtilities.invokeLater(() -> {
             plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
             status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
         }), s -> SwingUtilities.invokeLater(() -> log(s)), 3);
@@ -1170,15 +1169,6 @@ public class ParameterTuningPanel {
         status.setText("attached to " + r.remoteHost);
         watch(future);
         updateButtons();
-    }
-
-    void deleteRun() {
-        OptimizationRun r = runList.getSelectedValue();
-        OptimizationLibrary lib = library();
-        if (r == null || lib == null) return;
-        if (JOptionPane.showConfirmDialog(mainPanel, "Delete run " + r.name + " from the library? This cannot be undone", "Delete run", JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
-        lib.deleteRun(r.objectClass, r.name);
-        refreshLibrary();
     }
 
     // ---------- hosts ----------

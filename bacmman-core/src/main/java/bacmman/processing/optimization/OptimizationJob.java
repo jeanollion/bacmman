@@ -356,6 +356,7 @@ public class OptimizationJob implements Runnable {
             } catch (IOException e) {
                 logger.error("Could not write run file", e);
             }
+            if (library.publish(run)) log.accept("optimized processing chain added to the library of " + run.objectClass + " (" + run.name + ")");
             for (MasterDAO<?, ?> o : opened.values()) {
                 try {
                     o.clearCache(true, true, true);

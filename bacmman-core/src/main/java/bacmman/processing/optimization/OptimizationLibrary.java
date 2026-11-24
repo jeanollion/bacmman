@@ -32,6 +32,7 @@ import java.util.stream.Stream;
  */
 public class OptimizationLibrary {
     static final Logger logger = LoggerFactory.getLogger(OptimizationLibrary.class);
+    public static final String LIBRARY_DIR = "library", LIBRARY_FOLDER = "optimization";
     public static final String DIR = "Optimization", RUN_FILE = "run.json", INITIAL_FILE = "initial.json", PROCESSING_FILE = "processing.json", HISTORY_FILE = "history.csv";
     final Path dir;
 
@@ -129,6 +130,49 @@ public class OptimizationLibrary {
 
     public void deleteRun(String objectClass, String run) {
         PreFilterCache.deleteRecursively(getRunDirectory(objectClass, run));
+    }
+
+    // ---------- configuration library ----------
+
+    /**
+     * @return local repository of the configuration library that holds the optimized processing chains of {@param objectClass} ({@code Optimization/library/<object class>}), created if needed
+     */
+    public bacmman.github.gist.LocalRepository getLibraryRepository(String objectClass) {
+        java.io.File dir = this.dir.resolve(LIBRARY_DIR).resolve(safeName(objectClass)).toFile();
+        dir.mkdirs();
+        return new bacmman.github.gist.LocalRepository(dir);
+    }
+
+    /**
+     * Adds the optimized processing chain of a finished run (done, or cancelled with results) to the configuration library of its object class (see {@link #getLibraryRepository}), with a description that summarizes the run (scores, optimized values)
+     * @return whether the run was added
+     */
+    public boolean publish(OptimizationRun run) {
+        if (run.optimizedValues.isEmpty() || !(run.status == OptimizationRun.STATUS.DONE || run.status == OptimizationRun.STATUS.CANCELLED)) return false;
+        try {
+            JSONObject content = readProcessingChain(run.objectClass, run.name, PROCESSING_FILE);
+            if (content == null) return false;
+            bacmman.github.gist.GistConfiguration g = new bacmman.github.gist.GistConfiguration(LIBRARY_FOLDER, run.name.replace("_", "-"), describe(run), content, bacmman.github.gist.GistConfiguration.TYPE.PROCESSING);
+            g.createNewGist(getLibraryRepository(run.objectClass));
+            return true;
+        } catch (Exception e) {
+            logger.error("Could not add run {} to the configuration library", run.name, e);
+            return false;
+        }
+    }
+
+    /**
+     * @return one-line summary of a run: status, scores (initial → optimized) of each stage on optimization and evaluation data, optimized values
+     */
+    public static String describe(OptimizationRun run) {
+        StringBuilder sb = new StringBuilder("Optimization ").append(run.status.name().toLowerCase());
+        if (run.remoteHost != null) sb.append(" on ").append(run.remoteHost);
+        run.metrics.forEach((k, m) -> {
+            Double i = m.get("initial"), o = m.get("optimized");
+            if (o != null) sb.append("; ").append(k).append(": ").append(i == null ? "" : String.format(Locale.US, "%.4g → ", i)).append(String.format(Locale.US, "%.4g", o));
+        });
+        sb.append("; ").append(run.optimizedValues.entrySet().stream().map(e -> e.getKey().get(e.getKey().size() - 1) + "=" + (e.getValue() instanceof Double ? String.format(Locale.US, "%.4g", (Double) e.getValue()) : e.getValue())).collect(Collectors.joining(", ")));
+        return sb.toString();
     }
 
     // ---------- apply ----------
