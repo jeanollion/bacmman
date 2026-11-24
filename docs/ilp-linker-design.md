@@ -356,3 +356,15 @@ Two cost forms: added to the distance cost as w × (−log P) (K, PK, PKV): the 
 - The spot model gives −8 % STM errors vs the baseline (−17 % vs LAP) and closes 16 % of the gap to the oracle: a DNN spot classifier (planned: crops of the spot, optional temporal channels, calibrated scalar + vector) has a lot of room.
 - A distance-only link model fitted in seconds from the curated links replaces the distance costs of the tuning (distance cost, gap cost, gap distance penalty, maximal distances) without loss; with the spot log-odds as link features it is the best variant. In the tuning tab it becomes a calibration step at the start of the linking stage (fit, show coefficients / calibration, store), refitted after each curation round in HITL. A distance-only model can also be set by the user as a motion model (logit P = a − d² / (2σ² (1 + gap))), and a default model scales through the frame-to-frame distance.
 - Next: default spot and link models (fitted on both datasets) so that the tracker is usable directly; DNN spot model (separate session, Java side in 2313c06b, Python module `~/Dev/spot_class`); structured learning of the ILP costs.
+
+### Structured learning of the costs (2026-11-24)
+
+`StructuredCostLearner`: structured SVM (subgradient, loss-augmented inference) of the weights of a cost model linear in them: object −(a × log-odds + b) (ObjectReward LINEAR), link −c × logit P(link) + d (log-odds link cost with Link Cost Bias), gap cost, distance weight, start and end costs; no track-length term. The margin is the unweighted number of errors (objects and links of the scope, as STM). Each iteration solves every training problem twice (plain inference for the error count, loss-augmented inference for the subgradient); 30 iterations; the iterate with the fewest training errors is kept. Setting of PKZ (spot model and DISTANCE_PROBABILITY link model fitted on the training half, fixed distances 1.0 / 1.8 µm, gap penalty 0), minimal quality −8 (the object bias selects).
+
+| both test halves | STM errors | time (linking stage) |
+|---|---|---|
+| initial weights (no learning) | 2,213 | – |
+| **structured learning** | **2,016** | **208 s** |
+| PKZ (compass search, with track length) | 2,021 | 4,339 s |
+
+fluo151127 1,657 vs 1,658, fluo160428 359 vs 363. The learned weights are close on the two datasets (object weight 0.49–0.55, link weight 0.56–0.59, link bias −0.45 to −0.55, start / end 0.54–0.59, distance weight ≈ 0): the costs are learned in a few minutes instead of a compass search over 8–9 parameters, with as good a result and no track-length term. Next: track-length terms in the learner (features of the length states), learning on the training half then using the default models.

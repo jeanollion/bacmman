@@ -879,7 +879,8 @@ public class ProcessingOptimizationBenchmark {
         Parameter lm = findByName(pp, "Link Probability Model");
         ((BooleanParameter) (lm instanceof ConditionalParameterAbstract ? ((ConditionalParameterAbstract<?, ?>) lm).getActionableParameter() : lm)).setSelected(true);
         findChoice(pp, "Link Features").setSelectedItem(linkFeatureSet);
-        findChoice(pp, "Vector Difference").setSelectedItem(System.getProperty("ilp.vectorDiff", "PER_COMPONENT")); // NORM: |delta vector| and its square; PER_COMPONENT: |delta| per component (hand-crafted vector: former behaviour)
+        AbstractChoiceParameter<?, ?> vd = findChoice(pp, "Vector Difference"); // only with the spot vector features
+        if (vd != null) vd.setSelectedItem(System.getProperty("ilp.vectorDiff", "PER_COMPONENT")); // NORM: |delta vector| and its square; PER_COMPONENT: |delta| per component (hand-crafted vector: former behaviour)
         log(name, "link features: " + linkFeatureSet + (linkFeatureSet.endsWith("VECTOR") ? ", vector difference: " + System.getProperty("ilp.vectorDiff", "PER_COMPONENT") : ""));
         bacmman.plugins.plugins.trackers.NestedSpotTracker[] lastTracker = new bacmman.plugins.plugins.trackers.NestedSpotTracker[1];
         List<double[]>[] X = new List[]{new ArrayList<>(), new ArrayList<>()};

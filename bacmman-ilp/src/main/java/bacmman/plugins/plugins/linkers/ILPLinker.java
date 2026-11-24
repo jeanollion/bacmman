@@ -83,12 +83,15 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     BoundedNumberParameter contextBonus = new BoundedNumberParameter("Context Bonus", 3, 0, 0, null).setHint("Log-odds added to an object that lies between two high-quality objects (quality at least the quality threshold) that it can be linked to, in the previous and in the next frame: a faint object inside a track is much more likely true than an isolated faint object of the same quality (e.g. ≈ 2.5 on curated spots, i.e. 12 times more likely). 0: no bonus");
     BoundedNumberParameter logOddsWeight = new BoundedNumberParameter("Object Reward Weight", 3, 1, 0, null).setHint("Weight of the object rewards relative to the costs of links and tracks" + UNIT);
     BoundedNumberParameter maxLogOdds = new BoundedNumberParameter("Max. Log-Odds", 3, 5, 0, null).setHint("Rewards are clipped to ± this value × <em>Object Reward Weight</em> (e.g. 5: probabilities between 0.007 and 0.993), so that very bright or very faint objects do not dominate the costs of their tracks");
+    BoundedNumberParameter objectBias = new BoundedNumberParameter("Object Reward Bias", 4, 0, null, null).setHint("LINEAR object reward: reward of a kept object independent of its log-odds (the reward is Object Reward Weight × log-odds + this value); set by structured learning of the costs" + UNIT);
     ConditionalParameter<ILPCosts.ObjectReward> objectRewardCond = new ConditionalParameter<>(objectReward)
             .setActionParameters(ILPCosts.ObjectReward.QUALITY, selectionReward, qualityWeight)
             .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight, maxLogOdds)
-            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight);
+            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight)
+            .setActionParameters(ILPCosts.ObjectReward.LINEAR, qualitySlope, contextBonus, logOddsWeight, objectBias, maxLogOdds);
     ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, objectRewardCond);
     BoundedNumberParameter linkProbabilityWeight = new BoundedNumberParameter("Link Probability Weight", 3, 0, 0, null).setHint("Only used when the tracker gives calibrated link probabilities (e.g. a link probability model): each link costs this weight × (-log P(link)), in addition to its distance cost. 0: not used" + UNIT);
+    BoundedNumberParameter linkBias = new BoundedNumberParameter("Link Cost Bias", 4, 0, null, null).setHint("Log-odds link cost (see <em>Link Cost as Log-Odds</em>): constant cost added to each link; set by structured learning of the costs" + UNIT);
     BooleanParameter linkCostLogOdds = new BooleanParameter("Link Cost as Log-Odds", false).setHint("Form of the cost of the link probabilities (see <em>Link Probability Weight</em>). Not set: weight × (-log P). Set: weight × (-log-odds of P), clipped to ± the maximal log-odds: a likely link has a negative cost, on the same scale as the log-odds object reward. In this form the link probability can replace the distance cost, the gap cost and the gap distance penalty (set them to 0)");
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
     // track length
@@ -164,6 +167,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         probabilityWeight.setValue(c.probabilityWeight);
         linkProbabilityWeight.setValue(c.linkProbabilityWeight);
         linkCostLogOdds.setSelected(c.linkCostLogOdds);
+        linkBias.setValue(c.linkBias);
+        objectBias.setValue(c.objectBias);
         minTrackLength.setValue(c.minTrackLength);
         maxTrackLength.setValue(c.maxTrackLength);
         lengthWeight.setValue(c.trackLengthWeight);
@@ -241,6 +246,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.probabilityWeight = probabilityWeight.getDoubleValue();
         c.linkProbabilityWeight = linkProbabilityWeight.getDoubleValue();
         c.linkCostLogOdds = linkCostLogOdds.getSelected();
+        c.linkBias = linkBias.getDoubleValue();
+        c.objectBias = objectBias.getDoubleValue();
         c.minTrackLength = minTrackLength.getIntValue();
         c.maxTrackLength = maxTrackLength.getIntValue();
         c.trackLength = getTrackLengthDistribution();
@@ -470,7 +477,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, linkProbabilityWeight, linkCostLogOdds, trackLengthParameters, trackQualityParameters, secondaryCond, solverParameters};
+        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, linkProbabilityWeight, linkCostLogOdds, linkBias, trackLengthParameters, trackQualityParameters, secondaryCond, solverParameters};
     }
 
     public ILPLinker setNumThreads(int numThreads) {

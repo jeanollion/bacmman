@@ -103,7 +103,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
             double p = problem.getLinkProbability(graph.nodes.get(e.source), graph.nodes.get(e.target));
             if (!Double.isNaN(p)) {
                 double pc = Math.min(1 - costs.minProbability, Math.max(costs.minProbability, p));
-                if (costs.linkCostLogOdds) linkCost = -costs.linkProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, Math.log(pc / (1 - pc))));
+                if (costs.linkCostLogOdds) linkCost = -costs.linkProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, Math.log(pc / (1 - pc)))) + costs.linkBias;
                 else linkCost = -costs.linkProbabilityWeight * Math.log(pc);
             }
         }
@@ -148,6 +148,9 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
             double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.qualitySlope * (problem.getQuality(graph.nodes.get(v)) - problem.getQualityThreshold());
             if (Double.isNaN(logOdds)) logOdds = Double.NEGATIVE_INFINITY; // undefined quality: least likely
             if (betweenHighQuality != null && betweenHighQuality[v]) logOdds += costs.contextBonus;
+            if (ILPCosts.ObjectReward.LINEAR.equals(costs.objectReward)) {
+                return -(costs.objectProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, logOdds)) + costs.objectBias);
+            }
             if (ILPCosts.ObjectReward.LOG_ODDS.equals(costs.objectReward)) {
                 double l = logOdds + Math.log(costs.missedObjectCostRatio);
                 return -costs.objectProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, l));
@@ -284,6 +287,16 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      * @param workers number of threads for this component
      */
     abstract void solveComponent(int[] nodes, int workers);
+
+    /**
+     * Adds costs to objects and links before {@link #solve()}, e.g. the opposite of the errors for loss-augmented inference (structured learning)
+     * @param node added to the cost of each object (graph index), null: none
+     * @param edge added to the cost of each link (graph index), null: none
+     */
+    public void addCostOffsets(double[] node, double[] edge) {
+        if (node != null) for (int v = 0; v < nodeCost.length; ++v) nodeCost[v] += node[v];
+        if (edge != null) for (int e = 0; e < edgeCost.length; ++e) edgeCost[e] += edge[e];
+    }
 
     public boolean isNodeSelected(int v) {
         return selectedNodes[v];
