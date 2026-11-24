@@ -233,7 +233,7 @@ public class ParameterTuningPanel {
         frameAction.setToolTipText("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")");
         windowSize.setToolTipText("Number of frames processed (and written) at once");
         contextFrames.setToolTipText("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>");
-        nextFrames.setToolTipText("<html>Segments and / or tracks, in the background and by windows of frames, the frames that follow:<ul><li>the displayed frame of the active hyperstack</li><li>the last selected object of the active kymograph</li></ul>until the end of the parent track (frames containing curated objects are not modified).<br>Shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + " (stop: " + shortcut(bacmman.ui.Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, "alt + G") + ")</html>");
+        nextFrames.setToolTipText("<html>Segments and / or tracks, in the background and by windows of frames, the frames that follow:<ul><li>the displayed frame of the active hyperstack</li><li>the last selected object of the active kymograph</li></ul>until the end of the parent track. Frames containing curated objects, and frames edited during the processing, are not modified;<br>a window is computed again if objects of its frames are edited during its computation. Track post-filters are applied one window later (tracks continue in the next window).<br>Pre-filtered images are computed once (on the whole parent track if a track pre-filter requires it) and cached until stopped.<br>Shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + " (stop: " + shortcut(bacmman.ui.Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, "alt + G") + ")</html>");
         stopFrames.setToolTipText("Stops the background processing of the next frames (frames already written are kept)");
         nextFrames.addActionListener(e -> processNextFrames());
         stopFrames.addActionListener(e -> stopNextFrames());
@@ -1505,7 +1505,7 @@ public class ParameterTuningPanel {
             trackCuratedSelections();
             if (curationListener == null) {
                 curationListener = (selection, change, position, objects) -> {
-                    if (nextFramesProcessing != null && nextFramesProcessing.isProcessingThread()) return; // written by the background processing
+                    if (nextFramesProcessing != null && nextFramesProcessing.isOwnWrite()) return; // written by the background processing
                     if (selection == null || !curatedSelectionNames().contains(selection.getName())) return;
                     SwingUtilities.invokeLater(restartTimer::restart);
                 };
@@ -1564,7 +1564,7 @@ public class ParameterTuningPanel {
         if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
         refreshParameters();
         log("HITL: best configuration of the " + p.stage + " stage (score " + format(p.bestScore) + ") copied to the processing chain" + (unresolved.isEmpty() ? "" : "; not set: " + unresolved));
-        if (nextFramesProcessing != null && nextFramesProcessing.isRunning() || nextFramesProcessing != null && nextFramesProcessing.finished) nextFramesProcessing.configurationChanged();
+        if (nextFramesProcessing != null && nextFramesProcessing.isRunning() || nextFramesProcessing != null && nextFramesProcessing.isFinished()) nextFramesProcessing.configurationChanged();
     }
 
     /** values by name (e.g. progress of a remote run) → values by path of the optimized parameters of the table */
