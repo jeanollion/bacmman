@@ -60,8 +60,8 @@ public class ParameterTuningPanel {
     final JTable parameterTable = new JTable(parameterModel) {
         @Override
         public javax.swing.table.TableCellEditor getCellEditor(int row, int column) {
-            if (column == 3 && row < parameterModel.rows.size()) {
-                ParameterSpec s = parameterModel.rows.get(row).spec;
+            if (column == 3 && parameterModel.res(row) != null) {
+                ParameterSpec s = parameterModel.res(row).spec;
                 ProcessingChain pc = chain();
                 if (pc != null && s.isActive(pc) && s.isChoice(pc)) return new DefaultCellEditor(new JComboBox<>(s.getChoices(pc).toArray(new String[0]))); // value among the selected choices
             }
@@ -71,8 +71,8 @@ public class ParameterTuningPanel {
         @Override
         public String getToolTipText(java.awt.event.MouseEvent e) {
             int row = rowAtPoint(e.getPoint());
-            if (row < 0 || row >= parameterModel.rows.size()) return null;
-            return parameterHint(parameterModel.rows.get(row));
+            if (parameterModel.res(row) == null) return row >= 0 && row < parameterModel.items.size() ? "<html>Plugin " + parameterModel.items.get(row) + "</html>" : null;
+            return parameterHint(parameterModel.res(row));
         }
     };
     final JLabel staleLabel = new JLabel();
@@ -83,7 +83,6 @@ public class ParameterTuningPanel {
     final JButton run = new JButton("Run"), pause = new JButton("Pause"), cancel = new JButton("Cancel");
     final JLabel status = new JLabel("idle");
     final ScorePlot plot = new ScorePlot();
-    final JTextArea log = new JTextArea(8, 40);
     OptimizationJob job;
     Future<OptimizationRun> future;
     SshOptimizationExecutor.RemoteRun remoteRun;
@@ -91,7 +90,6 @@ public class ParameterTuningPanel {
     // library
     final DefaultListModel<OptimizationRun> runModel = new DefaultListModel<>();
     final JList<OptimizationRun> runList = new JList<>(runModel);
-    final JTextArea runDetails = new JTextArea(6, 40);
 
     public ParameterTuningPanel() {
         JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
@@ -134,7 +132,7 @@ public class ParameterTuningPanel {
         resetEntry.addActionListener(e -> {
             ProcessingChain pc = chain();
             if (pc == null) return;
-            for (int r : parameterTable.getSelectedRows()) pc.getOptimizationSettings().removeEntry(parameterModel.rows.get(r).spec.getPath());
+            for (int r : parameterTable.getSelectedRows()) if (parameterModel.res(r) != null) pc.getOptimizationSettings().removeEntry(parameterModel.res(r).spec.getPath());
             refreshParameters();
         });
         paramButtons.add(prune);
@@ -183,7 +181,6 @@ public class ParameterTuningPanel {
         pause.setToolTipText("Pauses / resumes the optimization after the current evaluation");
         cancel.setToolTipText("Stops the optimization after the current evaluation: the best values evaluated so far are kept and stored in the library");
         plot.setToolTipText("Score of each evaluation (dots) and best score of the current stage (line); lower is better");
-        log.setToolTipText("Log of the optimization");
         run.addActionListener(e -> startRun());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
@@ -194,27 +191,22 @@ public class ParameterTuningPanel {
         runButtons.add(cancel);
         runButtons.add(status);
         runPanel.add(runButtons, BorderLayout.NORTH);
-        plot.setPreferredSize(new Dimension(400, 160));
-        log.setEditable(false);
-        JSplitPane plotLog = new JSplitPane(JSplitPane.VERTICAL_SPLIT, plot, new JScrollPane(log));
-        plotLog.setResizeWeight(0.5);
-        runPanel.add(plotLog, BorderLayout.CENTER);
+        plot.setPreferredSize(new Dimension(400, 220));
+        runPanel.add(plot, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
         runList.setCellRenderer(new DefaultListCellRenderer() {
             @Override
             public Component getListCellRendererComponent(JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
-                return super.getListCellRendererComponent(list, describe((OptimizationRun) value), index, isSelected, cellHasFocus);
+                Component c = super.getListCellRendererComponent(list, describe((OptimizationRun) value), index, isSelected, cellHasFocus);
+                ((JComponent) c).setToolTipText(details((OptimizationRun) value)); // details of the run as tooltip
+                return c;
             }
         });
-        runList.addListSelectionListener(e -> showRunDetails());
-        runDetails.setEditable(false);
-        JSplitPane libSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(runList), new JScrollPane(runDetails));
-        libSplit.setResizeWeight(0.5);
-        lib.add(libSplit, BorderLayout.CENTER);
+
+        lib.add(new JScrollPane(runList), BorderLayout.CENTER);
         JPanel libButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton apply = new JButton("Apply"), revert = new JButton("Revert"), applyBlock = new JButton("Apply whole block"), attach = new JButton("Attach"), delete = new JButton("Delete"), refresh = new JButton("Refresh");
         runList.setToolTipText("Runs of this object class in the library of the dataset (Optimization folder): status, host, scores on the optimization (train) and evaluation (test) data, initial → optimized");
-        runDetails.setToolTipText("Details of the selected run: optimized values (initial → optimized), quality calibration, metrics");
         delete.setToolTipText("Deletes the selected run from the library (cannot be undone)");
         refresh.setToolTipText("Reads the library again");
         apply.setToolTipText("Sets the optimized values (only the optimized parameters) and the quality calibration to the processing chain");
@@ -428,10 +420,19 @@ public class ParameterTuningPanel {
 
     void refreshParameters() {
         ProcessingChain pc = chain();
-        parameterModel.rows.clear();
+        parameterModel.items.clear();
         if (pc != null && pc.isOnePluginSet()) {
             try {
-                parameterModel.rows.addAll(pc.getOptimizationSettings().resolve(pc));
+                List<String> header = null;
+                for (OptimizationSettings.Resolved r : pc.getOptimizationSettings().resolve(pc)) { // a header row for each plugin, then its parameters with short names
+                    List<String> pp = pluginPath(pc, r);
+                    if (!pp.equals(header)) {
+                        header = pp;
+                        parameterModel.items.add(pluginLabel(pc, pp));
+                    }
+                    parameterModel.items.add(r);
+                    parameterModel.prefix.put(r, pp.size());
+                }
             } catch (RuntimeException e) {
                 logger.error("Could not resolve optimization parameters", e);
             }
@@ -442,13 +443,50 @@ public class ParameterTuningPanel {
         parameterModel.fireTableDataChanged();
     }
 
+    /**
+     * @return path of the plugin parameter that contains the parameter of {@param r} (closest enclosing plugin)
+     */
+    static List<String> pluginPath(ProcessingChain pc, OptimizationSettings.Resolved r) {
+        if (r.hint != null) return r.hint.pluginPath;
+        List<String> path = r.spec.getPath();
+        for (int i = path.size() - 1; i > 0; --i) {
+            Parameter p = new ParameterSpec(path.subList(0, i)).get(pc);
+            if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet()) return new ArrayList<>(path.subList(0, i));
+        }
+        return Collections.emptyList();
+    }
+
+    static String pluginLabel(ProcessingChain pc, List<String> pluginPath) {
+        Parameter p = pluginPath.isEmpty() ? pc : new ParameterSpec(pluginPath).get(pc);
+        String plugin = p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet() ? ((PluginParameter<?>) p).getPluginName() : "";
+        return (pluginPath.isEmpty() ? "" : String.join(" › ", pluginPath) + ": ") + plugin;
+    }
+
     class ParameterTableModel extends AbstractTableModel {
-        final List<OptimizationSettings.Resolved> rows = new ArrayList<>();
+        /** rows: plugin header (String) or parameter */
+        final List<Object> items = new ArrayList<>();
+        final Map<OptimizationSettings.Resolved, Integer> prefix = new IdentityHashMap<>();
+        final List<OptimizationSettings.Resolved> rows = new AbstractList<OptimizationSettings.Resolved>() { // parameter rows only
+            @Override
+            public OptimizationSettings.Resolved get(int index) {
+                return items.stream().filter(o -> o instanceof OptimizationSettings.Resolved).map(o -> (OptimizationSettings.Resolved) o).skip(index).findFirst().orElseThrow(IndexOutOfBoundsException::new);
+            }
+
+            @Override
+            public int size() {
+                return (int) items.stream().filter(o -> o instanceof OptimizationSettings.Resolved).count();
+            }
+        };
+
+        /** @return the parameter of table row {@param r}, null for a header row */
+        OptimizationSettings.Resolved res(int r) {
+            return r >= 0 && r < items.size() && items.get(r) instanceof OptimizationSettings.Resolved ? (OptimizationSettings.Resolved) items.get(r) : null;
+        }
         final String[] columns = {"Opt.", "Parameter", "Stage", "Value", "Min", "Max", "Log", "Choices / Relation"};
 
         @Override
         public int getRowCount() {
-            return rows.size();
+            return items.size();
         }
 
         @Override
@@ -468,7 +506,8 @@ public class ParameterTuningPanel {
 
         @Override
         public boolean isCellEditable(int r, int c) {
-            ParameterSpec s = rows.get(r).spec;
+            if (res(r) == null) return false;
+            ParameterSpec s = res(r).spec;
             if (s.isDerived()) return false;
             boolean num = s.isActive(chain()) && !s.isChoice(chain());
             boolean active = s.isActive(chain());
@@ -477,14 +516,18 @@ public class ParameterTuningPanel {
 
         @Override
         public Object getValueAt(int r, int c) {
-            OptimizationSettings.Resolved res = rows.get(r);
+            OptimizationSettings.Resolved res = res(r);
+            if (res == null) return c == 1 ? "<html><b>" + items.get(r) + "</b></html>" : (c == 0 || c == 6 ? null : "");
             ParameterSpec s = res.spec;
             ProcessingChain pc = chain();
             switch (c) {
                 case 0:
                     return s.isOptimized();
-                case 1:
-                    return String.join(" / ", s.getPath());
+                case 1: {
+                    List<String> path = s.getPath();
+                    int k = Math.min(prefix.getOrDefault(res, 0), path.size() - 1);
+                    return "    " + String.join(" › ", path.subList(k, path.size()));
+                }
                 case 2:
                     return res.stage.name().toLowerCase();
                 case 3:
@@ -506,8 +549,8 @@ public class ParameterTuningPanel {
         @Override
         public void setValueAt(Object value, int r, int c) {
             ProcessingChain pc = chain();
-            if (pc == null) return;
-            ParameterSpec s = rows.get(r).spec;
+            if (pc == null || res(r) == null) return;
+            ParameterSpec s = res(r).spec;
             OptimizationSettings settings = pc.getOptimizationSettings();
             try {
                 switch (c) {
@@ -546,8 +589,8 @@ public class ParameterTuningPanel {
      */
     void editChoices(int row) {
         ProcessingChain pc = chain();
-        if (pc == null || row >= parameterModel.rows.size()) return;
-        ParameterSpec s = parameterModel.rows.get(row).spec;
+        if (pc == null || parameterModel.res(row) == null) return;
+        ParameterSpec s = parameterModel.res(row).spec;
         if (!s.isActive(pc) || !s.isChoice(pc)) return;
         AbstractChoiceParameter<?, ?> cp = s.resolveChoice(pc);
         List<String> current = s.getChoices(pc);
@@ -939,7 +982,6 @@ public class ParameterTuningPanel {
         }
         storeSettings();
         plot.clear();
-        log.setText("");
         job = new OptimizationJob(db, oc, new ArrayList<>(setModel.sets), null)
                 .setCachePreFilteredImages(cache.getSelected())
                 .setLogger(s -> SwingUtilities.invokeLater(() -> log(s)))
@@ -1014,8 +1056,7 @@ public class ParameterTuningPanel {
     }
 
     void log(String s) {
-        log.append(s + "\n");
-        log.setCaretPosition(log.getDocument().getLength());
+        Core.userLog("[Parameter Tuning] " + s); // main log of bacmman
     }
 
     // ---------- library ----------
@@ -1068,23 +1109,18 @@ public class ParameterTuningPanel {
         return sb.toString();
     }
 
-    void showRunDetails() {
-        OptimizationRun r = runList.getSelectedValue();
-        if (r == null) {
-            runDetails.setText("");
-            return;
-        }
-        StringBuilder sb = new StringBuilder();
+    static String details(OptimizationRun r) {
+        if (r == null) return null;
+        StringBuilder sb = new StringBuilder("<html>");
         SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm");
-        sb.append(r.name).append(" — ").append(r.status).append(r.message == null ? "" : " (" + r.message + ")").append("\n");
-        if (r.started > 0) sb.append("started ").append(f.format(new Date(r.started))).append(r.finished > 0 ? ", finished " + f.format(new Date(r.finished)) : "").append(", ").append(r.evaluations).append(" evaluations\n");
-        if (r.remoteHost != null) sb.append("host ").append(r.remoteHost).append(": ").append(r.remoteRunDir).append(" (pid ").append(r.remotePid).append(")\n");
-        sb.append("curated data: ").append(r.curatedSets.stream().map(Object::toString).collect(Collectors.joining("; "))).append("\n");
-        r.optimizedValues.forEach((p, v) -> sb.append("  ").append(String.join(" / ", p)).append(": ").append(r.initialValues.getOrDefault(p, "?")).append(" → ").append(v).append("\n"));
-        if (r.calibrationQ50 != null) sb.append("quality calibration: q50=").append(format(r.calibrationQ50)).append(" slope=").append(format(r.calibrationSlope)).append("\n");
-        r.metrics.forEach((k, m) -> sb.append(k).append(": ").append(m.entrySet().stream().map(e -> e.getKey() + "=" + format(e.getValue())).collect(Collectors.joining(", "))).append("\n"));
-        runDetails.setText(sb.toString());
-        runDetails.setCaretPosition(0);
+        sb.append("<b>").append(r.name).append("</b> — ").append(r.status).append(r.message == null ? "" : " (" + r.message + ")").append("<br>");
+        if (r.started > 0) sb.append("started ").append(f.format(new Date(r.started))).append(r.finished > 0 ? ", finished " + f.format(new Date(r.finished)) : "").append(", ").append(r.evaluations).append(" evaluations<br>");
+        if (r.remoteHost != null) sb.append("host ").append(r.remoteHost).append(": ").append(r.remoteRunDir).append(" (pid ").append(r.remotePid).append(")<br>");
+        sb.append("curated data: ").append(r.curatedSets.stream().map(Object::toString).collect(Collectors.joining("; "))).append("<br>");
+        r.optimizedValues.forEach((p, v) -> sb.append("&nbsp;&nbsp;").append(String.join(" › ", p)).append(": ").append(r.initialValues.getOrDefault(p, "?")).append(" → ").append(v).append("<br>"));
+        if (r.calibrationQ50 != null) sb.append("quality calibration: q50=").append(format(r.calibrationQ50)).append(" slope=").append(format(r.calibrationSlope)).append("<br>");
+        r.metrics.forEach((k, m) -> sb.append(k).append(": ").append(m.entrySet().stream().map(e -> e.getKey() + "=" + format(e.getValue())).collect(Collectors.joining(", "))).append("<br>"));
+        return sb.append("</html>").toString();
     }
 
     void applyRun(boolean revert, boolean wholeBlock) {
@@ -1121,7 +1157,6 @@ public class ParameterTuningPanel {
             return;
         }
         plot.clear();
-        log.setText("");
         remoteRun = SshOptimizationExecutor.attach(r, library(), p -> SwingUtilities.invokeLater(() -> {
             plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
             status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
@@ -1368,57 +1403,53 @@ public class ParameterTuningPanel {
     }
 
     /**
-     * Plot of the score and best score of each evaluation
+     * Plot of the score of each evaluation (points) and of the best score of each stage (lines), JFreeChart
      */
     static class ScorePlot extends JPanel {
-        final List<double[]> points = new ArrayList<>(); // evaluation, score, best
-        final List<String> stages = new ArrayList<>();
+        final org.jfree.data.xy.XYSeriesCollection data = new org.jfree.data.xy.XYSeriesCollection();
+        final org.jfree.data.xy.XYSeries scores = new org.jfree.data.xy.XYSeries("score", false, true);
+        final Map<String, org.jfree.data.xy.XYSeries> best = new LinkedHashMap<>();
+        final org.jfree.chart.renderer.xy.XYLineAndShapeRenderer renderer = new org.jfree.chart.renderer.xy.XYLineAndShapeRenderer();
+
+        ScorePlot() {
+            super(new BorderLayout());
+            data.addSeries(scores);
+            org.jfree.chart.JFreeChart chart = org.jfree.chart.ChartFactory.createXYLineChart(null, "evaluation", "score (lower is better)", data, org.jfree.chart.plot.PlotOrientation.VERTICAL, true, true, false);
+            org.jfree.chart.plot.XYPlot p = chart.getXYPlot();
+            renderer.setSeriesLinesVisible(0, false);
+            renderer.setSeriesShapesVisible(0, true);
+            renderer.setSeriesShape(0, new java.awt.geom.Ellipse2D.Double(-2, -2, 4, 4));
+            renderer.setSeriesPaint(0, new Color(120, 120, 200));
+            p.setRenderer(renderer);
+            p.setBackgroundPaint(Color.white);
+            p.setDomainGridlinePaint(Color.lightGray);
+            p.setRangeGridlinePaint(Color.lightGray);
+            ((org.jfree.chart.axis.NumberAxis) p.getRangeAxis()).setAutoRangeIncludesZero(false);
+            ((org.jfree.chart.axis.NumberAxis) p.getDomainAxis()).setStandardTickUnits(org.jfree.chart.axis.NumberAxis.createIntegerTickUnits());
+            org.jfree.chart.ChartPanel cp = new org.jfree.chart.ChartPanel(chart);
+            cp.setMouseWheelEnabled(true);
+            add(cp, BorderLayout.CENTER);
+        }
 
         void clear() {
-            points.clear();
-            stages.clear();
-            repaint();
+            scores.clear();
+            best.values().forEach(data::removeSeries);
+            best.clear();
         }
 
-        void add(int evaluation, double score, double best, String stage) {
-            points.add(new double[]{evaluation, score, best});
-            stages.add(stage);
-            repaint();
-        }
-
-        @Override
-        protected void paintComponent(Graphics g0) {
-            super.paintComponent(g0);
-            Graphics2D g = (Graphics2D) g0;
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            int w = getWidth(), h = getHeight(), m = 30;
-            g.setColor(Color.gray);
-            g.drawRect(m, 5, w - m - 5, h - m - 5);
-            if (points.isEmpty()) {
-                g.drawString("score vs evaluation", m + 10, 25);
-                return;
-            }
-            double xmin = points.get(0)[0], xmax = Math.max(xmin + 1, points.get(points.size() - 1)[0]);
-            double ymin = points.stream().filter(p -> Double.isFinite(p[1])).mapToDouble(p -> Math.min(p[1], p[2])).min().orElse(0), ymax = points.stream().filter(p -> Double.isFinite(p[1])).mapToDouble(p -> p[1]).max().orElse(1);
-            if (!(ymax > ymin)) ymax = ymin + 1;
-            final double fymin = ymin, fymax = ymax;
-            java.util.function.DoubleUnaryOperator X = x -> m + (x - xmin) / (xmax - xmin) * (w - m - 10);
-            java.util.function.DoubleUnaryOperator Y = y -> 5 + (1 - (y - fymin) / (fymax - fymin)) * (h - m - 10);
-            g.setColor(new Color(150, 150, 220));
-            for (double[] p : points) if (Double.isFinite(p[1])) g.fillOval((int) X.applyAsDouble(p[0]) - 2, (int) Y.applyAsDouble(p[1]) - 2, 4, 4);
-            g.setColor(new Color(200, 60, 40));
-            g.setStroke(new BasicStroke(2f));
-            for (int i = 1; i < points.size(); ++i) {
-                double[] a = points.get(i - 1), b = points.get(i);
-                if (!Double.isFinite(a[2]) || !Double.isFinite(b[2])) continue;
-                if (!stages.get(i).equals(stages.get(i - 1))) continue; // best score is per stage
-                g.drawLine((int) X.applyAsDouble(a[0]), (int) Y.applyAsDouble(a[2]), (int) X.applyAsDouble(b[0]), (int) Y.applyAsDouble(b[2]));
-            }
-            g.setColor(Color.darkGray);
-            g.drawString(format(ymax), 2, 15);
-            g.drawString(format(ymin), 2, h - m);
-            g.drawString(Integer.toString((int) xmax), w - 40, h - 10);
-            g.drawString("score (dots), best of stage (line): " + stages.get(stages.size() - 1), m + 10, h - 10);
+        void add(int evaluation, double score, double bestScore, String stage) {
+            if (Double.isFinite(score)) scores.add(evaluation, score);
+            if (!Double.isFinite(bestScore)) return;
+            org.jfree.data.xy.XYSeries b = best.computeIfAbsent(stage, st -> {
+                org.jfree.data.xy.XYSeries ns = new org.jfree.data.xy.XYSeries("best: " + st, false, true);
+                data.addSeries(ns);
+                int i = data.getSeriesCount() - 1;
+                renderer.setSeriesShapesVisible(i, false);
+                renderer.setSeriesLinesVisible(i, true);
+                renderer.setSeriesStroke(i, new BasicStroke(2f));
+                return ns;
+            });
+            b.add(evaluation, bestScore);
         }
     }
 }
