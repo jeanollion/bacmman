@@ -12,6 +12,7 @@ import bacmman.processing.linking.ilp.ILPCosts;
 import bacmman.processing.linking.ilp.AbstractLinkingSolver;
 import bacmman.processing.linking.ilp.ColumnGenerationSolver;
 import bacmman.processing.linking.ilp.ILPSolver;
+import bacmman.processing.linking.ilp.Tiling;
 import bacmman.processing.matching.ObjectGraph;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -137,7 +138,19 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     BoundedNumberParameter continuationBonus = new BoundedNumberParameter("Continuation Bonus", 3, 0, 0, null).setHint("Reward of each link of an object whose quality is below the quality threshold (low-quality and secondary objects): such objects that continue a track are more likely true than isolated ones, in particular at the extremities of tracks, where keeping an object does not save a track start or end" + UNIT);
     BoundedNumberParameter maxExtension = new BoundedNumberParameter("Max. Extension", 0, 3, 0, null).setHint("Maximal number of frames by which a track is extended at its start and at its end by objects that were not kept (secondary objects and discarded objects), between successive frames within the maximal distance. Conflicts (an object that can extend several tracks) are solved by the shortest link. 0: no extension (gaps are still filled)");
     ConditionalParameter<SECONDARY> secondaryCond = new ConditionalParameter<>(secondaryObjects).setActionParameters(SECONDARY.CONTINUATION, continuationBonus).setActionParameters(SECONDARY.POST_STEP, maxExtension);
-    GroupParameter solverParameters = new GroupParameter("Solver", methodCond, timeLimit, relativeGap).setHint("Parameters of the integer programming solver (OR-Tools CP-SAT)");
+    // tiling
+    EnumChoiceParameter<Tiling.MODE> tilingMode = new EnumChoiceParameter<>("Tiling", Tiling.MODE.values(), Tiling.MODE.NONE).setHint("Optional decomposition of very large groups of connected objects into spatio-temporal tiles, solved one after the other (tiles that do not interact in parallel). Each tile is solved with a margin around it, in which the decisions of the tiles already solved are fixed; only the decisions in the core of the tile are kept. Not globally optimal: differences with the whole-problem solution occur near the borders of the tiles. Use it when a group is too large (memory, time), e.g. dense movies with many frames and a large linking distance. Requires object positions for spatial tiles (otherwise only time is cut)<ul><li>NONE: each connected group is solved as a whole (exact)</li><li>AUTOMATIC: groups with more candidate links than the target are tiled; margins are derived from the longest candidate link and the track-level terms; the axis (space or time) with the lowest overhead is cut until tiles are below the target</li><li>MANUAL: tile sizes and margins are given</li></ul>");
+    BoundedNumberParameter tilingTarget = new BoundedNumberParameter("Target Links", 0, 0, 0, null).setHint("Target number of candidate links per tile (core and margin), for one candidate link per object; it is divided by the number of candidate links per object. 0: default (" + Tiling.DEFAULT_TARGET_LINKS + ")");
+    BoundedNumberParameter tilingMarginFactor = new BoundedNumberParameter("Margin Factor", 1, 2, 1, null).setHint("Spatial margin = this factor × longest candidate link; temporal margin = this factor × longest frame difference of a link (at least the typical track length with track-length terms)");
+    BooleanParameter tilingSelfCheck = new BooleanParameter("Self-Check", false).setHint("Solves one tile with a doubled margin and compares its core decisions; if they differ, margins are enlarged (at most twice)");
+    BoundedNumberParameter tileSize = new BoundedNumberParameter("Tile Size", 1, 0, 0, null).setHint("Spatial size of the core of a tile (position units, e.g. pixels). 0: no spatial cut");
+    BoundedNumberParameter tileFrames = new BoundedNumberParameter("Tile Frames", 0, 0, 0, null).setHint("Number of frames of the core of a tile. 0: no temporal cut");
+    BoundedNumberParameter spatialMargin = new BoundedNumberParameter("Spatial Margin", 1, 0, 0, null).setHint("Spatial margin around the core of a tile (position units). 0: automatic (margin factor × longest candidate link). It is at least the longest candidate link");
+    BoundedNumberParameter temporalMargin = new BoundedNumberParameter("Temporal Margin", 0, 0, 0, null).setHint("Temporal margin around the core of a tile (frames). 0: automatic. It is at least the longest frame difference of a link");
+    ConditionalParameter<Tiling.MODE> tilingCond = new ConditionalParameter<>(tilingMode)
+            .setActionParameters(Tiling.MODE.AUTOMATIC, tilingTarget, tilingMarginFactor, tilingSelfCheck)
+            .setActionParameters(Tiling.MODE.MANUAL, tileSize, tileFrames, spatialMargin, temporalMargin, tilingMarginFactor);
+    GroupParameter solverParameters = new GroupParameter("Solver", methodCond, timeLimit, relativeGap, tilingCond).setHint("Parameters of the integer programming solver (OR-Tools CP-SAT)");
     int numThreads = 1;
 
     public ILPLinker() {}
@@ -224,6 +237,31 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         return this;
     }
 
+    public Tiling getTiling() {
+        Tiling t = new Tiling();
+        t.mode = tilingMode.getSelectedEnum();
+        t.targetLinks = tilingTarget.getLongValue();
+        t.marginFactor = tilingMarginFactor.getDoubleValue();
+        t.selfCheck = tilingSelfCheck.getSelected();
+        t.tileSize = tileSize.getDoubleValue();
+        t.tileFrames = tileFrames.getIntValue();
+        t.spatialMargin = spatialMargin.getDoubleValue() > 0 ? spatialMargin.getDoubleValue() : Double.NaN;
+        t.temporalMargin = temporalMargin.getIntValue() > 0 ? temporalMargin.getIntValue() : -1;
+        return t;
+    }
+
+    public ILPLinker setTiling(Tiling t) {
+        tilingMode.setSelectedEnum(t.mode);
+        tilingTarget.setValue(t.targetLinks);
+        tilingMarginFactor.setValue(t.marginFactor);
+        tilingSelfCheck.setSelected(t.selfCheck);
+        tileSize.setValue(t.tileSize);
+        tileFrames.setValue(t.tileFrames);
+        spatialMargin.setValue(Double.isNaN(t.spatialMargin) ? 0 : t.spatialMargin);
+        temporalMargin.setValue(Math.max(0, t.temporalMargin));
+        return this;
+    }
+
     public ILPCosts getCosts() {
         ILPCosts c = new ILPCosts();
         c.distanceWeight = distanceWeight.getDoubleValue();
@@ -301,6 +339,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         solver.setNumThreads(numThreads)
                 .setTimeLimit(timeLimit.getDoubleValue())
                 .setRelativeGapLimit(relativeGap.getDoubleValue());
+        if (!Tiling.MODE.NONE.equals(tilingMode.getSelectedEnum())) solver.setTiling(getTiling());
         solver.solve();
         ObjectGraph<S> result = new ObjectGraph<>(problem.getMapper(), true);
         for (int e = 0; e < graph.edges.size(); ++e) {

@@ -101,14 +101,59 @@ public class CandidateGraph<S extends GraphObject<S>> {
                 edges.add(new Edge(si, ti, d, Double.isFinite(d2) ? d2 : Math.pow(problem.getMaxDistanceGap(), 2), true));
             }
         }
-        int[] inCount = new int[nodes.size()], outCount = new int[nodes.size()];
+        int[][][] adj = adjacency(nodes.size(), edges);
+        in = adj[0];
+        out = adj[1];
+    }
+
+    /**
+     * Sub-graph (see {@link #subGraph})
+     */
+    private CandidateGraph(LinkingProblem<S> problem, List<S> nodes, List<Edge> edges) {
+        this.problem = problem;
+        this.nodes = nodes;
+        this.edges = edges;
+        index = new HashMap<>(nodes.size() * 2);
+        for (int i = 0; i < nodes.size(); ++i) index.put(nodes.get(i), i);
+        int[][][] adj = adjacency(nodes.size(), edges);
+        in = adj[0];
+        out = adj[1];
+    }
+
+    /**
+     * Sub-graph with a subset of the nodes and edges of this graph, e.g. a tile of a decomposition. Node {@code i} of the sub-graph is node {@code nodeIdx[i]} of this graph, edge {@code j} is edge {@code edgeIdx[j]}
+     * @param nodeIdx node indices in this graph
+     * @param edgeIdx edge indices in this graph; both ends must be in {@param nodeIdx}
+     * @param pinned pinned flag of each edge of the sub-graph (indexed as {@param edgeIdx}); null: same as in this graph
+     */
+    public CandidateGraph<S> subGraph(int[] nodeIdx, int[] edgeIdx, boolean[] pinned) {
+        Map<Integer, Integer> local = new HashMap<>(nodeIdx.length * 2);
+        List<S> subNodes = new ArrayList<>(nodeIdx.length);
+        for (int i = 0; i < nodeIdx.length; ++i) {
+            local.put(nodeIdx[i], i);
+            subNodes.add(nodes.get(nodeIdx[i]));
+        }
+        List<Edge> subEdges = new ArrayList<>(edgeIdx.length);
+        for (int j = 0; j < edgeIdx.length; ++j) {
+            Edge e = edges.get(edgeIdx[j]);
+            Integer s = local.get(e.source), t = local.get(e.target);
+            if (s == null || t == null) throw new IllegalArgumentException("Edge " + edgeIdx[j] + " has an end outside of the sub-graph");
+            subEdges.add(new Edge(s, t, e.frameDiff, e.squareDistance, pinned == null ? e.pinned : pinned[j], e.eventOnly));
+        }
+        return new CandidateGraph<>(problem, subNodes, subEdges);
+    }
+
+    /**
+     * @return {incoming, outgoing} edge indices by node
+     */
+    private static int[][][] adjacency(int nNodes, List<Edge> edges) {
+        int[] inCount = new int[nNodes], outCount = new int[nNodes];
         for (Edge e : edges) {
             ++outCount[e.source];
             ++inCount[e.target];
         }
-        in = new int[nodes.size()][];
-        out = new int[nodes.size()][];
-        for (int i = 0; i < nodes.size(); ++i) {
+        int[][] in = new int[nNodes][], out = new int[nNodes][];
+        for (int i = 0; i < nNodes; ++i) {
             in[i] = new int[inCount[i]];
             out[i] = new int[outCount[i]];
         }
@@ -125,6 +170,7 @@ public class CandidateGraph<S extends GraphObject<S>> {
             out[ed.source][outCount[ed.source]++] = e;
             in[ed.target][inCount[ed.target]++] = e;
         }
+        return new int[][][]{in, out};
     }
 
     /**
