@@ -154,4 +154,9 @@ public class ScaleXYZParameter extends ContainerParameterImpl<ScaleXYZParameter>
         legacyInitValue = value;
         return this;
     }
+
+    /** @return the XY scale parameter (e.g. for optimization hints) */
+    public BoundedNumberParameter getScaleXYParameter() {
+        return scaleXY;
+    }
 }

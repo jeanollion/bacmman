@@ -227,6 +227,13 @@ public class DuplicateObjectDAO<sourceID, ID> implements ObjectDAO<ID> {
         }
         return this.roots;
     }
+    /**
+     * @return source object of the duplicated object {@param duplicate}, null if it is not a duplicate (e.g. created after duplication)
+     */
+    public SegmentedObject getSource(SegmentedObject duplicate) {
+        return newIdMapSourceObject.get(duplicate.getStructureIdx()).get(duplicate.getId());
+    }
+
     protected SegmentedObject makeDuplicate(SegmentedObject s) {
         Map<sourceID, SegmentedObject> sourceMapDup = sourceIdMapDupObject.get(s.getStructureIdx());
         SegmentedObject res = sourceMapDup.get(s.getId());

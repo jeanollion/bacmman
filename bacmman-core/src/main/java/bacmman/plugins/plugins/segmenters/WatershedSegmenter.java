@@ -46,7 +46,7 @@ import java.util.Set;
  *
  * @author Jean Ollion
  */
-public class WatershedSegmenter implements Segmenter, SegmenterSplitAndMerge, ObjectSplitter, TestableProcessingPlugin {
+public class WatershedSegmenter implements Segmenter, SegmenterSplitAndMerge, ObjectSplitter, TestableProcessingPlugin, bacmman.plugins.Optimizable {
     PreFilterSequence watershedMapFilters = new PreFilterSequence("Watershed Map").add(new ImageFeature().setFeature(ImageFeature.Feature.HessianMax).setScale(2, 2)).setEmphasized(true).setHint("Filter sequence to compute the map on which the watershed will be performed");
     BooleanParameter decreasePropagation = new BooleanParameter("Decreasing propagation", false).setEmphasized(true).setHint("Whether propagation is done from local minima towards increasing intensity or from local maxima towards decreasing intensities (local extrema and propagation are performed on watershed map)");
     ScaleXYZParameter localExtremaRadius = new ScaleXYZParameter("Local Extrema Radius", 2, 2, false).setEmphasized(true);
@@ -244,5 +244,15 @@ public class WatershedSegmenter implements Segmenter, SegmenterSplitAndMerge, Ob
     @Override
     public void setSplitVerboseMode(boolean verbose) {
         smVerbose=verbose;
+    }
+
+    // optimization interface: thresholds (see hints of the thresholders) and watershed map scale (see hints of the pre-filters) are given by the plugins
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Arrays.asList(
+                bacmman.processing.optimization.OptimizationHint.of(localExtremaRadius.getScaleXYParameter()).range(1, 5),
+                bacmman.processing.optimization.OptimizationHint.of(mergeThreshold).range(0.001, 10).log(true),
+                bacmman.processing.optimization.OptimizationHint.of(foregroundSelMethod).selectedByDefault(false)
+        );
     }
 }

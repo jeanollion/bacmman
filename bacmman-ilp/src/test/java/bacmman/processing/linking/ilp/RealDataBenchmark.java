@@ -29,6 +29,7 @@ import java.util.stream.Collectors;
 /**
  * Linking of real segmented objects of a bacmman dataset (read-only), compared with the links stored in the dataset. Run with:
  * -Dilp.dataset=DIR -Dilp.objectClass=NAME [-Dilp.position=IDX|NAME (default: last)] [-Dilp.frames=FROM-TO] [-Dilp.maxDist=PIXELS (default: estimated from stored links)] [-Dilp.maxGap=0] [-Dilp.splitDist=PIXELS (default: estimated from stored divisions)] [-Dilp.split=true] [-Dilp.method=COMPACT|COLUMN_GENERATION|LAP] [-Dilp.threads=1] [-Dilp.timelimit=0] [-Dilp.lengthMean=0 -Dilp.lengthSD=0]
+ * <p>Tiling: [-Dilp.tiling=AUTOMATIC|MANUAL] [-Dilp.tilingTarget=LINKS] [-Dilp.tileSize=PIXELS -Dilp.tileFrames=FRAMES] [-Dilp.marginFactor=2] [-Dilp.selfCheck=false] [-Dilp.untiled=true (also solve without tiles and compare decisions)]</p>
  */
 public class RealDataBenchmark {
     static double[] center(SegmentedObject o) {
@@ -50,6 +51,75 @@ public class RealDataBenchmark {
     static long usedMemoryMB() {
         Runtime r = Runtime.getRuntime();
         return (r.totalMemory() - r.freeMemory()) / (1024 * 1024);
+    }
+
+    static ILPCosts costs() {
+        ILPCosts costs = new ILPCosts();
+        double lengthMean = Double.parseDouble(System.getProperty("ilp.lengthMean", "0"));
+        if (lengthMean > 0) costs.trackLength = TrackLengthDistribution.gaussian(lengthMean, Double.parseDouble(System.getProperty("ilp.lengthSD", String.valueOf(lengthMean / 4))), (int) (lengthMean * 4));
+        return costs;
+    }
+
+    /**
+     * Tiled versus untiled solution of the same candidate graph: time, memory, cost, constraint violations, agreement of decisions (objects and links selected in one of the solutions), near seams (less than one margin) and elsewhere
+     */
+    static <S extends bacmman.data_structure.GraphObject<S>> void compareTiling(LinkingProblem<S> problem, String method, int nObjects) {
+        int threads = Integer.getInteger("ilp.threads", 1);
+        Tiling tiling = new Tiling();
+        tiling.mode = Tiling.MODE.valueOf(System.getProperty("ilp.tiling"));
+        tiling.targetLinks = Long.parseLong(System.getProperty("ilp.tilingTarget", "0"));
+        tiling.tileSize = Double.parseDouble(System.getProperty("ilp.tileSize", "0"));
+        tiling.tileFrames = Integer.parseInt(System.getProperty("ilp.tileFrames", "0"));
+        tiling.marginFactor = Double.parseDouble(System.getProperty("ilp.marginFactor", "2"));
+        tiling.selfCheck = Boolean.parseBoolean(System.getProperty("ilp.selfCheck", "false"));
+        tiling.verbose = Boolean.parseBoolean(System.getProperty("ilp.tilingVerbose", "false"));
+        boolean untiled = Boolean.parseBoolean(System.getProperty("ilp.untiled", "true"));
+        long t0 = System.currentTimeMillis();
+        bacmman.processing.linking.CandidateGraph<S> g = new bacmman.processing.linking.CandidateGraph<>(problem, threads > 1);
+        long t1 = System.currentTimeMillis();
+        System.out.println(String.format("TILING candidate graph: %d objects, %d links (%.2f per object) in %dms, memory %dMB", g.nodes.size(), g.edges.size(), g.edges.size() / (double) g.nodes.size(), t1 - t0, usedMemoryMB()));
+        java.util.function.Supplier<AbstractLinkingSolver<S>> factory = () -> {
+            ILPCosts costs = costs();
+            AbstractLinkingSolver<S> s = method.equals("COLUMN_GENERATION") ? new ColumnGenerationSolver<>(g, costs) : new ILPSolver<>(g, costs);
+            s.setNumThreads(threads).setTimeLimit(Double.parseDouble(System.getProperty("ilp.timelimit", "0")));
+            return s;
+        };
+        AbstractLinkingSolver<S> tiled = factory.get().setTiling(tiling);
+        System.gc();
+        long ta = System.currentTimeMillis();
+        tiled.solve();
+        long tb = System.currentTimeMillis();
+        SolutionEvaluator<S> ev = new SolutionEvaluator<>(tiled);
+        SolutionEvaluator.Result rt = ev.evaluate(null);
+        System.out.println(String.format("TILING tiled (%s, %s): %dms, memory %dMB, tiles: %s; %s", method, tiling, tb - ta, usedMemoryMB(), tiled.tiledComponents.stream().map(ts -> Arrays.toString(ts.getGrid())).collect(Collectors.joining(" ")), rt));
+        if (!untiled) return;
+        AbstractLinkingSolver<S> whole = factory.get();
+        System.gc();
+        long tc = System.currentTimeMillis();
+        whole.solve();
+        long td = System.currentTimeMillis();
+        SolutionEvaluator.Result rw = ev.evaluate(null, whole::isNodeSelected, whole::isEdgeSelected);
+        System.out.println(String.format("TILING untiled (%s): %dms, memory %dMB; %s", method, td - tc, usedMemoryMB(), rw));
+        long decisions = 0, agree = 0, near = 0, agreeNear = 0, nodeDiff = 0, edgeDiff = 0;
+        for (int v = 0; v < g.nodes.size(); ++v) {
+            double sd = Double.POSITIVE_INFINITY;
+            for (TiledSolver<S> ts : tiled.tiledComponents) sd = Math.min(sd, ts.seamDistance(v));
+            int d = 1, a = whole.isNodeSelected(v) == tiled.isNodeSelected(v) ? 1 : 0;
+            if (a == 0) ++nodeDiff;
+            for (int e : g.outgoing(v)) {
+                if (!whole.isEdgeSelected(e) && !tiled.isEdgeSelected(e)) continue;
+                ++d;
+                if (whole.isEdgeSelected(e) == tiled.isEdgeSelected(e)) ++a;
+                else ++edgeDiff;
+            }
+            decisions += d;
+            agree += a;
+            if (sd < 1) {
+                near += d;
+                agreeNear += a;
+            }
+        }
+        System.out.println(String.format(Locale.ROOT, "TILING comparison: cost diff %.3f (%.4f%%), differing objects %d, differing links %d; agreement %.6f (%d / %d); near seams (< 1 margin): %.6f (%d decisions); elsewhere: %.6f; speed-up %.2f", rt.cost - rw.cost, 100 * (rt.cost - rw.cost) / Math.abs(rw.cost), nodeDiff, edgeDiff, agree / (double) decisions, agree, decisions, near == 0 ? 1 : agreeNear / (double) near, near, (agree - agreeNear) / (double) (decisions - near), (td - tc) / (double) (tb - ta)));
     }
 
     @Test
@@ -121,6 +191,10 @@ public class RealDataBenchmark {
                     .setSplitMergeDistance(splitDist)
                     .setCandidateSearch(pos, Math.max(splitDist, maxDist + gapPenalty * maxGap));
             String method = System.getProperty("ilp.method", "COMPACT");
+            if (System.getProperty("ilp.tiling") != null) {
+                compareTiling(problem, method, objects.size());
+                return;
+            }
             Linker linker;
             if (method.equals("LAP")) linker = new LAPLinkerPlugin();
             else {

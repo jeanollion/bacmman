@@ -67,6 +67,10 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     Map<String, List<SegmentedObject>> retrievedElements= new HashMap<>();
     MasterDAO mDAO;
     String color="Green";
+    boolean tracked = false; // see SelectionTracker
+    static final java.util.concurrent.atomic.AtomicLong STAMP = new java.util.concurrent.atomic.AtomicLong();
+    volatile long stamp = STAMP.incrementAndGet(); // order of last modification (or loading) among instances, see SelectionTracker
+    void touch() {stamp = STAMP.incrementAndGet();}
     // volatile state
     boolean displayingTracks=false;
     boolean displayingObjects=false;
@@ -166,6 +170,19 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     
     public MasterDAO getMasterDAO() {return mDAO;}
     
+    /**
+     * @return whether this selection is tracked: deleted objects are removed from it, index paths are updated when objects are relabeled, and modifications are notified to listeners (see {@link SelectionTracker})
+     */
+    public boolean isTracked() {
+        return tracked;
+    }
+
+    public Selection setTracked(boolean tracked) {
+        this.tracked = tracked;
+        SelectionTracker.register(this);
+        return this;
+    }
+
     public void setMasterDAO(MasterDAO mDAO) {
         this.mDAO=mDAO;
     }
@@ -375,11 +392,13 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
         else if (objectClassIdx!=elementToAdd.getStructureIdx()) return;
         if (!retrievedElements.containsKey(elementToAdd.getPositionName())) retrievedElements.put(elementToAdd.getPositionName(), new ArrayList<>());
         List<SegmentedObject> list = getElements(elementToAdd.getPositionName());
+        touch();
         if (!list.contains(elementToAdd)) {
             list.add(elementToAdd);
             Collection<String> els = get(elementToAdd.getPositionName(), true);
             els.add(indicesString(elementToAdd));
-        }
+            if (tracked) SelectionTracker.fire(this, SelectionTracker.CHANGE.ADDED, elementToAdd.getPositionName(), Collections.singletonList(elementToAdd));
+        } else if (tracked) SelectionTracker.fire(this, SelectionTracker.CHANGE.READDED, elementToAdd.getPositionName(), Collections.singletonList(elementToAdd));
     }
 
     public void addElementString(String positionName, String el) {
@@ -399,6 +418,25 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
             if (elementsToAdd==null) return this;
         } 
         Map<String, List<SegmentedObject>> elByPos = SegmentedObjectUtils.splitByPosition(elementsToAdd);
+        touch();
+        if (tracked) { // avoid duplicates and notify
+            for (String pos : elByPos.keySet()) {
+                Set<String> existing = new HashSet<>(get(pos, true));
+                List<SegmentedObject> added = new ArrayList<>(), readded = new ArrayList<>();
+                for (SegmentedObject o : new LinkedHashSet<>(elByPos.get(pos))) {
+                    if (existing.contains(indicesString(o))) readded.add(o);
+                    else added.add(o);
+                }
+                if (!added.isEmpty()) {
+                    if (retrievedElements.containsKey(pos)) retrievedElements.get(pos).addAll(added);
+                    Collection<String> els = get(pos, true);
+                    for (SegmentedObject o : added) els.add(indicesString(o));
+                }
+                SelectionTracker.fire(this, SelectionTracker.CHANGE.ADDED, pos, added);
+                SelectionTracker.fire(this, SelectionTracker.CHANGE.READDED, pos, readded);
+            }
+            return this;
+        }
         for (String pos : elByPos.keySet()) {
             if (!this.retrievedElements.containsKey(pos)) retrievedElements.put(pos, new ArrayList<>());
             retrievedElements.get(pos).addAll(elByPos.get(pos));
@@ -412,6 +450,7 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     
     public synchronized Selection addElementStrings(String position, Collection<String> elementsToAdd) {
         if (elementsToAdd==null || elementsToAdd.isEmpty()) return this;
+        touch();
         List<String> els = this.elements.get(position);
         if (els==null) elements.put(position, new ArrayList<>(elementsToAdd));
         else {
@@ -424,7 +463,18 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     
     public synchronized Selection removeElementStrings(String position, Collection<String> elementsToRemove) {
         if (elementsToRemove==null || elementsToRemove.isEmpty()) return this;
+        touch();
         List<String> els = this.elements.get(position);
+        if (tracked && els != null) {
+            List<String> removed = elementsToRemove.stream().filter(els::contains).collect(Collectors.toList());
+            if (!removed.isEmpty()) {
+                List<SegmentedObject> removedObjects = getObjects(position, removed).stream().filter(Objects::nonNull).collect(Collectors.toList());
+                els.removeAll(removed);
+                if (retrievedElements.containsKey(position)) retrievedElements.get(position).removeIf(o -> removed.contains(indicesString(o)));
+                SelectionTracker.fire(this, SelectionTracker.CHANGE.REMOVED, position, removedObjects);
+            }
+            return this;
+        }
         if (els!=null) els.removeAll(elementsToRemove);
         if (retrievedElements.containsKey(position)) retrievedElements.get(position).removeIf(o -> elementsToRemove.contains(indicesString(o)));
         return this;
@@ -433,8 +483,10 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     public boolean removeElement(SegmentedObject elementToRemove) {
         String position = elementToRemove.getPositionName();
         if (elements.containsKey(position)) {
+            touch();
             boolean rem = elements.get(position).remove(indicesString(elementToRemove));
             if (rem && retrievedElements.containsKey(position)) retrievedElements.get(position).remove(elementToRemove);
+            if (rem && tracked) SelectionTracker.fire(this, SelectionTracker.CHANGE.REMOVED, position, Collections.singletonList(elementToRemove));
             return rem;
         }
         return false;
@@ -449,7 +501,18 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     protected synchronized void removeElements(String position, Collection<SegmentedObject> elementsToRemove) {
         if (elementsToRemove==null || elementsToRemove.isEmpty()) return;
         Collection<String> els = get(position, false);
+        if (els == null) return;
+        touch();
         List<SegmentedObject> objects = retrievedElements.get(position);
+        if (tracked) {
+            List<SegmentedObject> removed = new ArrayList<>();
+            for (SegmentedObject o : elementsToRemove) {
+                if (els.remove(indicesString(o))) removed.add(o);
+                if (objects != null) objects.remove(o);
+            }
+            SelectionTracker.fire(this, SelectionTracker.CHANGE.REMOVED, position, removed);
+            return;
+        }
         if (objects != null ) {
             for (SegmentedObject o : elementsToRemove) {
                 if (objects.remove(o)) els.remove(indicesString(o));
@@ -457,6 +520,51 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
         } else {
             for (SegmentedObject o : elementsToRemove) els.remove(indicesString(o));
         }
+    }
+
+    /**
+     * Replaces index paths (used when objects are relabeled, see {@link SelectionTracker}). Removal is performed before addition so that permutations are handled. Cached objects are unchanged as they are the same instances.
+     */
+    synchronized void remapElementStrings(String position, List<String> oldIndices, List<String> newIndices) {
+        List<String> els = elements.get(position);
+        if (els == null) return;
+        els.removeAll(oldIndices);
+        for (String n : newIndices) if (!els.contains(n)) els.add(n);
+    }
+
+    /**
+     * Removes objects without notification (used by {@link SelectionTracker} to keep all instances of a tracked selection consistent). Must be called before objects are relabeled.
+     * @return removed objects (that were contained in this selection)
+     */
+    synchronized List<SegmentedObject> removeElementsQuietly(String position, Collection<SegmentedObject> objects) {
+        List<String> els = elements.get(position);
+        if (els == null || objects.isEmpty()) return Collections.emptyList();
+        List<SegmentedObject> removed = new ArrayList<>();
+        for (SegmentedObject o : objects) if (els.remove(indicesString(o))) removed.add(o);
+        List<SegmentedObject> cached = retrievedElements.get(position);
+        if (cached != null) cached.removeAll(objects);
+        if (!removed.isEmpty()) touch();
+        return removed;
+    }
+
+    /**
+     * Adds objects without notification (used by {@link SelectionTracker} to keep all instances of a tracked selection consistent)
+     * @return added objects (that were not already contained in this selection)
+     */
+    synchronized List<SegmentedObject> addElementsQuietly(String position, Collection<SegmentedObject> objects) {
+        Collection<String> els = get(position, true);
+        List<SegmentedObject> added = new ArrayList<>();
+        for (SegmentedObject o : objects) {
+            String idx = indicesString(o);
+            if (!els.contains(idx)) {
+                els.add(idx);
+                added.add(o);
+            }
+        }
+        List<SegmentedObject> cached = retrievedElements.get(position);
+        if (cached != null) for (SegmentedObject o : added) if (!cached.contains(o)) cached.add(o);
+        if (!added.isEmpty()) touch();
+        return added;
     }
 
     public synchronized void removeChildrenOf(List<SegmentedObject> parents) { 
@@ -489,6 +597,15 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
     }
     
     public synchronized void clear() {
+        touch();
+        if (tracked && mDAO != null) {
+            for (String position : new ArrayList<>(elements.keySet())) {
+                List<SegmentedObject> removed = getElements(position);
+                removed = removed == null ? Collections.emptyList() : new ArrayList<>(removed);
+                elements.remove(position);
+                SelectionTracker.fire(this, SelectionTracker.CHANGE.REMOVED, position, removed);
+            }
+        }
         elements.clear();
         if (retrievedElements!=null) retrievedElements.clear();
     }
@@ -604,6 +721,7 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
         res.put("name", name);
         res.put("objectClassIdx", objectClassIdx);
         res.put("color", color);
+        if (tracked) res.put("tracked", true);
         /*res.put("displayingTracks", displayingTracks);
         res.put("displayingObjects", displayingObjects);
         res.put("highlightingTracks", highlightingTracks);*/
@@ -617,6 +735,8 @@ public class Selection implements Comparable<Selection>, JSONSerializable {
         name = (String)JSONUtils.get(jo,"name", "_id");
         objectClassIdx = ((Number)JSONUtils.get(jo, "objectClassIdx", "structureIdx", "structure_idx")).intValue();
         if (jo.containsKey("color")) color = (String)jo.get("color");
+        if (jo.containsKey("tracked")) setTracked((Boolean)jo.get("tracked"));
+        touch();
         /*if (jo.containsKey("displayingTracks")) displayingTracks = (Boolean)jo.get("displayingTracks");
         if (jo.containsKey("displayingObjects")) displayingObjects = (Boolean)jo.get("displayingObjects");
         if (jo.containsKey("highlightingTracks")) highlightingTracks = (Boolean)jo.get("highlightingTracks");*/

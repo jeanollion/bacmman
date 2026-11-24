@@ -22,7 +22,7 @@ public class EdgeContact implements GeometricalFeature, Hint {
     BooleanParameter yHbool = new BooleanParameter("Y down", true).setEmphasized(true).setHint("Counts contact with lower part of the image (Y==Ymax)");
     BooleanParameter zLbool = new BooleanParameter("Z bottom", false).setEmphasized(true).setHint("Counts contact with first slice (Z==0)");
     BooleanParameter zHbool = new BooleanParameter("Z top", false).setEmphasized(true).setHint("Counts contact with last slice (Z==Zmax)");
-    enum NORMALIZATION {NONE, FERET_DIAMETER, THICKNESS, DIAMETER}
+    public enum NORMALIZATION {NONE, FERET_DIAMETER, THICKNESS, DIAMETER}
     EnumChoiceParameter<NORMALIZATION> normalization = new EnumChoiceParameter<>("Normalization", NORMALIZATION.values(), NORMALIZATION.NONE).setHint("Edge contact normalization. NONE: absolute contact (in pixel), FERET_DIAMETER: absolut contact value/ feret diameter, THICKNESS: absolut contact value / thickness (estimated with local max of EDM), DIAMETER: absolut contact value / diameter (estimated with size)");
     BooleanParameter useMask = new BooleanParameter("Contact with mask", false).setEmphasized(true).setHint("If true, counts contact with parent mask edges, otherwise counts contact with image edges.");
     RegionPopulation.ContactBorder contact;
@@ -34,6 +34,11 @@ public class EdgeContact implements GeometricalFeature, Hint {
         this.yHbool.setSelected(yEnd);
         this.zLbool.setSelected(zStart);
         this.zHbool.setSelected(zEnd);
+        return this;
+    }
+
+    public EdgeContact setNormalization(NORMALIZATION normalization) {
+        this.normalization.setSelectedEnum(normalization);
         return this;
     }
 

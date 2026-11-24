@@ -13,12 +13,24 @@ public class ProcessingChain extends PluginParameter<ProcessingPipeline> impleme
     String configID;
     int configObjectClassIdx=-1;
     BooleanParameter autoUpdate = ConfigIDAware.getAutoUpdateParameter();
+    /** settings of the parameter optimization of this processing chain: stored only when not empty, and copied with the processing chain */
+    final bacmman.processing.optimization.OptimizationSettings optimizationSettings = new bacmman.processing.optimization.OptimizationSettings();
 
     public ProcessingChain(String name) {
         super(name, ProcessingPipeline.class, true);
         setEmphasized(true);
     }
     
+    public bacmman.processing.optimization.OptimizationSettings getOptimizationSettings() {
+        return optimizationSettings;
+    }
+
+    @Override
+    public void setContentFrom(Parameter other) {
+        super.setContentFrom(other);
+        if (other instanceof ProcessingChain) optimizationSettings.setContentFrom(((ProcessingChain) other).optimizationSettings);
+    }
+
     public ProcessingChain setConfigID(String configID) {
         this.configID = configID;
         return this;
@@ -31,6 +43,7 @@ public class ProcessingChain extends PluginParameter<ProcessingPipeline> impleme
     @Override
     public boolean sameContent(Parameter other) {
         if (!super.sameContent(other)) return false;
+        if (other instanceof ProcessingChain && !optimizationSettings.sameContent(((ProcessingChain) other).optimizationSettings)) return false;
         return bacmman.github.gist.GistConfiguration.sameLink(this.getConfigID(), ((ConfigIDAware)other).getConfigID())
                 && Objects.equals(this.getConfigItemIdx(), ((ConfigIDAware)other).getConfigItemIdx());
     }
@@ -61,6 +74,7 @@ public class ProcessingChain extends PluginParameter<ProcessingPipeline> impleme
             res.put(ConfigIDAware.autoUpdateKey, autoUpdate.toJSONEntry());
             if (configObjectClassIdx>=0) res.put(ConfigIDAware.idxKey, configObjectClassIdx);
         }
+        if (!optimizationSettings.isEmpty()) res.put(bacmman.processing.optimization.OptimizationSettings.JSON_KEY, optimizationSettings.toJSONEntry());
         return res;
     }
 
@@ -77,5 +91,6 @@ public class ProcessingChain extends PluginParameter<ProcessingPipeline> impleme
         if (jsonO.containsKey(ConfigIDAware.key)) configID = (String)jsonO.get(ConfigIDAware.key);
         if (jsonO.containsKey(ConfigIDAware.idxKey)) configObjectClassIdx = ((Number)jsonO.get(ConfigIDAware.idxKey)).intValue();
         if (jsonO.containsKey(ConfigIDAware.autoUpdateKey)) autoUpdate.initFromJSONEntry(jsonO.get(ConfigIDAware.autoUpdateKey));
+        if (!partialInit) optimizationSettings.initFromJSONEntry(jsonO.get(bacmman.processing.optimization.OptimizationSettings.JSON_KEY)); // cleared if absent
     }
 }

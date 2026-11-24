@@ -94,6 +94,9 @@ public class Shortcuts {
         ADD_TO_SEL0("Add selected object(s) to active selection group 0"), REM_FROM_SEL0("Remove selected object(s) from active selection group 0"), REM_ALL_FROM_SEL0("Remove all objects contained in active image from active selection group 0"), TOGGLE_DISPLAY_SEL0("Toggle Display Objects for active selection group 0"),
         ADD_TO_SEL1("Add selected object(s) to active selection group 1"), REM_FROM_SEL1("Remove selected object(s) from active selection group 1"), REM_ALL_FROM_SEL1("Remove all objects contained in active image from active selection group 1"), TOGGLE_DISPLAY_SEL1("Toggle Display Objects for active selection group 1"),
 
+        PROCESS_NEXT_FRAMES("Segment and / or track the following frames of the active image in the background, by frame windows (settings: Parameter Tuning tab)"),
+        STOP_PROCESS_NEXT_FRAMES("Stop the background segmentation / tracking of the following frames"),
+
         TOGGLE_SAFE_MODE("Toggle Safe Mode (undo: menu Misc > Manual Curation > Revert Changes)"),
 
         INCREASE_BRUSH_SIZE("Increase Brush tool size"),
@@ -157,6 +160,9 @@ public class Shortcuts {
             return false;
         });
     }
+    public KeyStroke getKeyStroke(ACTION action) {
+        return this.actionMapKey.get(action);
+    }
     public String getShortcutFor(ACTION action) {
         KeyStroke k = this.actionMapKey.get(action);
         return KeyEvent.getKeyText(k.getKeyCode());
@@ -217,6 +223,8 @@ public class Shortcuts {
 
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_B, 0), INCREASE_BRUSH_SIZE);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_N, 0), DECREASE_BRUSH_SIZE);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, KeyEvent.CTRL_DOWN_MASK), PROCESS_NEXT_FRAMES);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, KeyEvent.ALT_DOWN_MASK), STOP_PROCESS_NEXT_FRAMES);
                 break;
             case QWERTY:
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), TO_FRONT);
@@ -269,6 +277,8 @@ public class Shortcuts {
 
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_B, 0), INCREASE_BRUSH_SIZE);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_N, 0), DECREASE_BRUSH_SIZE);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, KeyEvent.CTRL_DOWN_MASK), PROCESS_NEXT_FRAMES);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_G, KeyEvent.ALT_DOWN_MASK), STOP_PROCESS_NEXT_FRAMES);
                 break;
         }
         actionMapKey.clear();

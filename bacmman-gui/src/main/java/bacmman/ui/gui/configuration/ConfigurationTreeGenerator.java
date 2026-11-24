@@ -236,6 +236,13 @@ public class ConfigurationTreeGenerator {
         setNodeExpandedState(node, expanded, -1);
     }
 
+    /**
+     * Refreshes the display of {@param node} and its descendants (e.g. modified outside the tree)
+     */
+    public void nodeStructureChanged(javax.swing.tree.TreeNode node) {
+        if (treeModel != null && node != null) treeModel.nodeStructureChanged(node);
+    }
+
     public JTree getTree() {
         if (tree==null) generateTree();
         return tree;
@@ -564,6 +571,12 @@ public class ConfigurationTreeGenerator {
                             Structure s = ParameterUtils.getFirstParameterFromParents(Structure.class, (Parameter)lastO, false);
                             if (xp != null && xp.getPath() != null && s != null) {
                                 int ocIdx = s.getIndex();
+                                JMenuItem tune = new JMenuItem("Tune processing parameters…");
+                                tune.setToolTipText("Opens the Parameter Tuning tab on this object class");
+                                tune.addActionListener(ae -> {
+                                    if (bacmman.ui.GUI.getInstance() != null) bacmman.ui.GUI.getInstance().openParameterTuning(ocIdx);
+                                });
+                                menu.add(tune);
                                 try {
                                     Optimization opt = new Optimization(xp);
                                     JMenu loadFrom = new JMenu("Optimization: load from...");

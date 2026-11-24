@@ -1,6 +1,6 @@
 # ILP Linker — design
 
-Status: design agreed, implementation not started. Branch: `dev-ILPLinker` (from `dev`).
+Status: implemented (compact model with exact LP presolve, column generation, optional tiling). Branch: `dev-ILPLinker` (from `dev`).
 The former `dev-ILPTracking` branch is abandoned (its model is infeasible: see "Lessons from dev-ILPTracking").
 
 ## Goals
@@ -196,6 +196,59 @@ Same results and timings for the LP presolve (dense 797 objects: ~4 s) and on Nu
 - Automatic dimensions: only components above a target size (in candidate links, decreasing with candidates per object, calibrated by benchmarks) are tiled. Spatial margin = c × longest candidate link; temporal margin = maxGap + 1, and windows ≥ 2–3 × expected / max track length with track-length terms. Cut the axis with the lowest overhead (L + 2·margin) / L until tiles are below the target: fast cells → cut in time; slow cells / long movies / track-length terms → cut in space. Optional self-check: solve a sample tile with a doubled margin and compare core decisions.
 - Modes: none (default) / automatic / manual.
 
+### Implementation (`TiledSolver`, `Tiling`; `ILPLinker` parameter "Tiling" in the Solver group)
+
+- Hook: `AbstractLinkingSolver.solve()` sends connected components above the target (automatic: candidate links > target / max(1, links per object), default target 200,000; manual: ≥ 100 objects) to a `TiledSolver`, which chooses margins and grid first; a component that fits in one tile goes back to the normal (exact, parallel) path. Each tile is solved by a fresh solver of the same kind (`duplicate`) on a sub-graph (`CandidateGraph.subGraph`), so both methods (compact with its LP presolve, column generation) run unchanged inside tiles.
+- Axes: position coordinates (`LinkingProblem.getPositionFunction()`, if set) and time; without positions only time is cut. Grid of equal cores over the bounding box of the component; region = core ± margin.
+- Margins: spatial = `marginFactor` (default 2) × longest candidate link; temporal = `marginFactor` × longest frame difference of a link, at least the typical track length (mode of the length distribution / max / min length) with track-level terms. Minimal core = max(margin, 2 × reach): tiles of the same colour are then separated by a core wider than twice the reach of a link, so they never decide links touching the same object (no conflicts in parallel).
+- Colours: parity of the grid index on each cut axis (≤ 2^3 = 8 rounds); tiles of a colour are solved in parallel (threads split between them). Decisions are visible to a tile only if made in an earlier round (`decidedRound`), so concurrent writes are never read.
+- Tile model: region objects minus discarded ones; links decided absent are removed; kept objects are fixed (`fixedNodes`: x = 1 in CP-SAT and in the LP; cover = 1 in the column-generation master); links decided present are pinned. **Halo**: a decided-present link between a region object and an object outside the region is included with that object, so that the degree / split / merge constraints of region objects are complete (otherwise an object linked across the seam could get a second link).
+- Tile borders (`borderInfo` override): an object with a candidate link that leaves the model (and is not decided absent) is a start / end border: no start / end cost, only the too-long part of the length cost (tracks running out of a window are border tracks).
+- Inherited track state (`TrackState`: age, start-border flag, high-quality count, quality sum, counts including the object): computed for an object whose decided incoming continuation comes from outside the model, by walking back along decided continuation links; the chain start is a border if it has undecided incoming links. Used by the compact model (initial age state / layer, h and q start values; no low-quality-gap start rule) and by column generation (track length, feasibility, pricing start labels).
+- Only core decisions are committed (core objects and their outgoing links). The objective of a tiled component is evaluated with `SolutionEvaluator` (full model, unrounded costs, plus counts of violated structural constraints and hard track rules).
+- Optional self-check (automatic mode): the largest first-colour tile is solved with its margin and with a doubled margin; if core decisions differ, margins are enlarged (factor × 2, then × 3).
+- Column generation in tiles: tracks of the base solution that contain fixed objects are kept as columns even if they violate a hard rule, with the penalty of a violated pin, so that the base solution stays a feasible hint (otherwise CP-SAT could stall on the integer master) without being selected when a valid alternative exists.
+- With track-level terms, decided downstream continuation chains that leave the region are included as fixed objects (up to the longest relevant length: max / min length, saturation of the length cost; whole track with quality rules), so that a tile linking into a track already decided by a later tile sees its decided rest. Without this, tracks joined across seams exceeded the hard maximal length (synthetic test with max 15, windows of 10 frames: 25 violations with the compact model, 28 with column generation → 0). A decided split / merge link leaving the model does not make a border (the track really ends there).
+
+### Column generation fallback (never throws)
+
+When the linear master is not solved, the time limit of the component is reached before any linear master is solved, or the integer master has no solution (UNKNOWN: time limit), the component takes the base compact solution (always available: if it is not found within the time limit, it is solved without limit), repaired for the hard track-level rules (tracks longer than the maximal length are cut at a link that is not pinned, tracks violating another hard rule are removed unless they contain fixed objects, split / merge-only links that became continuations are removed; fixed point), with a warning; counted in the statistics (`getFallbackCount`, also from tile solvers). A phase-2 integer master without solution keeps the phase-1 solution. Track generation stops when the component time limit is reached; the integer master gets the remaining time (at least 1 s). Test `ColumnGenerationFallbackTest` (40 cells × 30 frames, length cost 12 ± 4, min 3, max 15, ≥ 1 HQ object): integer masters with a 1 µs limit (10 of 17 components fall back), component time limit 1 µs (all components with track terms fall back), and inside tiles (30 tiles, 23 fallbacks): no structural or track-rule violation, recorded objective = evaluated cost; fallback cost −2016.53 vs −2023.61 with column generation (20 s per component).
+
+### Results
+
+Synthetic 2D problems (`TilingTest`: random walks with divisions, 5 % missed detections, 5 % low-quality false positives; split distance 1.5 × max distance; tiled vs whole, both evaluated with `SolutionEvaluator`; decisions = objects + links selected in either solution; "near seams" = less than one margin from a seam). No structural or track-rule violation in any tiled solution.
+
+| test | objects / links | tiles | cost diff | agreement (near seams / elsewhere) |
+|---|---|---|---|---|
+| compact, space × time (80 px, 10 frames) | 8,476 / 22,247 | 81 | +0.002 % | 0.9992 (0.9982 / 1.0000) |
+| compact, time only (no positions, 8 frames) | 7,015 / 19,461 | 85 | +0.006 % | 0.9968 (0.9955 / 0.9986) |
+| compact, automatic (small target) + self-check | 7,940 / 20,312 | 10 | 0 | 1.0000 (self-check agreement 1.0) |
+| compact, min length 3 + 2 high-quality objects (8 frames) | 921 / 1,162 | 8 | 0 | 1.0000 |
+| column generation, length cost (Gaussian 25 ± 8) + max 60 + 1 HQ, space (25 px) | 2,353 / 5,735 | 4 | 0 | 1.0000 |
+| same, time windows of 10 frames + 6 margin (< track length) | 2,353 / 5,735 | 18 | −0.14 % (better: CG is heuristic) | 0.9975 (0.9923 / 1.0000) |
+
+NucActin (compact, 75 px, split distance 20 px, 8 threads, automatic tiling):
+
+| frames | objects / links | untiled | tiled | grid (x, y, t) | comparison |
+|---|---|---|---|---|---|
+| 0–49 | 128,300 / 656,464 | 11.5 s | 7.0 s | 4 × 4 × 5 (cores 836 px / 10 frames, margins 150 px / 2 frames), 8 rounds, overhead 1.61 | same cost (−153,804.98), 0 objects and 10 links differ (equal-cost alternatives) |
+| 0–720 (whole movie) | 1,843,011 / 9,388,399 (one component of 1.84M objects / 9.38M links) | 246 s, 21.6 GB heap (LP 243 s, relaxation integral in all 31 parts: optimal) | 80 s, 13.2 GB | 4 × 4 × 66 = 1,056 tiles (cores 837 px / 10.9 frames), 8 rounds, overhead 1.64 | cost diff +0.001 (−2,209,534.37), 0 objects and 72 links differ out of 3.68M decisions (agreement 0.99998) |
+
+Calibration of the target (whole movie, tiled only; target per tile = target / 5.09 links per object; time and heap after solving, 8 threads, machine shared with another job):
+
+| target | tiles (x, y, t) | overhead (Σ region links / links) | time | heap | cost diff vs untiled |
+|---|---|---|---|---|---|
+| 50,000 | 11 × 12 × 192 = 25,344 | 4.38 | 243 s | 13.1 GB | +0.35 |
+| 200,000 (default) | 4 × 4 × 66 = 1,056 | 1.64 | 80 s | 13.2 GB | +0.001 |
+| 800,000 | 2 × 2 × 32 = 128 | 1.26 | 70 s | 17.6 GB | ≈ 0 |
+| 3,200,000 | 1 × 1 × 17 (time only) | 1.04 | 71 s | 22.1 GB | ≈ 0 |
+
+Conclusions: with the exact LP presolve, NucActin at 75 px is solved optimally without tiles even for the whole movie (4 min, ~22 GB); tiling divides time by ~3 (smaller LPs, parallel tiles) and peak memory by ~1.7 with no measurable loss (differences are equal-cost alternatives). Slow cells and a large search radius → large spatial margins (150 px), so the automatic grid cuts mostly in time. Tiles that are too small (target 50k) pay a large margin overhead. The default target (200,000 / links per object) is kept. Column generation with track-length terms is much slower per object than the compact model; inside tiles it works (inherited states, border tracks) but its integer master can be hard: give it a time limit.
+
+Known limitations / follow-ups:
+- Inherited state assumes that decided links into an object stay a continuation (a later merge at that object, decided by another tile, would change it): only relevant when merges are allowed.
+- Margin decisions near the outer border of the region use truncated borders (no start / end cost): the self-check measures the effect on core decisions.
+
 ## Lessons from dev-ILPTracking
 
 - Link-category bounds written `Σ edges + y ≤ 1` instead of `Σ edges ≤ 1 + M(1−y)`: any category other than "none" is infeasible, then `source + sink ≤ 1` makes every object infeasible.
@@ -368,3 +421,141 @@ Two cost forms: added to the distance cost as w × (−log P) (K, PK, PKV): the 
 | PKZ (compass search, with track length) | 2,021 | 4,339 s |
 
 fluo151127 1,657 vs 1,658, fluo160428 359 vs 363. The learned weights are close on the two datasets (object weight 0.49–0.55, link weight 0.56–0.59, link bias −0.45 to −0.55, start / end 0.54–0.59, distance weight ≈ 0): the costs are learned in a few minutes instead of a compass search over 8–9 parameters, with as good a result and no track-length term. Next: track-length terms in the learner (features of the length states), learning on the training half then using the default models.
+
+## DiSTNet2D: global linking from the network predictions (bacteria, mother machine)
+
+### Method
+
+DiSTNet2D predicts, per pixel and for each frame pair (and gap): EDM / GCDM (segmentation), backward and forward displacement, and link multiplicity (no link / one link / several links), backward and forward. Its tracking is greedy, frame by frame (`assignV2`): objects whose translated centers point to each other are linked first, then one-way links in a fixed order of link-multiplicity cases, then optional greedy post-processing (`SOLVE_SPLIT_MERGE`: removes split / merge events by merging or splitting objects).
+
+Global linking (`DiSTNet2D` → *Linking Algorithm*, any `Linker` plugin, e.g. `ILPLinker`; no selection = greedy) builds one `LinkingProblem` for the whole parent track from the same predictions (`DiSTNet2DLinking`):
+- **Link distance = the greedy matching criterion**, made continuous: the center of an object translated by its predicted displacement (median over the object, parent offsets as in `assignV2`) gives distance 0 if it falls into the other object, otherwise its distance to the contour of the other object (the *Link Distance Tolerance* test of the greedy matching). Computed forward (source → target) and backward (target → source), combined by *Link Distance* (MEAN / MIN / MAX; one direction only at the first / last frame). The linker's maximal linking distance plays the role of the tolerance (pixels).
+- **Event probabilities** (`EventProbabilityProvider`): predicted link multiplicity (median over the object, as in DiSTNet2D): no link backward / forward → track start / end, one link at gap g → continuation, several links forward → division (split), backward → merge. Costs `−w·log p` (*Event Probability Weight*).
+- **Object quality** = maximal predicted EDM value of the object (the segmentation criterion of *Min Max EDM Threshold*), calibrated on curated candidates as for spots (`QualityCalibration`, ObjectReward PROBABILITY with the missed / false cost ratio of the AOGM weights).
+- Splits / merges as set in the linker (*Allow splitting* for dividing cells), maximal gap limited by the predicted gaps (*Gap Closing*); objects discarded by the linker are removed; post-processing (if configured) runs on the whole parent track after global linking.
+
+Infrastructure:
+- `DiSTNet2D` implements `TrackerSegmenterSteps` (segmentation and tracking as separate steps, for `ProcessingOptimizer`).
+- *Prediction Cache* (DiSTNet2D, Prediction group): predicted maps stored once per parent object as persistent disk-backed images (`DiskBackedImageManager.createPersistentDiskBackedImage` / `openPersistentDiskBackedImage`: written once, never deleted by detach / clear), keyed by a hash of the prediction parameters and *Gap Closing*; later runs re-open them instead of running the network (segmentation / tracking tests and optimizations). Track pre-filters are not part of the key.
+- `CuratedTracks.fromSelections`: curated objects of one class (bacteria in microchannels) evaluated against another processed class whose parent class differs (bacteria in the extended microchannel crops the network was trained on), compared in absolute coordinates.
+- `bacmman.tmpDir` system property: temporary disk-backed files outside the dataset (datasets opened read-only).
+- Benchmark: `DiSTNet2DLinkingBenchmark` (bacmman-ilp tests).
+
+### Results: curated nuclei (`Silberzan/CuratedNuclei_ILP`, positions #1 and #2)
+
+Setup: class 0 *Nuclei*, its own DiSTNet2D configuration (model `dn_nuc_2cat_tema_fw5d4f192`, input window 5 + next, 2 additional input channels, link distance tolerance 10 px, no gap, post-processing SOLVE_SPLIT_MERGE with max track length 10). *DefaultEngine* replaced by TF2engine with the same parameters (it needs the user properties); batch size 4 (GPU memory; same predictions). Inference once on the A6000 (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2`: without PCI_BUS_ID, index 2 is another card), 6 min for both positions; then everything on CPU from the Prediction Cache (an evaluation of one position: ~20 s). Both positions curated entirely (`CuratedTracks.fromPositions`): `…cropx32y256f300` (129 frames, 5,446 nuclei, 17 divisions) and `New-04_sub10_00` (73 frames, 8,176 nuclei, no division). With two positions, train / test = one position each, and the swapped split. ILP: ILPLinker with the maximal linking distance = the greedy tolerance (10 px), link distance MIN, no gap, *Allow splitting*, time limit 30 s per component, object rewards PROBABILITY calibrated on the training position (missed / false cost ratio 10 from the AOGM weights); tuned = compass search (60 evaluations) over maximal distance, track start / end costs, split cost, event probability weight, object reward weight. Oracle = curated objects matched by a candidate, with their curated links (best AOGM given the segmentation).
+
+AOGM (CTC weights) and unweighted error counts on the test position:
+
+Test `New-04_sub10_00` (trained on `…cropx32y256f300`):
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy, configured (+ post-processing) | 5,127.5 | 0.9453 | 408 | 126 | 11 | 166 | 453 | 21 |
+| greedy, no post-processing | 5,141.5 | 0.9452 | 408 | 127 | 12 | 168 | 453 | 27 |
+| greedy, tuned (tolerance → 0) | 5,128 | 0.9453 | 408 | 126 | 14 | 158 | 448 | 22 |
+| ILP, no object selection | 5,114.5 | 0.9455 | 408 | 127 | 12 | 157 | 459 | 2 |
+| ILP, calibrated rewards, untuned | **5,104** | **0.9456** | 408 | 121 | 12 | 154 | 458 | 2 |
+| ILP, tuned | 5,163.5 | 0.9449 | 414 | 117 | 12 | 153 | 461 | 2 |
+| ILP, tuned + post-processing | 5,166 | 0.9449 | 414 | 117 | 12 | 154 | 462 | 2 |
+| oracle (perfect selection + linking) | 4,743 | 0.9494 | 408 | 0 | 0 | 0 | 442 | 0 |
+
+Test `…cropx32y256f300` (trained on `New-04_sub10_00`):
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy, configured (+ post-processing) | 1,019 | 0.9837 | 82 | 19 | 1 | 23 | 98 | 5 |
+| greedy, no post-processing | 1,019 | 0.9837 | 82 | 19 | 1 | 23 | 98 | 5 |
+| greedy, tuned (tolerance → 3) | **1,016.5** | **0.9837** | 82 | 19 | 1 | 22 | 97 | 5 |
+| ILP, no object selection | 1,021.5 | 0.9836 | 82 | 19 | 1 | 23 | 99 | 6 |
+| ILP, calibrated rewards, untuned | 1,019.5 | 0.9837 | 82 | 18 | 1 | 22 | 99 | 6 |
+| ILP, tuned | 1,053 | 0.9831 | 82 | 19 | 1 | 23 | 112 | 18 |
+| ILP, tuned + post-processing | 1,053 | 0.9831 | 82 | 19 | 1 | 23 | 112 | 18 |
+| oracle (perfect selection + linking) | 956.5 | 0.9847 | 82 | 0 | 0 | 0 | 91 | 0 |
+
+Divisions on `…cropx32y256f300` (17 curated): greedy 14, ILP untuned 14, ILP tuned on `New-04` (no division) 0.
+
+### Conclusions of the first iteration (DiSTNet2D)
+
+- **The ILP does not beat DiSTNet2D's greedy matching + post-processing in a meaningful way.** Untuned with calibrated rewards it is marginally better on one test position (−0.5 % AOGM: 5 fewer false nuclei, 12 fewer wrong links) and equal on the other (1,019.5 vs 1,019; tuned greedy 1,016.5). Without object selection it reproduces the greedy result (nuclei and bacteria). The greedy matching is already near the optimum of the linking model built from the same predictions: when the displacement predictions are good, a mutual "translated center falls into the object" test leaves few ambiguities, and the post-processing changes almost nothing (≤ 14 AOGM).
+- **The segmentation limits the score, not the linking**: the oracle is 7.5 % (New-04) / 6 % (crop) below greedy, i.e. a linker could at most save 385 / 62.5 AOGM; 408 / 82 curated nuclei are never segmented (FN × 10 = 80 % / 80 % of the AOGM), and most EA are links of these nuclei. Linking-only errors that are reachable: ED ≈ 150–170 and part of the EA on New-04, ≈ 25 on the crop.
+- **Tuning on one position does not transfer**: with a single training position, tuned ILP parameters overfit (New-04 test: 5,164 vs 5,104 untuned; the crop position test: split cost raised to 3.65 on New-04, which has no division, so no division is made on the crop position: EA +13, EC +12). Defaults + calibration are more robust here. The training set must contain the events (divisions) of the test data; with two curated movies, a frame-based split of each movie would be more representative than a movie-based split.
+- **What the predictions give the ILP**: displacement (link distance), link multiplicity (event probabilities) and EDM (quality). All three are used; the event probability weight and the start / end costs were the parameters that moved in tuning, the maximal linking distance had no effect (with MIN, links are 0 px or far).
+- **Engineering lessons**: the link distance must be MIN (one-way pointing, as the greedy matching) for divisions; whole movies are single connected components (thousands of objects) whose relaxation is fractional in a few places: the bundled MIP solver (SCIP) solves them (0.5–23 s), the relaxation branch-and-bound alone does not; a fallback must keep the best solution when CP-SAT finds none within the time limit (fixed: one 7,867-object component).
+
+### Comparison with spots (mutation foci)
+
+| | spots (NestedSpotTracker) | DiSTNet2D (cells / nuclei) |
+|---|---|---|
+| link cost | hand-made spine distance, ambiguous (many candidates, gaps) | learned displacement: 0 px when the prediction is right, few candidates (~1.2 per object) |
+| objects | permissive segmentation, quality discriminates (P = 0.5 at quality 2.5–3, 72 % of the remaining error is unsegmented spots) | segmentation by the network, 98–99 % of candidates are true (P = 0.5 at max EDM 3.9–6.3) |
+| events | no split / merge | divisions (needs MIN distance, split cost, link-multiplicity probabilities) |
+| ILP vs heuristic | calibrated ILP (ILPES) beats the tuned LAP | ILP ≈ greedy; no gain beyond noise |
+| where the gain is | object selection with track context (keeping faint true spots) | none from linking; gains need better segmentation (FN), e.g. segmentation alternatives generated on demand (design section "Segmentation alternatives") or a more sensitive segmentation + ILP selection |
+
+Shared lessons: calibrated object rewards (PROBABILITY, missed / false ratio from the AOGM weights) are a safe default; compass search on few curated tracks overfits; the oracle given the segmentation tells whether a linker can help at all and should be computed first.
+
+Next steps for DiSTNet2D: more permissive segmentation (lower *Min Max EDM Threshold* / *EDM Threshold*) with ILP object selection to recover the never-segmented nuclei (the spot case suggests this is where an ILP helps), and segmentation alternatives (split / merge hypotheses from the EDM) in the ILP instead of the SOLVE_SPLIT_MERGE post-processing.
+
+### Second iteration: object states (split / merge), calibrated evidences, STM
+
+What was missing in the first iteration: the ILP could only keep or discard the objects of the segmentation, while the greedy SOLVE_SPLIT_MERGE post-processing changes the segmentation; tuning on one movie and testing on the other did not transfer; only AOGM was reported.
+
+New in the framework:
+- **Object states as exclusive alternatives** (`LinkingProblem.addCoverGroup`, `setObjectCostModifiers`): an object can be absent, present as segmented, split into parts, or merged with a neighbor. A cover group is a minimal region (an atom: a part of a split object, or an unsplit object) with all the objects that contain it; at most one object of each group is kept (exactly one without object selection). Reward scale per object (a merge covers two objects, a part a fraction of one) so that alternatives covering the same region get comparable rewards; cost offset per object (cost of the hypothesis). Components contain whole groups; components with groups are solved with SCIP (CP-SAT fallback). Unit test `ILPLinkerTest.segmentationAlternatives`.
+- **The tracker asks the segmenter** whether a split / merge is possible and its cost (`SegmenterSplitAndMerge`; `EDMCellSegmenter.splitInterfaceValue` / `mergeInterfaceValue`: raw normalized EDM interface value, 1 = inside a cell). DiSTNet2D *Segmentation Alternatives*: after a first linking, hypotheses around objects with a split, merge, track start or end: split of the object by the segmenter, merges with connected objects (objects in contact by the *Contact Criterion* but separated by background: the segmenter is asked to split their union), merges of the objects linked to a split / merge object; plus the **displacement split**: the pixels of an object grouped by the previous object their backward displacement points into (an under-segmented object made of two cells points into two objects; the daughters of a division all point into the mother). Rounds until no hypothesis is chosen.
+- **Calibrated costs** (estimated on the training frames, `QualityCalibration` logistic fit): hypothesis cost = *Alternative Cost* − *Segmenter Cost Weight* × log-odds(correct | interface value) for splits / merges, | fraction of the smallest part for displacement splits; correct = the parts mostly overlap distinct curated objects (split), both objects overlap the same curated object (merge).
+- **Calibrated link evidence** (DiSTNet2D *Calibrated Link Evidence*, `LinkingProblem.setLinkCostOffset`, `LogisticRegression` in core): P(curated link | candidate) logistic in the smallest pointing distance and the logits of the predicted single-link probabilities (forward of the source, backward of the target), fitted on candidate links of the training frames; each link costs −w·log P (never a reward: with log-odds, links became rewards and the solver added divisions and cut objects to collect them: 22 divisions for 11 curated, 17 over-segmentations). It replaces the single-link event costs; no-link / several-links probabilities remain event costs.
+- **Link distance CENTER** (translated center to the center of the other object): no better than MIN here.
+- Benchmark: STM metrics (`SegmentationAndTrackingMetricsObjective`, from the bacmman-ilp checkout), division precision / recall (±0 / 1 frame), tracking time, **frame split** (`CuratedTracks.splitFrames`: first halves of both movies to calibrate / tune, second halves to test), `ORACLE`, `DIFF` and `STMDIFF` diagnostics (links realized by one variant and not the other, per frame for STM).
+- `CompassSearch.setMinRelativeImprovement` (0.3 %): a move must beat the noise level of the evaluation.
+
+Findings (test = second halves of both movies, 7,125 curated nuclei, 11 divisions):
+- **Segmentation first**: *EDM Threshold* 1 → 0 lowers the AOGM of both linkers by 20 % (greedy 2,774 → 2,232; oracle 2,606 → 2,121): objects are larger and match the curated ones (FN 225 → 184). *Min Max EDM*, *Laplacian Threshold*, *Min Object Size* have no effect.
+- **Links**: greedy and ILP realize the same curated links but 3 (`DIFF`). The STM link difference comes from frames where the predicted link multiplicity says "no link" while the displacement points into an object: the greedy matching links (it explicitly overrides the multiplicity), the ILP paid −log P(single) on both sides and ended the tracks. The link calibration shows that, given the pointing distance, the single-link probabilities carry no information (coefficients 0.003 vs −2.0 per pixel of distance): continuations should be decided by the displacement, the multiplicity is useful for events (without its weight, no division is made).
+- **Under-segmentation**: ~9 places where two nuclei are one object for a frame; the displacement split repairs about half (UnderSegmentationInter 9 → 4); the segmenter's EDM split rarely applies (single EDM maximum: 6 / 46 proposed splits correct); there is no over-segmentation to merge in these movies (merge calibration: no positive).
+
+Untuned (calibrations only), test halves:
+| method | AOGM | TRA | FN | FP | NS | ED | EA | EC | STM errors | complete tracks | divisions correct / made | tracking time |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| greedy + post-processing (EDM Threshold 0) | 2,232 | 0.9726 | 184 | 15 | 9 | 19 | 195 | 20 | 198 | 168 | 9 / 14 | 2–5 s |
+| ILP, no selection | 2,221 | 0.9728 | 184 | 15 | 8 | 15 | 203 | 6 | 203 | 170 | 9 / 11 | 3–7 s |
+| ILP + alternatives + merges + calibrated links, no selection (ILPANML) | 2,232 | 0.9726 | 186 | 19 | 4 | 24 | 202 | 6 | **195** | **171** | 9 / 10 | 19 s |
+
+Tuned on the first halves (compass search, 40 evaluations, minimal relative improvement 0.3 %), test halves:
+| method | tuning objective | AOGM | STM errors | STM false negative links | complete tracks | divisions correct / made |
+|---|---|---|---|---|---|---|
+| greedy + post-processing | – | 2,232 | 198 | 10 | 168 | 9 / 14 |
+| greedy, tolerance tuned | AOGM / STM | 2,232 / 2,231 | 198 / 198 | 10 / 11 | 168 | 9 / 14 |
+| ILPANML | – (2 runs) | 2,230 / 2,232 | 193 / 195 | 12 / 13 | 172 / 171 | 9 / 10 |
+| ILPANML tuned | AOGM | 2,232 (defaults kept) | 195 | 13 | 171 | 9 / 10 |
+| ILPANML tuned | STM | 2,234 (Track End Cost 0.55 → 3.1) | **193** | **9** | 170 | 9 / 10 |
+| ILPANML tuned + post-processing | AOGM / STM | same as tuned | | | | |
+
+The same configuration differs by ±2 AOGM / STM between runs (time-limited solves of large components): this is the noise level of the comparison.
+
+### Conclusions of the second iteration (DiSTNet2D)
+
+- With object states (split / merge alternatives asked to the segmenter and to the displacement maps, calibrated on curated data) and calibrated link evidence, the ILP **beats greedy matching + post-processing on STM** (193–195 vs 198 errors; under-segmentations 4 vs 9; complete tracks 170–172 vs 168; division precision 9 / 10 vs 9 / 14, same recall) and **ties it on AOGM** (2,230–2,234 vs 2,232, within the noise). The post-processing is not needed after the ILP (no change).
+- The remaining error is the segmentation (184 never-segmented nuclei: 82 % of the AOGM; oracle 2,121): a linker can at most save ~110 AOGM on these movies, and the ILP already saves the reachable link errors (ED 19 → 24 / EC 20 → 6 / EA 195 → 202, NS 9 → 4).
+- Tuning: with a minimal relative improvement, tuned = untuned when the objective is flat (AOGM), and a real gain is found when it is not (STM: higher track end cost). Without it, compass search moved parameters on noise and tuned was worse than untuned.
+- Use of the predicted maps: displacement for links (calibrated pointing distance), for under-segmentation splits (pixel votes); link multiplicity for events only (divisions need it; for continuations it is uninformative given the displacement and, where it says "no link" against the displacement, it breaks tracks); EDM for the segmenter's split / merge interface values and the object quality.
+- Speed: greedy 2–5 s, ILP 3–8 s, ILP with alternatives 8–20 s per evaluation of both test halves (2 rounds of hypotheses + SCIP on components with groups).
+- Object selection is not useful here (98–99 % of the candidates are true; it removes a few small true objects that STM matches) — unlike spots.
+- Next: recover the never-segmented nuclei (more permissive EDM segmentation + selection by track context, or alternatives from the EDM below the segmentation threshold); divisions into 3 (one curated case; Max. Children 2).
+
+### Preliminary: mother machine, phase contrast (stopped; the user chose the nuclei dataset)
+
+Setup: `Muse/DatasetMotherMachinePhaseConstrast/*_DN` (phase contrast, mother machine, curated class 1 *Bacteria*, splits allowed): held-out selection `ds_noError_eval` (`ds_noError_test` contains the same tracks; the network was trained on `ds_noError(_ext)`), 13 microchannel tracks with curated bacteria in 5 datasets (MutH_150120_DN: its eval track has no curated bacteria, skipped). Model `distnet2d_mm_phase_D3ASA16_der2` with the DiSTNet2D configuration of MutH_140115_DN class 7 (input window 5 + next, link distance tolerance 10 px, no gap, no post-processing), applied in memory to class 3 in every dataset (parent: extended microchannel crops, selection `ds_noError_eval_ext`). CPU only (TensorFlow without GPU): ~1 s / frame on the loaded machine, i.e. ~14 min per 1,000-frame track, once (Prediction Cache); re-segmenting a track from the cache takes ~20 s. AOGM with CTC weights, overlap matching.
+
+Observations on MutH_140115_DN (1 test track of 991 frames, 4,085 curated bacteria, 403 divisions):
+
+| linker | AOGM | TRA | FN | FP | NS | ED | EA | EC |
+|---|---|---|---|---|---|---|---|---|
+| greedy (configured) | 484.5 | 0.9897 | 3 | 58 | 29 | 70 | 17 | 156 |
+| ILP, link distance MEAN (forward + backward) / 2 | 1,183 | 0.9748 | 10 | 38 | 29 | 29 | 338 | 364 |
+| ILP, link distance MIN, calibrated object rewards | 525 | 0.9888 | 9 | 42 | 29 | 56 | 24 | 156 |
+| ILP, MIN, no object selection | 484 | 0.9897 | 3 | 58 | 29 | 69 | 18 | 155 |
+
+- **Link distance**: with MEAN, the ILP missed most divisions (EA ≈ EC ≈ 340): the forward displacement of a dividing cell (median over the mother) points into one daughter only, so the link to the other daughter is far in the forward direction. MIN (a link is possible when one of the two objects points into the other) is what the greedy matching does (one-way links), and gives the right number of divisions (419 vs 403 curated): it is the default.
+- **Without object selection, the ILP reproduces the greedy result** (AOGM 484 vs 484.5): with these predictions the greedy matching is already near the optimum of the linking model; remaining errors come from the segmentation. Of the greedy AOGM, ~233 come from objects (FN × 10 + FP + NS × 5) and ~250 from links, of which EC (156, identical for all linkers) are link-type changes caused by segmentation errors around divisions (under-segmented daughters, division one frame off). Only ED + EA (~90) can be changed by the linker.
+- **Object selection** (calibrated PROBABILITY reward, quality = max EDM; calibration: P = 0.5 at max EDM 6.3, slope 3.0, 99 % of candidates are true) removes 16 false objects but also 6 true ones; with CTC weights (FN = 10 FP) this is a loss on the test track, a gain on the training tracks (659 vs 706).
+- **Solver**: a microchannel track is one connected component (up to ~7,000 objects, ~1.2 candidate links per object with MIN). The LP relaxation is integral except in a few places, but the fractional part is the whole component; the relaxation-based branch-and-bound re-solved the whole LP at each node (~2 s) and did not finish (> 1 h without time limit, incomplete at 30 s, CP-SAT fallback gap up to 17.6). The MIP solver bundled with OR-Tools 9.9 (SCIP, `ILPSolver.mipSolver`) now runs first on fractional parts: optimal in 0.5–23 s on these components (one reached the 30 s limit with a feasible solution). Same AOGM as the fallback here, but exact. No OR-Tools upgrade needed.

@@ -46,12 +46,59 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
     }
 
     @Override
+    ILPSolver<S> duplicate(CandidateGraph<S> graph) {
+        ILPSolver<S> res = new ILPSolver<>(graph, costs);
+        copyParameters(res);
+        res.lpPresolve = lpPresolve;
+        res.lpPresolveMinNodes = lpPresolveMinNodes;
+        res.incumbentTimeLimit = incumbentTimeLimit;
+        res.maxBranchAndBoundNodes = maxBranchAndBoundNodes;
+        return res;
+    }
+
+    @Override
     void solveComponent(int[] nodes, int workers) {
+        if (hasCoverGroups(nodes)) { // segmentation alternatives: the whole component with the MIP solver (the reduced-cost fixing splits components by links, which would separate exclusive objects), CP-SAT as fallback
+            List<Integer> edgeIdx = new ArrayList<>();
+            for (int v : nodes) for (int e : graph.outgoing(v)) edgeIdx.add(e);
+            int mip = mipSolver == null ? 0 : solveWithMIP(nodes, null, timeLimit);
+            if (mip == 2) {
+                addObjective(evaluate(nodes, edgeIdx));
+                return;
+            }
+            boolean[][] best = mip == 1 ? saveSelection(nodes, edgeIdx) : null;
+            double bestValue = mip == 1 ? evaluate(nodes, edgeIdx) : Double.POSITIVE_INFINITY;
+            try {
+                solveRestricted(nodes, workers, null);
+                if (best != null && evaluate(nodes, edgeIdx) > bestValue) restoreSelection(nodes, edgeIdx, best);
+            } catch (RuntimeException e) {
+                if (best == null) throw e;
+                restoreSelection(nodes, edgeIdx, best);
+            }
+            addObjective(evaluate(nodes, edgeIdx));
+            return;
+        }
         if (lpPresolve && !costs.hasTrackLevelTerms() && nodes.length >= lpPresolveMinNodes) {
             solveWithReducedCostFixing(nodes, workers);
             return;
         }
         addObjective(solveRestricted(nodes, workers, null));
+    }
+
+    boolean hasCoverGroups(int[] nodes) {
+        if (graph.coverGroups.isEmpty()) return false;
+        for (int v : nodes) if (graph.inCoverGroup(v)) return true;
+        return false;
+    }
+
+    /**
+     * @return cover groups whose objects are all in {@param nodes} (a component contains whole groups)
+     */
+    List<int[]> coverGroups(int[] nodes) {
+        if (graph.coverGroups.isEmpty()) return Collections.emptyList();
+        Set<int[]> res = new LinkedHashSet<>();
+        for (int v : nodes) res.addAll(graph.coverGroups(v));
+        return new ArrayList<>(res);
     }
 
     int[] filter(int[] edges, boolean[] allowed) {
@@ -149,6 +196,44 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         return new int[]{integral + multi.size(), integral, multi.size()};
     }
 
+    /**
+     * MIP solver of OR-Tools (e.g. SCIP, bundled with ortools-java) tried first on parts whose relaxation is fractional, before CP-SAT + branch-and-bound on the relaxation. null: not used.
+     * On DiSTNet2D parent tracks (one component of several thousand objects, a few fractional regions), the relaxation-based branch-and-bound re-solves the whole relaxation at each node (seconds) and did not finish within 30 s, and CP-SAT left gaps; the MIP solver closes them (its own presolve, cuts and warm-started dual simplex)
+     */
+    static String mipSolver = System.getProperty("bacmman.ilp.mipSolver", "SCIP").isEmpty() ? null : System.getProperty("bacmman.ilp.mipSolver", "SCIP");
+
+    /**
+     * Solves a part (compact model without track-level terms, costs rounded as in CP-SAT) with the MIP solver {@link #mipSolver}. The solution, if any, is recorded in selectedNodes / selectedEdges
+     * @return 2 if the recorded solution is optimal, 1 if a (non-proven) solution is recorded, 0 if none
+     */
+    int solveWithMIP(int[] nodes, boolean[] allowed, double timeLimitSeconds) {
+        List<Integer> edgeIdx = new ArrayList<>();
+        for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
+        long t0 = System.currentTimeMillis();
+        LPModel model = buildLP(nodes, edgeIdx, allowed, mipSolver);
+        if (model == null) {
+            logger.warn("MIP solver {} not available", mipSolver);
+            mipSolver = null;
+            return 0;
+        }
+        try {
+            for (com.google.ortools.linearsolver.MPVariable v : model.branchable()) v.setInteger(true);
+            if (timeLimitSeconds > 0) model.lp.setTimeLimit((long) (timeLimitSeconds * 1000));
+            com.google.ortools.linearsolver.MPSolverParameters params = new com.google.ortools.linearsolver.MPSolverParameters();
+            params.setDoubleParam(com.google.ortools.linearsolver.MPSolverParameters.DoubleParam.RELATIVE_MIP_GAP, Math.max(relativeGapLimit, 1e-9));
+            com.google.ortools.linearsolver.MPSolver.ResultStatus status = model.lp.solve(params);
+            boolean optimal = com.google.ortools.linearsolver.MPSolver.ResultStatus.OPTIMAL.equals(status);
+            if (optimal || com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status)) {
+                for (int v : nodes) selectedNodes[v] = model.x.get(v).solutionValue() > 0.5;
+                for (int e : edgeIdx) selectedEdges[e] = model.xe.get(e).solutionValue() > 0.5;
+            }
+            if (verbose || logger.isDebugEnabled()) logger.info("{}: {} objects, {} links: {}, objective {} ({}ms)", mipSolver, nodes.length, edgeIdx.size(), status, optimal || com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status) ? model.lp.objective().value() : Double.NaN, System.currentTimeMillis() - t0);
+            return optimal ? 2 : (com.google.ortools.linearsolver.MPSolver.ResultStatus.FEASIBLE.equals(status) ? 1 : 0);
+        } finally {
+            model.delete();
+        }
+    }
+
     /** time limit (s) of the CP-SAT search that provides the first solution of a part whose relaxation is fractional */
     double incumbentTimeLimit = 2;
     long maxBranchAndBoundNodes = 100000;
@@ -158,14 +243,51 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      */
     void solveFractionalPart(int[] part, int workers, boolean[] allowed, double lowerBound) {
         double tl = timeLimit;
-        double incumbent;
-        incumbent = solveRestrictedWithTimeLimit(part, workers, allowed, lowerBound, incumbentTimeLimit);
-        if (incumbent <= lowerBound + 0.5 / SCALE) return; // optimal
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : part) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
-        double incEval = Double.isNaN(incumbent) ? Double.POSITIVE_INFINITY : evaluate(part, edgeIdx);
-        boolean complete = branchAndBound(part, allowed, incEval, maxBranchAndBoundNodes, tl);
-        if (!complete) solveRestricted(part, workers, allowed, lowerBound); // fall back on CP-SAT
+        int mip = mipSolver == null ? 0 : solveWithMIP(part, allowed, tl);
+        if (mip == 2) return; // optimal
+        // best solution found so far (a later step that fails or finds a worse solution does not replace it)
+        boolean[][] best = mip == 1 ? saveSelection(part, edgeIdx) : null;
+        double bestValue = mip == 1 ? evaluate(part, edgeIdx) : Double.POSITIVE_INFINITY;
+        double incumbent = solveRestrictedWithTimeLimit(part, workers, allowed, lowerBound, incumbentTimeLimit);
+        if (!Double.isNaN(incumbent)) {
+            double v = evaluate(part, edgeIdx);
+            if (v <= lowerBound + 0.5 / SCALE) return; // optimal
+            if (v < bestValue) {
+                bestValue = v;
+                best = saveSelection(part, edgeIdx);
+            }
+        }
+        if (best != null) restoreSelection(part, edgeIdx, best);
+        boolean complete = branchAndBound(part, allowed, bestValue, maxBranchAndBoundNodes, tl); // records only better solutions
+        if (complete) return;
+        if (best != null) {
+            bestValue = evaluate(part, edgeIdx);
+            best = saveSelection(part, edgeIdx);
+        }
+        try {
+            solveRestricted(part, workers, allowed, lowerBound); // fall back on CP-SAT
+            if (best != null && evaluate(part, edgeIdx) > bestValue) restoreSelection(part, edgeIdx, best);
+        } catch (RuntimeException e) {
+            if (best == null) throw e;
+            restoreSelection(part, edgeIdx, best);
+            logger.warn("component of {} objects: CP-SAT found no solution within the time limit, best solution of the MIP solver / branch-and-bound kept (cost {}, lower bound {})", part.length, bestValue, lowerBound);
+        }
+    }
+
+    boolean[][] saveSelection(int[] nodes, List<Integer> edgeIdx) {
+        boolean[][] res = new boolean[2][];
+        res[0] = new boolean[nodes.length];
+        for (int i = 0; i < nodes.length; ++i) res[0][i] = selectedNodes[nodes[i]];
+        res[1] = new boolean[edgeIdx.size()];
+        for (int i = 0; i < edgeIdx.size(); ++i) res[1][i] = selectedEdges[edgeIdx.get(i)];
+        return res;
+    }
+
+    void restoreSelection(int[] nodes, List<Integer> edgeIdx, boolean[][] sel) {
+        for (int i = 0; i < nodes.length; ++i) selectedNodes[nodes[i]] = sel[0][i];
+        for (int i = 0; i < edgeIdx.size(); ++i) selectedEdges[edgeIdx.get(i)] = sel[1][i];
     }
 
     /**
@@ -252,8 +374,17 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * Linear relaxation of the compact model without track-level terms (costs rounded as in CP-SAT), restricted to the allowed links. The caller must call {@link LPModel#delete()}
      */
     LPModel buildLP(int[] nodes, List<Integer> edgeIdx, boolean[] allowed) {
+        return buildLP(nodes, edgeIdx, allowed, "GLOP");
+    }
+
+    /**
+     * @param solverId OR-Tools linear solver (GLOP: linear relaxation; a MIP solver such as SCIP: variables are continuous, see {@link LPModel#branchable()} to make them integral)
+     * @return model, null if the solver is not available
+     */
+    LPModel buildLP(int[] nodes, List<Integer> edgeIdx, boolean[] allowed, String solverId) {
         LPModel model = new LPModel();
-        com.google.ortools.linearsolver.MPSolver lp = com.google.ortools.linearsolver.MPSolver.createSolver("GLOP");
+        com.google.ortools.linearsolver.MPSolver lp = com.google.ortools.linearsolver.MPSolver.createSolver(solverId);
+        if (lp == null) return null;
         model.lp = lp;
         {
             com.google.ortools.linearsolver.MPObjective o = lp.objective();
@@ -262,11 +393,15 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             List<Object[]> attached = model.attached;
             Map<Integer, com.google.ortools.linearsolver.MPVariable> x = model.x, xe = model.xe, s = model.s, m = model.m;
             for (int v : nodes) {
-                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(costs.selectObjects || isSecondary(v) ? 0 : 1, 1, "x" + v);
+                com.google.ortools.linearsolver.MPVariable xv = lp.makeNumVar(isFixed(v) || !(costs.selectObjects || isSecondary(v) || graph.inCoverGroup(v)) ? 1 : 0, 1, "x" + v);
                 x.put(v, xv);
                 double c = round(nodeCost[v]);
                 o.setCoefficient(xv, c);
                 attached.add(new Object[]{v, xv, c});
+            }
+            for (int[] g : coverGroups(nodes)) { // segmentation alternatives: at most one (all objects kept: exactly one) object of each group
+                com.google.ortools.linearsolver.MPConstraint cg = lp.makeConstraint(costs.selectObjects ? 0 : 1, 1);
+                for (int v : g) cg.setCoefficient(x.get(v), 1);
             }
             Map<Integer, Double> edgeObjCost = new HashMap<>(edgeIdx.size() * 2);
             for (int e : edgeIdx) {
@@ -521,7 +656,13 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         for (int v : nodes) {
             BoolVar xv = model.newBoolVar("x" + v);
             x.put(v, xv);
-            if (!costs.selectObjects && !isSecondary(v)) model.addEquality(xv, 1);
+            if (isFixed(v) || (!costs.selectObjects && !isSecondary(v) && !graph.inCoverGroup(v))) model.addEquality(xv, 1);
+        }
+        for (int[] g : coverGroups(nodes)) { // segmentation alternatives
+            Literal[] lits = new Literal[g.length];
+            for (int i = 0; i < g.length; ++i) lits[i] = x.get(g[i]);
+            if (costs.selectObjects) model.addAtMostOne(lits);
+            else model.addExactlyOne(lits);
         }
         List<Integer> edgeIdx = new ArrayList<>();
         for (int v : nodes) for (int e : filter(graph.outgoing(v), allowed)) edgeIdx.add(e);
@@ -620,7 +761,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * </ul>
      */
     void addTrackLevelTerms(CpModel model, LinearExprBuilder obj, int[] nodes, List<Integer> edgeIdx, Map<Integer, BoolVar> x, Map<Integer, BoolVar> xe, Map<Integer, BoolVar> s, Map<Integer, BoolVar> m) {
-        BorderInfo<S> border = problem.getBorderInfo();
+        BorderInfo<S> border = border();
         boolean hard = hardRules();
         // continuation links
         Map<Integer, BoolVar> c = new HashMap<>(edgeIdx.size() * 2);
@@ -664,7 +805,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             for (int e : edgeIdx) {
                 CandidateGraph.Edge ed = graph.edges.get(e);
                 if (ed.frameDiff <= 1) continue;
-                if (!problem.isHighQuality(graph.nodes.get(ed.source))) model.addImplication(c.get(e), t.get(ed.source).not());
+                if (!problem.isHighQuality(graph.nodes.get(ed.source)) && !inherited(ed.source)) model.addImplication(c.get(e), t.get(ed.source).not());
                 if (!problem.isHighQuality(graph.nodes.get(ed.target))) model.addImplication(c.get(e), u.get(ed.target).not());
             }
         }
@@ -677,7 +818,8 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             Map<Integer, IntVar> h = new HashMap<>(nodes.length * 2);
             for (int v : nodes) h.put(v, model.newIntVar(0, n, "hq" + v));
             for (int v : nodes) {
-                int hq = problem.isHighQuality(graph.nodes.get(v)) ? 1 : 0;
+                TrackState st = initialState(v);
+                int hq = st != null ? Math.min(n, st.hqCount) : problem.isHighQuality(graph.nodes.get(v)) ? 1 : 0;
                 model.addLessOrEqual(h.get(v), hq).onlyEnforceIf(t.get(v));
                 model.addGreaterOrEqual(h.get(v), n).onlyEnforceIf(u.get(v));
             }
@@ -691,16 +833,24 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         if (hard && !Double.isNaN(costs.minMeanQuality) && problem.hasQuality()) {
             Map<Integer, Long> delta = new HashMap<>(nodes.length * 2);
             long lo = 0, hi = 0;
+            Map<Integer, Long> start = new HashMap<>(nodes.length * 2); // value at a track start (inherited sum for objects whose track started outside of the graph)
             for (int v : nodes) {
                 long d = scale(problem.getQuality(graph.nodes.get(v)) - costs.minMeanQuality);
                 delta.put(v, d);
                 if (d < 0) lo += d;
                 else hi += d;
+                TrackState st = initialState(v);
+                long s0 = st != null ? scale(st.qualitySum) : d;
+                start.put(v, s0);
+                if (st != null) {
+                    if (s0 < 0) lo += s0;
+                    else hi += s0;
+                }
             }
             Map<Integer, IntVar> q = new HashMap<>(nodes.length * 2);
             for (int v : nodes) q.put(v, model.newIntVar(lo, hi, "q" + v));
             for (int v : nodes) {
-                model.addEquality(q.get(v), delta.get(v)).onlyEnforceIf(t.get(v));
+                model.addEquality(q.get(v), start.get(v)).onlyEnforceIf(t.get(v));
                 model.addGreaterOrEqual(q.get(v), 0).onlyEnforceIf(u.get(v));
             }
             for (int e : edgeIdx) {
@@ -722,23 +872,24 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
      * On a chain, this is a shortest-path problem over (object, age) states, whose linear relaxation is integral.
      */
     void addTrackLengthStates(CpModel model, LinearExprBuilder obj, int[] nodes, List<Integer> edgeIdx, Map<Integer, BoolVar> x, Map<Integer, BoolVar> c, Map<Integer, BoolVar> t) {
-        BorderInfo<S> border = problem.getTrackLengthBorderInfo();
+        BorderInfo<S> border = lengthBorder();
         int minF = Integer.MAX_VALUE, maxF = Integer.MIN_VALUE;
         for (int v : nodes) {
             int f = graph.nodes.get(v).getFrame();
             minF = Math.min(minF, f);
             maxF = Math.max(maxF, f);
         }
-        final int K = maxAgeState(maxF - minF);
+        int inheritedAge = maxInheritedAge(nodes);
+        final int K = maxAgeState(maxF - minF + inheritedAge);
         final boolean saturated = costs.maxTrackLength <= 0;
-        boolean anyStartBorder = Arrays.stream(nodes).anyMatch(v -> border.isStartBorder(graph.nodes.get(v)));
+        boolean anyStartBorder = Arrays.stream(nodes).anyMatch(v -> initialState(v) != null ? initialState(v).border : border.isStartBorder(graph.nodes.get(v)));
         boolean softCost = costs.trackLength != null && costs.trackLengthWeight != 0;
         boolean hardMin = hardRules() && costs.minTrackLength > 1;
         int nLayers = anyStartBorder && (softCost || hardMin) ? 2 : 1;
         // states
         Map<Integer, BoolVar[][]> z = new HashMap<>(nodes.length * 2);
         for (int v : nodes) {
-            int maxK = Math.min(K, graph.nodes.get(v).getFrame() - minF); // a track cannot be older than the component
+            int maxK = Math.min(K, graph.nodes.get(v).getFrame() - minF + inheritedAge); // a track cannot be older than the component (plus inherited ages)
             BoolVar[][] zv = new BoolVar[nLayers][maxK + 1];
             LinearExprBuilder sum = LinearExpr.newBuilder();
             for (int l = 0; l < nLayers; ++l) {
@@ -759,8 +910,10 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 in[l][k] = LinearExpr.newBuilder();
                 out[l][k] = LinearExpr.newBuilder();
             }
-            int startLayer = nLayers == 2 && border.isStartBorder(graph.nodes.get(v)) ? 1 : 0;
-            in[startLayer][0].add(t.get(v));
+            TrackState st = initialState(v);
+            int startLayer = nLayers == 2 && (st != null ? st.border : border.isStartBorder(graph.nodes.get(v))) ? 1 : 0;
+            int startAge = st != null ? Math.min(st.age, zv[startLayer].length - 1) : 0; // a track that started outside of the graph continues with its age
+            in[startLayer][startAge].add(t.get(v));
             inflow.put(v, in);
             outflow.put(v, out);
         }
@@ -805,6 +958,11 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 }
             }
         }
+    }
+
+    boolean inherited(int v) {
+        TrackState st = initialState(v);
+        return st != null && st.age > 0;
     }
 
     /**

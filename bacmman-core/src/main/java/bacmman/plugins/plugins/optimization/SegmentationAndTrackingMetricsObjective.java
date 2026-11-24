@@ -17,6 +17,14 @@ public class SegmentationAndTrackingMetricsObjective implements TrackingObjectiv
     final SegmentationAndTrackingMetrics metrics = new SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
     static final String[] ERRORS = new String[]{"FalsePositive", "FalseNegative", "OverSegmentation", "UnderSegmentationInter", "UnderSegmentationIntra", "FalsePositiveLink", "FalseNegativeLink"};
 
+    /**
+     * @param filters filters selecting the objects that are evaluated (see {@link SegmentationAndTrackingMetrics#setObjectFilters})
+     */
+    public SegmentationAndTrackingMetricsObjective setObjectFilters(bacmman.plugins.PostFilterFeature... filters) {
+        metrics.setObjectFilters(filters);
+        return this;
+    }
+
     public SegmentationAndTrackingMetricsObjective setTrackingMetrics(boolean tracking) {
         metrics.setTrackingMetrics(tracking);
         return this;

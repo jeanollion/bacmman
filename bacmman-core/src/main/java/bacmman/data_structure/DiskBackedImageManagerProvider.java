@@ -42,21 +42,30 @@ public class DiskBackedImageManagerProvider {
         return manager;
     }
 
+    /**
+     * @param position name of the position
+     * @param tmpDir temporary directory of the position: it identifies the manager, so that positions of different datasets with the same name (e.g. a dataset opened for parameter optimization while another one is opened in the GUI) do not share (and close) each other's manager
+     */
     public DiskBackedImageManagerImageDAO getImageDAOManager(String position, ImageDAO imageDAO, String tmpDir, boolean replaceIfExisting) {
-        DiskBackedImageManager manager = managers.get(position);
+        String key = imageDAOKey(position, tmpDir);
+        DiskBackedImageManager manager = managers.containsKey(key) ? managers.get(key) : null;
         if (manager == null || replaceIfExisting) {
             synchronized (managers) {
-                manager = managers.get(position);
+                manager = managers.containsKey(key) ? managers.get(key) : null;
                 if (manager == null || replaceIfExisting) {
                     if (manager!=null) manager.close();
                     manager = new DiskBackedImageManagerImageDAO(position, imageDAO, tmpDir);
-                    managers.put(position, manager);
+                    managers.put(key, manager);
                     manager.startDaemon(DiskBackedImageManager.memoryFraction, DiskBackedImageManager.timeInterval);
                 }
             }
         }
         if (!(manager instanceof DiskBackedImageManagerImageDAO)) throw new RuntimeException("Image manager at position "+position+" is not a DiskBackedImageManagerImageDAO");
         return (DiskBackedImageManagerImageDAO)manager;
+    }
+
+    static String imageDAOKey(String position, String tmpDir) {
+        return "ImageDAO:" + (tmpDir == null ? position : Paths.get(tmpDir).toAbsolutePath().normalize() + "#" + position);
     }
 
     public synchronized DiskBackedImageManager getManager(SegmentedObject segmentedObject) {
@@ -75,8 +84,12 @@ public class DiskBackedImageManagerProvider {
         }
     }
 
+    /** system property: directory of temporary files, instead of a "tmp" folder inside the dataset (e.g. datasets opened read-only by benchmarks) */
+    public static final String TMP_DIR_PROPERTY = "bacmman.tmpDir";
+
     public static String getTempDirectory(Path parent, boolean createIfNotExisting) {
-        Path tmp = parent.resolve("tmp");
+        String root = System.getProperty(TMP_DIR_PROPERTY);
+        Path tmp = root == null || root.isEmpty() ? parent.resolve("tmp") : Paths.get(root).resolve(parent.toAbsolutePath().normalize().toString().replaceAll("[^A-Za-z0-9._-]", "_")).resolve("tmp");
         if (!Files.exists(tmp)) {
             if (createIfNotExisting) {
                 try {

@@ -19,6 +19,10 @@ import java.util.stream.Collectors;
  */
 public class DatasetExportTasks {
     public static DatasetExportTask getPixMClassDatasetTask(MasterDAO mDAO, int[] channelIndices, int[] objectClasses, ExtractZAxisParameter.ExtractZAxisConfig extractZ, List<String> selections, String outputFile, int compression) throws IllegalArgumentException {
+        return getPixMClassDatasetTask(mDAO, channelIndices, objectClasses, false, false, extractZ, selections, outputFile, compression);
+    }
+    public static DatasetExportTask getPixMClassDatasetTask(MasterDAO mDAO, int[] channelIndices, int[] objectClasses, boolean autoContours, boolean contourLowConnectivity, ExtractZAxisParameter.ExtractZAxisConfig extractZ, List<String> selections, String outputFile, int compression) throws IllegalArgumentException {
+        if (autoContours && objectClasses.length!=2) throw new IllegalArgumentException("Automatic contours: select 2 object classes: background and foreground");
         if (objectClasses.length!=2 && objectClasses.length!=3) throw new IllegalArgumentException("Select 2 or 3 object classes: background, foreground (and contours)");
         if (!Utils.objectsAllHaveSameProperty(Arrays.stream(objectClasses).boxed().collect(Collectors.toList()), mDAO.getExperiment().experimentStructure::getParentObjectClassIdx)) {
             throw new IllegalArgumentException("All selected object classes must have same parent object class");
@@ -28,7 +32,7 @@ public class DatasetExportTasks {
         ExperimentStructure xp = mDAO.getExperiment().experimentStructure;
         String[] channelNames = xp.getChannelNames();
         for (int c : channelIndices) features.add(new FeatureExtractor.Feature( channelNames[c], new RawImage().setExtractZDim(extractZ).setByChannel(true), c));
-        features.add(new FeatureExtractor.Feature( new MultiClass(objectClasses).setExtractZ(extractZ), objectClasses[0] ));
+        features.add(new FeatureExtractor.Feature( new MultiClass(objectClasses).setAutoContours(autoContours, contourLowConnectivity).setExtractZ(extractZ), objectClasses[0] ));
 
         int[] dims = new int[]{0, 0};
         int[] eraseContoursOC = new int[0];

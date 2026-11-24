@@ -1,0 +1,709 @@
+package bacmman.processing.linking.ilp;
+
+import bacmman.configuration.experiment.Experiment;
+import bacmman.configuration.parameters.*;
+import bacmman.core.Core;
+import bacmman.data_structure.ProcessingSteps;
+import bacmman.data_structure.Selection;
+import bacmman.data_structure.MasterDAOFactory;
+import bacmman.data_structure.dao.MasterDAO;
+import bacmman.plugins.Linker;
+import bacmman.plugins.ProcessingPipeline;
+import bacmman.plugins.plugins.linkers.ILPLinker;
+import bacmman.processing.optimization.CuratedTracks;
+import bacmman.processing.optimization.ObjectiveScore;
+import bacmman.processing.optimization.ParameterSpec;
+import bacmman.processing.optimization.ProcessingOptimizer;
+import org.junit.Assume;
+import org.junit.Test;
+
+import java.nio.file.Paths;
+import java.util.*;
+
+/**
+ * DiSTNet2D tracking on curated bacteria (mother machine, phase contrast): greedy matching (+ post-processing) vs global linking (ILPLinker) from the same predictions, on the same segmentation.
+ * The DiSTNet2D pipeline is read from one dataset ({@code -Ddn.pipeline=DIR:CLASS}) and applied, in memory, to the processed class of each dataset (parent: extended microchannels, as used to train the network). Curated objects: class {@code dn.curatedClass} in the selection {@code dn.scope}; processed parents: selection {@code dn.parents}. Tracks of all datasets are pooled and split alternately into train / test halves.
+ * Predictions are cached on disk ({@code -Ddn.cache=DIR}, DiSTNet2D Prediction Cache): the network runs once per parent track.
+ * Run with -Ddn.datasets=DIR1,DIR2 -Ddn.pipeline=DIR:7 -Ddn.cache=DIR [-Ddn.processedClass=3 -Ddn.curatedClass=1 -Ddn.scope=ds_noError_eval -Ddn.parents=ds_noError_eval_ext -Ddn.maxEvaluations=40 -Ddn.variants=G,GNP,GT,ILPN,ILP,ILPT,ILPTPP (G: greedy as configured, NP: without post-processing, PP: with post-processing (configured or default SOLVE_SPLIT_MERGE; ILP variants have none otherwise), T: tuned on the train half (ILPTPP: parameters of ILPT + post-processing), N: no object selection) [-Ddn.positions=1,2: whole positions curated, processed class = curated class] -Ddn.ilp.set=Name=value;... -Ddn.tuneLinkDistance=false -Ddn.timeLimit=30] -Dbacmman.tmpDir=DIR
+ */
+public class DiSTNet2DLinkingBenchmark {
+
+    static void log(String s) {
+        System.out.println("DNB " + s);
+    }
+
+    static Parameter findByName(Parameter root, String name) {
+        return ProcessingOptimizationBenchmark.findByName(root, name);
+    }
+
+    static void forEach(Parameter root, java.util.function.Consumer<Parameter> c) {
+        c.accept(root);
+        if (root instanceof ContainerParameter) for (Object ch : ((ContainerParameter<?, ?>) root).getChildren()) forEach((Parameter) ch, c);
+    }
+
+    static ParameterSpec spec(PluginParameter<ProcessingPipeline> root, String name, double min, double max, boolean log) {
+        NumberParameter<?> p = ParameterSpec.find(root, name);
+        if (p == null) throw new IllegalArgumentException("Parameter not found: " + name);
+        return ParameterSpec.of(root, p).setRange(min, max).setLogScale(log);
+    }
+
+    static void set(PluginParameter<ProcessingPipeline> root, String name, double value) {
+        NumberParameter<?> p = ParameterSpec.find(root, name);
+        if (p == null) throw new IllegalArgumentException("Parameter not found: " + name);
+        p.setValue(value);
+    }
+
+    static void setChoice(PluginParameter<ProcessingPipeline> root, String name, String value) {
+        AbstractChoiceParameter<?, ?> c = ProcessingOptimizationBenchmark.findChoice(root, name);
+        if (c == null) throw new IllegalArgumentException("Choice not found: " + name);
+        c.setSelectedItem(value);
+    }
+
+    static void setBool(PluginParameter<ProcessingPipeline> root, String name, boolean value) {
+        Parameter p = findByName(root, name);
+        if (p instanceof ConditionalParameter) p = ((ConditionalParameter<?>) p).getActionableParameter();
+        ((BooleanParameter) p).setSelected(value);
+    }
+
+    /**
+     * Sets the post-processing of DiSTNet2D: none, or the configured one ({@param configured}: JSON of the configured list), or the default SOLVE_SPLIT_MERGE if none is configured
+     */
+    static void setPostProcessing(PluginParameter<ProcessingPipeline> root, boolean on, Object configured) {
+        SimpleListParameter pp = (SimpleListParameter) findByName(root, "Post-processing");
+        pp.removeAllElements();
+        if (!on) return;
+        if (configured != null) pp.initFromJSONEntry(configured);
+        if (pp.getChildCount() == 0) pp.insert(pp.createChildInstance());
+    }
+
+    static PluginParameter<ProcessingPipeline> withILP(PluginParameter<ProcessingPipeline> base) {
+        PluginParameter<ProcessingPipeline> pp = base.duplicate();
+        ((PluginParameter<Linker>) findByName(pp, "Linking Algorithm")).setPlugin(new ILPLinker());
+        setPostProcessing(pp, false, null); // the ILP replaces greedy matching + post-processing; variants with suffix PP add it back
+        double tol = ParameterSpec.find(pp, "Link Distance Tolerance").getDoubleValue();
+        set(pp, "Maximum Linking Distance (FTF)", tol); // greedy equivalent: tolerance of the pointing distance
+        set(pp, "Maximum Frame Gap", 0);
+        set(pp, "Maximum Linking Distance", tol);
+        setBool(pp, "Allow splitting", Boolean.parseBoolean(System.getProperty("dn.ilp.split", "true"))); // false when the curated objects do not divide
+        set(pp, "Time Limit", Double.parseDouble(System.getProperty("dn.timeLimit", "30"))); // per component: a parent track is one large component, its fractional parts can make branch-and-bound very long
+        applyOverrides(pp, System.getProperty("dn.ilp.set", ""));
+        return pp;
+    }
+
+    /**
+     * @param overrides name=value;... (numbers or choices)
+     */
+    static void applyOverrides(PluginParameter<ProcessingPipeline> pp, String overrides) {
+        for (String kv : overrides.split(";")) {
+            if (kv.trim().isEmpty()) continue;
+            String[] e = kv.split("=");
+            AbstractChoiceParameter<?, ?> c = ProcessingOptimizationBenchmark.findChoice(pp, e[0].trim());
+            if (c != null) c.setSelectedItem(e[1].trim());
+            else set(pp, e[0].trim(), Double.parseDouble(e[1].trim()));
+            log("override: " + e[0].trim() + "=" + e[1].trim());
+        }
+    }
+
+    /**
+     * @return number of objects with at least 2 next objects: curated, result (test tracks, current state)
+     */
+    static int[] divisions(List<CuratedTracks.Track> tracks, int oc) {
+        int[] res = new int[2];
+        for (CuratedTracks.Track t : tracks) {
+            bacmman.processing.optimization.CuratedSample s = t.sample(oc);
+            for (List<bacmman.data_structure.SegmentedObject> l : s.groundTruth.values()) for (bacmman.data_structure.SegmentedObject o : l) if (bacmman.data_structure.SegmentedObjectEditor.getNext(o).count() >= 2) ++res[0];
+            for (List<bacmman.data_structure.SegmentedObject> l : s.result.values()) for (bacmman.data_structure.SegmentedObject o : l) if (bacmman.data_structure.SegmentedObjectEditor.getNext(o).count() >= 2) ++res[1];
+        }
+        return res;
+    }
+
+    @Test
+    public void run() throws Exception {
+        String datasets = System.getProperty("dn.datasets");
+        Assume.assumeTrue(datasets != null);
+        Core.getCore();
+        int maxEval = Integer.getInteger("dn.maxEvaluations", 40);
+        int processedOC = Integer.getInteger("dn.processedClass", 3), curatedOC = Integer.getInteger("dn.curatedClass", 1);
+        List<String> variants = Arrays.asList(System.getProperty("dn.variants", "G,GNP,GT,ILPN,ILP,ILPT,ILPTPP").split(","));
+        String[] pipelineRef = System.getProperty("dn.pipeline").split(":");
+        String cache = System.getProperty("dn.cache");
+
+        // DiSTNet2D pipeline
+        PluginParameter<ProcessingPipeline> pipeline;
+        {
+            MasterDAO<?, ?> db = MasterDAOFactory.getDAO(Paths.get(pipelineRef[0]));
+            db.setConfigurationReadOnly(true);
+            PluginParameter<ProcessingPipeline> attached = db.getExperiment().getStructure(Integer.parseInt(pipelineRef[1])).getProcessingPipelineParameter();
+            Map<FileChooser, String> absolute = new LinkedHashMap<>();
+            forEach(attached, p -> {
+                if (p instanceof FileChooser && ((FileChooser) p).getFirstSelectedFilePath() != null) absolute.put((FileChooser) p, ((FileChooser) p).getFirstSelectedFilePath());
+            });
+            pipeline = attached.duplicate();
+            List<String> abs = new ArrayList<>(absolute.values());
+            List<FileChooser> dup = new ArrayList<>();
+            forEach(pipeline, p -> {
+                if (p instanceof FileChooser && ((FileChooser) p).getFirstSelectedFilePath() != null) dup.add((FileChooser) p);
+            });
+            for (int i = 0; i < dup.size(); ++i) dup.get(i).setSelectedFilePath(abs.get(i));
+            log("pipeline files: " + abs);
+            // DefaultEngine needs the experiment and the user properties: replaced by TF2engine with the same parameters
+            PluginParameter<bacmman.plugins.DLEngine> dl = (PluginParameter<bacmman.plugins.DLEngine>) findByName(pipeline, "DLEngine");
+            if ("DefaultEngine".equals(dl.getPluginName())) {
+                bacmman.plugins.DLEngine tf = new bacmman.plugins.plugins.dl_engines.TF2engine();
+                ParameterUtils.setContent(Arrays.asList(tf.getParameters()), dl.getParameters());
+                dl.setPlugin(tf);
+                log("DefaultEngine replaced by TF2engine: " + dl.toJSONEntry());
+            }
+            db.unlockConfiguration();
+        }
+        ((FileChooser) findByName(pipeline, "Prediction Cache")).setSelectedFilePath(cache);
+        applyOverrides(pipeline, System.getProperty("dn.set", "")); // e.g. Batch Size=4 (GPU memory)
+        log("pipeline: " + pipeline.toJSONEntry());
+
+        Object configuredPP = findByName(pipeline, "Post-processing").toJSONEntry();
+        log("configured post-processing: " + configuredPP);
+        // curated tracks of all datasets
+        List<CuratedTracks.Track> all = new ArrayList<>();
+        List<MasterDAO<?, ?>> dbs = new ArrayList<>();
+        String positions = System.getProperty("dn.positions");
+        for (String dir : datasets.split(",")) {
+            MasterDAO<?, ?> db = MasterDAOFactory.getDAO(Paths.get(dir));
+            db.setConfigurationReadOnly(true);
+            dbs.add(db);
+            Experiment xp = db.getExperiment();
+            if (positions != null) { // whole positions curated (indices), processed class = curated class
+                List<String> names = new ArrayList<>();
+                for (String i : positions.split(",")) names.add(xp.getPositionsAsString()[Integer.parseInt(i.trim())]);
+                CuratedTracks ct = CuratedTracks.fromPositions(db, processedOC, names);
+                log(String.format("%s: positions %s, %d tracks, %d curated objects (class %s)", db.getDBName(), names, ct.getTracks().size(), ct.getTracks().stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), xp.getStructure(processedOC).getName()));
+                all.addAll(ct.getTracks());
+                continue;
+            }
+            Selection scope = db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(System.getProperty("dn.scope", "ds_noError_eval"))).findAny().orElse(null);
+            Selection parents = db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(System.getProperty("dn.parents", "ds_noError_eval_ext"))).findAny().orElse(null);
+            if (scope == null || parents == null) {
+                log(db.getDBName() + ": selections not found, skipped");
+                continue;
+            }
+            CuratedTracks ct = CuratedTracks.fromSelections(db, curatedOC, scope, processedOC, parents);
+            log(String.format("%s: %d tracks, %d curated objects (curated class %s, processed class %s, split allowed: %s)", db.getDBName(), ct.getTracks().size(), ct.getTracks().stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), xp.getStructure(curatedOC).getName(), xp.getStructure(processedOC).getName(), xp.getStructure(curatedOC).allowSplit()));
+            all.addAll(ct.getTracks());
+        }
+        List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
+        String splitMode = System.getProperty("dn.split", "tracks");
+        if (splitMode.equals("frames")) { // first frames of every track to optimize, last frames to evaluate
+            CuratedTracks pooled = CuratedTracks.of(all);
+            List<List<CuratedTracks.Track>> sp = pooled.splitFrames(Double.parseDouble(System.getProperty("dn.trainFraction", "0.5")));
+            train.addAll(sp.get(0));
+            test.addAll(sp.get(1));
+        } else for (int i = 0; i < all.size(); ++i) (i % 2 == 0 ? train : test).add(all.get(i));
+        if (Boolean.getBoolean("dn.swap")) { // train on the test half and conversely
+            List<CuratedTracks.Track> tmp = new ArrayList<>(train);
+            train.clear();
+            train.addAll(test);
+            test.clear();
+            test.addAll(tmp);
+        }
+        log("tracks: " + all.size() + ", split: " + splitMode + ", train: " + train.size() + " (" + train.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum() + " curated objects) test: " + test.size() + " (" + test.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum() + " curated objects)");
+
+        // predictions computed once per track (sequentially), then cached
+        long t0 = System.currentTimeMillis();
+        for (CuratedTracks.Track t : all) {
+            long t1 = System.currentTimeMillis();
+            ProcessingSteps.segment(pipeline.instantiatePlugin(), processedOC, t.parentTrack, true);
+            log(String.format("segmented %s (%d frames) in %ds", t, t.parentTrack.size(), (System.currentTimeMillis() - t1) / 1000));
+        }
+        log(String.format("predictions + segmentation of all tracks: %ds", (System.currentTimeMillis() - t0) / 1000));
+
+        Map<String, String> summary = new LinkedHashMap<>();
+        Map<String, PluginParameter<ProcessingPipeline>> tunedPipelines = new HashMap<>();
+        for (String v : variants) {
+            long t1 = System.currentTimeMillis();
+            if (v.equals("ORACLE")) { // bound given the segmentation: curated objects matched by a candidate, with their curated links (perfect selection and linking; over-segmentation ignored)
+                ProcessingOptimizer opt = new ProcessingOptimizer(pipeline, processedOC, test);
+                bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+                List<bacmman.processing.optimization.CuratedSample> oracle = new ArrayList<>();
+                for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(test)) {
+                    Map<Integer, List<bacmman.data_structure.SegmentedObject>> kept = new HashMap<>();
+                    for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                        List<bacmman.data_structure.SegmentedObject> res = cs.result.get(e.getKey()), k = new ArrayList<>();
+                        if (res != null) for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> match : m.match(e.getValue(), res, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) k.add(match.groundTruth);
+                        kept.put(e.getKey(), k);
+                    }
+                    oracle.add(new bacmman.processing.optimization.CuratedSample(cs.groundTruth, kept));
+                }
+                ObjectiveScore sc = opt.getTrackingObjective().evaluate(oracle);
+                summary.put(v, "AOGM: " + sc);
+                log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
+                continue;
+            }
+            if (v.equals("MISSED")) { // curated objects matched by no candidate (all frames): distance to the parent border, curated neighbors in contact, cluster of touching curated objects, overlap with candidates; compared with the matched curated objects
+                missed(pipeline, processedOC, all);
+                continue;
+            }
+            if (v.startsWith("STMDIFF")) { // STMDIFF:A:B frames where B has more STM false negative links than A; links (object centers) of A absent from B there, and conversely
+                String[] ab = v.split(":");
+                Map<String, Map<Integer, Double>> fnByFrame = new HashMap<>();
+                Map<String, Map<Integer, Set<String>>> linksByFrame = new HashMap<>();
+                for (String name : new String[]{ab[1], ab[2]}) {
+                    PluginParameter<ProcessingPipeline> pv = variantPipeline(name, pipeline, configuredPP);
+                    ProcessingOptimizer o = new ProcessingOptimizer(pv, processedOC, train);
+                    if (name.startsWith("ILP") && !name.contains("N")) {
+                        setChoice(o.getPipeline(), "Object Reward", "PROBABILITY");
+                        o.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) o.getTrackingObjective()).getMatcher());
+                    }
+                    if (name.contains("A")) calibrateAlternatives(name, o, o.getPipeline(), processedOC, train);
+                    ProcessingOptimizer ot = new ProcessingOptimizer(o.getPipeline(), processedOC, test);
+                    log(v + " " + name + " test: " + ot.evaluateTracking(test));
+                    Map<Integer, Double> fn = new TreeMap<>();
+                    Map<Integer, Set<String>> lk = new HashMap<>();
+                    bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics stm = new bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
+                    for (CuratedTracks.Track t : test) {
+                        bacmman.processing.optimization.CuratedSample cs = t.sample(processedOC);
+                        for (int f : cs.groundTruth.keySet()) {
+                            if (!cs.groundTruth.containsKey(f - 1) || !cs.result.containsKey(f) || !cs.result.containsKey(f - 1)) continue;
+                            Map<Integer, List<bacmman.data_structure.SegmentedObject>> g2 = new HashMap<>(), r2 = new HashMap<>();
+                            g2.put(f - 1, cs.groundTruth.get(f - 1)); g2.put(f, cs.groundTruth.get(f));
+                            r2.put(f - 1, cs.result.get(f - 1)); r2.put(f, cs.result.get(f));
+                            Map<String, Double> m = stm.compute(g2, r2, processedOC, f - 1);
+                            fn.merge(t.position.hashCode() * 10000 + f, m.getOrDefault("FalseNegativeLink", 0.) + 0, Double::sum);
+                            Set<String> links = new HashSet<>();
+                            for (bacmman.data_structure.SegmentedObject n : cs.result.get(f)) bacmman.data_structure.SegmentedObjectEditor.getPrevious(n).forEach(pr -> links.add(pr.getRegion().getCenterOrGeomCenter() + "->" + n.getRegion().getCenterOrGeomCenter()));
+                            lk.put(t.position.hashCode() * 10000 + f, links);
+                        }
+                    }
+                    fnByFrame.put(name, fn);
+                    linksByFrame.put(name, lk);
+                }
+                Map<Integer, Double> fa = fnByFrame.get(ab[1]), fb = fnByFrame.get(ab[2]);
+                log(String.format("%s: STM false negative links %s: %.0f, %s: %.0f", v, ab[1], fa.values().stream().mapToDouble(d -> d).sum(), ab[2], fb.values().stream().mapToDouble(d -> d).sum()));
+                for (int k : fb.keySet()) {
+                    double d = fb.get(k) - fa.getOrDefault(k, 0.);
+                    if (d == 0) continue;
+                    Set<String> la = linksByFrame.get(ab[1]).getOrDefault(k, Collections.emptySet()), lb = linksByFrame.get(ab[2]).getOrDefault(k, Collections.emptySet());
+                    Set<String> onlyA = new TreeSet<>(la), onlyB = new TreeSet<>(lb);
+                    onlyA.removeAll(lb);
+                    onlyB.removeAll(la);
+                    log(String.format("%s frame %d (pos %d): FN links %s %.0f %s %.0f | only %s: %s | only %s: %s", v, k % 10000, k / 10000, ab[1], fa.getOrDefault(k, 0.), ab[2], fb.get(k), ab[1], onlyA, ab[2], onlyB));
+                }
+                continue;
+            }
+            if (v.startsWith("DIFF")) { // DIFF:A:B curated links realized by variant A and not by variant B (test), with the state of B at these objects
+                String[] ab = v.split(":");
+                Map<String, Set<List<Object>>> realized = new HashMap<>();
+                Map<String, Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject>> g2pAll = new HashMap<>();
+                for (String name : new String[]{ab[1], ab[2]}) {
+                    PluginParameter<ProcessingPipeline> pv = name.startsWith("ILP") ? withILP(pipeline.duplicate()) : pipeline.duplicate();
+                    if (name.contains("C")) setChoice(pv, "Link Distance", "CENTER");
+                    ProcessingOptimizer o = new ProcessingOptimizer(pv, processedOC, test);
+                    if (name.startsWith("ILP")) {
+                        setChoice(pv, "Object Reward", "PROBABILITY");
+                        ProcessingOptimizer cal = new ProcessingOptimizer(pv, processedOC, train);
+                        cal.calibrateQuality(((bacmman.plugins.plugins.optimization.AOGMObjective) cal.getTrackingObjective()).getMatcher());
+                        o = new ProcessingOptimizer(cal.getPipeline(), processedOC, test);
+                    }
+                    log(v + " " + name + " test: " + o.evaluateTracking(test));
+                    bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) o.getTrackingObjective()).getMatcher();
+                    Set<List<Object>> links = new HashSet<>();
+                    Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> g2p = new HashMap<>();
+                    for (CuratedTracks.Track t : test) {
+                        bacmman.processing.optimization.CuratedSample cs = t.sample(processedOC);
+                        Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> p2g = new HashMap<>();
+                        for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                            List<bacmman.data_structure.SegmentedObject> res = cs.result.get(e.getKey());
+                            if (res == null) continue;
+                            for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> mt : m.match(e.getValue(), res, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) {
+                                p2g.put(mt.result, mt.groundTruth);
+                                g2p.put(mt.groundTruth, mt.result);
+                            }
+                        }
+                        for (List<bacmman.data_structure.SegmentedObject> l : cs.result.values()) for (bacmman.data_structure.SegmentedObject p2 : l) {
+                            bacmman.data_structure.SegmentedObjectEditor.getPrevious(p2).forEach(p1 -> {
+                                bacmman.data_structure.SegmentedObject g1 = p2g.get(p1), g2 = p2g.get(p2);
+                                if (g1 != null && g2 != null && bacmman.data_structure.SegmentedObjectEditor.getPrevious(g2).anyMatch(g1::equals)) links.add(Arrays.asList(g1, g2));
+                            });
+                        }
+                    }
+                    realized.put(name, links);
+                    g2pAll.put(name, g2p);
+                    // describe the state of B at the links of A it misses (B is evaluated second: its objects are the current ones)
+                    if (name.equals(ab[2])) {
+                        Set<List<Object>> missed = new HashSet<>(realized.get(ab[1]));
+                        missed.removeAll(links);
+                        Set<List<Object>> extra = new HashSet<>(links);
+                        extra.removeAll(realized.get(ab[1]));
+                        log(String.format("%s: curated links realized by %s: %d, by %s: %d, by %s only: %d, by %s only: %d", v, ab[1], realized.get(ab[1]).size(), ab[2], links.size(), ab[1], missed.size(), ab[2], extra.size()));
+                        int n = 0;
+                        for (List<Object> l : missed) {
+                            if (++n > 60) break;
+                            bacmman.data_structure.SegmentedObject g1 = (bacmman.data_structure.SegmentedObject) l.get(0), g2 = (bacmman.data_structure.SegmentedObject) l.get(1);
+                            bacmman.data_structure.SegmentedObject p1 = g2p.get(g1), p2 = g2p.get(g2);
+                            String d1 = p1 == null ? "unmatched" : "next=" + bacmman.data_structure.SegmentedObjectEditor.getNext(p1).map(x -> x.getRegion().getCenterOrGeomCenter().toString() + (p2 != null && x.equals(p2) ? "*" : "")).collect(java.util.stream.Collectors.toList());
+                            String d2 = p2 == null ? "unmatched" : "prev=" + bacmman.data_structure.SegmentedObjectEditor.getPrevious(p2).map(x -> x.getRegion().getCenterOrGeomCenter().toString()).collect(java.util.stream.Collectors.toList());
+                            log(String.format("%s missed by %s: F%d %s (size %.0f, GT next %d) -> F%d %s | %s: source %s %s ; target %s %s", v, ab[2], g1.getFrame(), g1.getRegion().getCenterOrGeomCenter(), g1.getRegion().size(), bacmman.data_structure.SegmentedObjectEditor.getNext(g1).count(), g2.getFrame(), g2.getRegion().getCenterOrGeomCenter(), ab[2], p1 == null ? "-" : p1.getRegion().getCenterOrGeomCenter(), d1, p2 == null ? "-" : p2.getRegion().getCenterOrGeomCenter(), d2));
+                        }
+                    }
+                }
+                continue;
+            }
+            // variant name: G (greedy) or ILP, then flags: 0 no post-processing (greedy), N no object selection, A segmentation alternatives, C center distance, M merges allowed, L calibrated link evidence, T tuned on the train half; suffix PP: post-processing (ILP...PP after a tuned ILP...: same parameters + post-processing)
+            boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
+            String flags = (ilp ? v.substring(3) : v.substring(1));
+            if (withPP) flags = flags.substring(0, flags.length() - 2);
+            String tunedBase = withPP && tunedPipelines.containsKey(v.substring(0, v.length() - 2)) ? v.substring(0, v.length() - 2) : null;
+            boolean tuned = tunedBase == null && flags.contains("T"), noSelection = ilp && flags.contains("N"), alternatives = ilp && flags.contains("A"), center = ilp && flags.contains("C");
+            PluginParameter<ProcessingPipeline> pp = tunedBase != null ? tunedPipelines.get(tunedBase).duplicate() : (ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate());
+            if (tunedBase == null) {
+                if (noSelection) setBool(pp, "Select Objects", false);
+                if (alternatives) {
+                    setBool(pp, "Segmentation Alternatives", true);
+                    applyOverrides(pp, System.getProperty("dn.alt.set", ""));
+                }
+                if (center) setChoice(pp, "Link Distance", "CENTER");
+                if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true); // merges (e.g. under-segmented objects), cost from the predicted probability of several backward links
+                if (ilp && flags.contains("L")) {
+                    setBool(pp, "Calibrated Link Evidence", true);
+                    set(pp, "Distance Cost", 0);
+                }
+                if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
+            }
+            if (withPP) setPostProcessing(pp, true, configuredPP);
+            ProcessingOptimizer opt = new ProcessingOptimizer(pp, processedOC, train).setMaxEvaluations(maxEval).setMinRelativeImprovement(Double.parseDouble(System.getProperty("dn.minImprovement", "0.003"))).setLogger(m -> log(v + " " + m));
+            if (System.getProperty("dn.objective", "AOGM").equals("STM")) opt.setTrackingObjective(stmObjective(true));
+            PluginParameter<ProcessingPipeline> p = opt.getPipeline();
+            if (ilp && !noSelection && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrate", "true"))) {
+                setChoice(p, "Object Reward", "PROBABILITY");
+                log(v + " " + opt.calibrateQuality(new bacmman.plugins.plugins.optimization.AOGMObjective().getMatcher()));
+            }
+            if (alternatives && tunedBase == null && Boolean.parseBoolean(System.getProperty("dn.calibrateAlternatives", "true"))) calibrateAlternatives(v, opt, p, processedOC, train);
+            if (ilp && flags.contains("L") && tunedBase == null) calibrateLinks(v, opt, p, processedOC, train);
+            if (tuned) {
+                List<ParameterSpec> specs = new ArrayList<>();
+                if (ilp) {
+                    if (Boolean.getBoolean("dn.tuneLinkDistance")) specs.add(ParameterSpec.of(p, ProcessingOptimizationBenchmark.findChoice(p, "Link Distance")));
+                    specs.add(spec(p, "Maximum Linking Distance (FTF)", 1, 40, true));
+                    specs.add(spec(p, "Track Start Cost", 0.02, 20, true));
+                    specs.add(spec(p, "Track End Cost", 0.02, 20, true));
+                    if (Boolean.parseBoolean(System.getProperty("dn.ilp.split", "true"))) specs.add(spec(p, "Split Cost", 0.02, 20, true));
+                    specs.add(spec(p, "Event Probability Weight", 0.01, 20, true));
+                    if (ParameterSpec.find(p, "Object Reward Weight") != null && !noSelection) specs.add(spec(p, "Object Reward Weight", 0.01, 20, true));
+                    if (flags.contains("L")) specs.add(spec(p, "Link Evidence Weight", 0.05, 20, true));
+                    if (alternatives) {
+                        specs.add(spec(p, "Alternative Cost", -5, 5, false));
+                        specs.add(spec(p, "Segmenter Cost Weight", 0.01, 20, true));
+                    }
+                } else {
+                    specs.add(spec(p, "Link Distance Tolerance", 0, 40, false));
+                }
+                long ts = System.currentTimeMillis();
+                opt.optimizeLinking(specs);
+                log(v + " optimized in " + (System.currentTimeMillis() - ts) / 1000 + "s: " + specs.stream().map(s -> s.getName() + "=" + s.get(p)).reduce((a, b) -> a + ", " + b).orElse(""));
+            }
+            if (tuned) tunedPipelines.put(v, p.duplicate());
+            if (tunedBase != null) log(v + ": parameters of " + tunedBase + " + post-processing");
+            String train_ = evaluate(p, processedOC, train);
+            String test_ = evaluate(p, processedOC, test);
+            summary.put(v, test_);
+            log(String.format("%s test: %s", v, test_));
+            log(String.format("%s train: %s (variant total %ds)", v, train_, (System.currentTimeMillis() - t1) / 1000));
+        }
+        log("SUMMARY (test)");
+        summary.forEach((k, s) -> log(k + ": " + s));
+        for (MasterDAO<?, ?> db : dbs) {
+            db.unlockConfiguration();
+            db.clearCache(false, false, true);
+        }
+    }
+
+    /**
+     * Calibration of the link evidence on the training tracks (current segmentation): logistic regression of curated links on candidate links, see {@link bacmman.plugins.plugins.trackers.DiSTNet2D#linkCalibrationData}
+     */
+    static long key(int x, int y) {
+        return ((long) x << 32) ^ (y & 0xffffffffL);
+    }
+
+    static Set<bacmman.data_structure.Voxel> absoluteVoxels(bacmman.data_structure.SegmentedObject o, boolean contour) {
+        bacmman.data_structure.Region r = o.getRegion();
+        Set<bacmman.data_structure.Voxel> vox = contour ? r.getContour() : r.getVoxels();
+        if (r.isAbsoluteLandMark() || o.getParent() == null) return vox;
+        bacmman.image.BoundingBox pb = o.getParent().getBounds();
+        Set<bacmman.data_structure.Voxel> res = new HashSet<>();
+        for (bacmman.data_structure.Voxel v : vox) res.add(new bacmman.data_structure.Voxel(v.x + pb.xMin(), v.y + pb.yMin(), v.z));
+        return res;
+    }
+
+    /** curated objects matched by no candidate: are they at the border, in aggregates of touching nuclei, absorbed by a candidate (under-segmentation)? */
+    static void missed(PluginParameter<ProcessingPipeline> pipeline, int oc, List<CuratedTracks.Track> tracks) {
+        ProcessingOptimizer opt = new ProcessingOptimizer(pipeline, oc, tracks);
+        bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+        int contactDist = Integer.parseInt(System.getProperty("dn.contact", "2")), edgeDist = Integer.parseInt(System.getProperty("dn.edge", "2"));
+        // per group (matched / missed): count, at the border, contacts 0 / 1 / 2 / 3+, cluster size 1 / 2 / 3-4 / 5+, overlap with candidates: none (<10%) / partial / absorbed (>=50% inside a candidate matched by another curated object)
+        String[] groups = {"matched", "missed"};
+        Map<String, double[]> stats = new LinkedHashMap<>();
+        for (String g : groups) stats.put(g, new double[13]);
+        List<Double> sizeMatched = new ArrayList<>(), sizeMissed = new ArrayList<>();
+        List<String> details = new ArrayList<>();
+        for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
+            for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                List<bacmman.data_structure.SegmentedObject> gt = e.getValue(), res = cs.result.getOrDefault(e.getKey(), Collections.emptyList());
+                Map<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> g2r = new HashMap<>();
+                Map<bacmman.data_structure.SegmentedObject, Integer> rMatches = new HashMap<>();
+                for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> match : m.match(gt, res, bacmman.data_structure.SegmentedObject::getRegion, bacmman.data_structure.SegmentedObject::getRegion)) {
+                    g2r.put(match.groundTruth, match.result);
+                    rMatches.merge(match.result, 1, Integer::sum);
+                }
+                // label maps
+                Map<Long, Integer> gtLabel = new HashMap<>(), resLabel = new HashMap<>();
+                List<Set<bacmman.data_structure.Voxel>> gtVox = new ArrayList<>();
+                for (int i = 0; i < gt.size(); ++i) {
+                    Set<bacmman.data_structure.Voxel> vs = absoluteVoxels(gt.get(i), false);
+                    gtVox.add(vs);
+                    for (bacmman.data_structure.Voxel v : vs) gtLabel.put(key(v.x, v.y), i);
+                }
+                for (int i = 0; i < res.size(); ++i) for (bacmman.data_structure.Voxel v : absoluteVoxels(res.get(i), false)) resLabel.put(key(v.x, v.y), i);
+                // contacts between curated objects, clusters (union-find)
+                int[] uf = new int[gt.size()];
+                for (int i = 0; i < uf.length; ++i) uf[i] = i;
+                java.util.function.IntUnaryOperator find = new java.util.function.IntUnaryOperator() {
+                    public int applyAsInt(int i) { while (uf[i] != i) { uf[i] = uf[uf[i]]; i = uf[i]; } return i; }
+                };
+                List<Set<Integer>> contacts = new ArrayList<>();
+                for (int i = 0; i < gt.size(); ++i) {
+                    Set<Integer> c = new HashSet<>();
+                    for (bacmman.data_structure.Voxel v : absoluteVoxels(gt.get(i), true)) for (int dx = -contactDist; dx <= contactDist; ++dx) for (int dy = -contactDist; dy <= contactDist; ++dy) {
+                        Integer j = gtLabel.get(key(v.x + dx, v.y + dy));
+                        if (j != null && j != i) c.add(j);
+                    }
+                    contacts.add(c);
+                    for (int j : c) uf[find.applyAsInt(i)] = find.applyAsInt(j);
+                }
+                Map<Integer, Integer> clusterSize = new HashMap<>();
+                for (int i = 0; i < gt.size(); ++i) clusterSize.merge(find.applyAsInt(i), 1, Integer::sum);
+                for (int i = 0; i < gt.size(); ++i) {
+                    bacmman.data_structure.SegmentedObject g = gt.get(i);
+                    boolean miss = !g2r.containsKey(g);
+                    double[] s = stats.get(miss ? "missed" : "matched");
+                    s[0]++;
+                    bacmman.image.BoundingBox b = g.getBounds(), pb = g.getParent().getBounds();
+                    if (!g.getRegion().isAbsoluteLandMark()) b = new bacmman.image.SimpleBoundingBox(b).translate(pb);
+                    int border = Math.min(Math.min(b.xMin() - pb.xMin(), pb.xMax() - b.xMax()), Math.min(b.yMin() - pb.yMin(), pb.yMax() - b.yMax()));
+                    if (border <= edgeDist) s[1]++;
+                    int nc = contacts.get(i).size();
+                    s[2 + Math.min(nc, 3)]++;
+                    int cl = clusterSize.get(find.applyAsInt(i));
+                    s[6 + (cl == 1 ? 0 : cl == 2 ? 1 : cl <= 4 ? 2 : 3)]++;
+                    (miss ? sizeMissed : sizeMatched).add((double) gtVox.get(i).size());
+                    if (!miss) continue;
+                    Map<Integer, Integer> ov = new HashMap<>();
+                    for (bacmman.data_structure.Voxel v : gtVox.get(i)) {
+                        Integer r = resLabel.get(key(v.x, v.y));
+                        if (r != null) ov.merge(r, 1, Integer::sum);
+                    }
+                    int best = -1, bestOv = 0;
+                    for (Map.Entry<Integer, Integer> o : ov.entrySet()) if (o.getValue() > bestOv) { best = o.getKey(); bestOv = o.getValue(); }
+                    double frac = bestOv / (double) gtVox.get(i).size();
+                    String state;
+                    if (frac < 0.1) { s[10]++; state = "none"; }
+                    else if (frac >= 0.5 && rMatches.getOrDefault(res.get(best), 0) > 0) { s[12]++; state = "absorbed"; }
+                    else { s[11]++; state = "partial"; }
+                    details.add(String.format("MISSED %s f=%d center=%s size=%d border=%d contacts=%d cluster=%d overlap=%.2f %s", g.getPositionName(), g.getFrame(), g.getRegion().getGeomCenter(false), gtVox.get(i).size(), border, nc, cl, frac, state));
+                }
+            }
+        }
+        if (Boolean.parseBoolean(System.getProperty("dn.missed.details", "true"))) details.forEach(DiSTNet2DLinkingBenchmark::log);
+        for (String g : groups) {
+            double[] s = stats.get(g);
+            double n = Math.max(1, s[0]);
+            log(String.format("MISSED %s: n=%.0f border(<=%dpx)=%.1f%% contacts 0/1/2/3+=%.1f/%.1f/%.1f/%.1f%% cluster 1/2/3-4/5+=%.1f/%.1f/%.1f/%.1f%%%s median size=%.0f",
+                    g, s[0], edgeDist, 100 * s[1] / n, 100 * s[2] / n, 100 * s[3] / n, 100 * s[4] / n, 100 * s[5] / n, 100 * s[6] / n, 100 * s[7] / n, 100 * s[8] / n, 100 * s[9] / n,
+                    g.equals("missed") ? String.format(" overlap none/partial/absorbed=%.0f/%.0f/%.0f", s[10], s[11], s[12]) : "",
+                    median(g.equals("missed") ? sizeMissed : sizeMatched)));
+        }
+    }
+
+    static double median(List<Double> l) {
+        if (l.isEmpty()) return Double.NaN;
+        List<Double> c = new ArrayList<>(l);
+        Collections.sort(c);
+        return c.get(c.size() / 2);
+    }
+
+    static void calibrateLinks(String v,ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
+        List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train);
+        bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
+        double maxDist = ParameterSpec.find(p, "Maximum Linking Distance (FTF)").getDoubleValue();
+        List<double[]> x = new ArrayList<>();
+        List<Integer> y = new ArrayList<>();
+        for (int i = 0; i < train.size(); ++i) for (double[] r : dn.linkCalibrationData(oc, train.get(i).parentTrack, samples.get(i).groundTruth, maxDist)) {
+            x.add(Arrays.copyOf(r, r.length - 1));
+            y.add((int) r[r.length - 1]);
+        }
+        bacmman.processing.optimization.LogisticRegression lr = bacmman.processing.optimization.LogisticRegression.fit(x, y, 1e-3);
+        log(v + " link calibration (features: pointing distance, logit single FW, logit single BW): " + lr);
+        if (lr == null) return;
+        set(p, "Pointing Distance Coefficient", lr.weights[0]);
+        set(p, "Forward Single-Link Coefficient", lr.weights[1]);
+        set(p, "Backward Single-Link Coefficient", lr.weights[2]);
+        set(p, "Link Intercept", lr.weights[3]);
+    }
+
+    /**
+     * Pipeline of a variant (see run), without calibration / tuning
+     */
+    static PluginParameter<ProcessingPipeline> variantPipeline(String v, PluginParameter<ProcessingPipeline> pipeline, Object configuredPP) {
+        boolean ilp = v.startsWith("ILP"), withPP = v.endsWith("PP");
+        String flags = (ilp ? v.substring(3) : v.substring(1));
+        if (withPP) flags = flags.substring(0, flags.length() - 2);
+        PluginParameter<ProcessingPipeline> pp = ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate();
+        if (ilp && flags.contains("N")) setBool(pp, "Select Objects", false);
+        if (ilp && flags.contains("A")) {
+            setBool(pp, "Segmentation Alternatives", true);
+            applyOverrides(pp, System.getProperty("dn.alt.set", ""));
+        }
+        if (ilp && flags.contains("C")) setChoice(pp, "Link Distance", "CENTER");
+        if (ilp && flags.contains("M")) setBool(pp, "Allow merging", true);
+        if (ilp && flags.contains("L")) {
+            setBool(pp, "Calibrated Link Evidence", true);
+            set(pp, "Distance Cost", 0); // the pointing distance is in the calibrated evidence
+        }
+        if (!ilp && flags.contains("0")) setPostProcessing(pp, false, null);
+        if (withPP) setPostProcessing(pp, true, configuredPP);
+        return pp;
+    }
+
+    /**
+     * Calibration of the split / merge hypotheses of the segmenter on the training tracks (current segmentation), see {@link bacmman.plugins.plugins.trackers.DiSTNet2D#alternativeCalibrationData}; sets the calibration parameters of {@param p}
+     */
+    static void calibrateAlternatives(String v, ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
+        List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train); // restores the segmentation
+        bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
+        List<double[]> merge = new ArrayList<>(), split = new ArrayList<>(), dsplit = new ArrayList<>();
+        for (int i = 0; i < train.size(); ++i) {
+            List<List<double[]>> d = dn.alternativeCalibrationData(oc, train.get(i).parentTrack, samples.get(i).groundTruth);
+            merge.addAll(d.get(0));
+            split.addAll(d.get(1));
+            dsplit.addAll(d.get(2));
+        }
+        bacmman.processing.optimization.QualityCalibration cd = bacmman.processing.optimization.QualityCalibration.fit(dsplit);
+        log(v + " displacement split hypotheses calibration: " + cd);
+        if (cd != null && Double.isFinite(cd.q50)) {
+            set(p, "Displacement Split Fraction at P=0.5", cd.q50);
+            set(p, "Displacement Split Slope", cd.slope);
+        }
+        bacmman.processing.optimization.QualityCalibration cm = bacmman.processing.optimization.QualityCalibration.fit(merge), cs = bacmman.processing.optimization.QualityCalibration.fit(split);
+        log(v + " merge hypotheses calibration: " + cm);
+        log(v + " split hypotheses calibration: " + cs);
+        if (cm != null && Double.isFinite(cm.q50)) {
+            set(p, "Merge Interface Value at P=0.5", cm.q50);
+            set(p, "Merge Slope", cm.slope);
+        }
+        if (cs != null && Double.isFinite(cs.q50)) {
+            set(p, "Split Interface Value at P=0.5", cs.q50);
+            set(p, "Split Slope", cs.slope);
+        }
+    }
+
+    /**
+     * Tracks with the current parameters of {@param p} (segmentation restored), then: tracking time, AOGM (CTC weights, unweighted counts), STM (SegmentationAndTrackingMetrics, unweighted), divisions (curated, result, matched with tolerance 0 and 1 frame)
+     */
+    /** dn.edgeContact: objects whose contact with the image edges, normalized by their Feret diameter, is at least this value are not evaluated by STM (negative: no filter) */
+    static double edgeContactThreshold() {
+        return Double.parseDouble(System.getProperty("dn.edgeContact", "0.25"));
+    }
+
+    /** STM objective; with {@param edgeFilter}: objects touching the image edges over {@link #edgeContactThreshold()} of their Feret diameter excluded (ground truth and result) */
+    static bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective stmObjective(boolean edgeFilter) {
+        bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective o = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective();
+        if (edgeFilter && edgeContactThreshold() >= 0) {
+            bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact ec = new bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact().setNormalization(bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact.NORMALIZATION.FERET_DIAMETER);
+            o.setObjectFilters(new bacmman.plugins.plugins.post_filters.FeatureFilter(ec, edgeContactThreshold(), false, true)); // keep contact / feret < threshold
+        }
+        return o;
+    }
+
+    /** curated object with the largest overlap with {@param r}, if it covers at least half of {@param r} */
+    static bacmman.data_structure.Region mainOverlap(bacmman.data_structure.Region r, List<bacmman.data_structure.Region> others) {
+        bacmman.data_structure.Region best = null;
+        double bestO = 0;
+        for (bacmman.data_structure.Region o : others) {
+            double ov = r.getOverlapArea(o);
+            if (ov > bestO) { bestO = ov; best = o; }
+        }
+        return bestO >= 0.5 * r.size() ? best : null;
+    }
+
+    /**
+     * Merges and splits made by tracking, relative to the segmentation (before tracking): a result object containing (more than half of) several segmented objects is a merge, correct if they all belong to the same curated object (largest overlap, more than half of the object) as the result object;
+     * a segmented object containing several result objects is a split, correct if the parts belong to distinct curated objects. Also counted: curated objects segmented in several pieces (over-segmentation), segmented objects containing several curated objects (under-segmentation)
+     * @return correct merges, merges, over-segmented curated objects, correct splits, splits, under-segmented objects
+     */
+    static int[] splitMergeCorrections(List<Map<Integer, List<bacmman.data_structure.Region>>> segmented, List<bacmman.processing.optimization.CuratedSample> samples) {
+        int[] res = new int[6];
+        for (int i = 0; i < samples.size(); ++i) {
+            bacmman.processing.optimization.CuratedSample cs = samples.get(i);
+            for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
+                List<bacmman.data_structure.Region> G = new ArrayList<>(), S = segmented.get(i).getOrDefault(e.getKey(), Collections.emptyList()), R = new ArrayList<>();
+                e.getValue().forEach(o -> G.add(o.getRegion()));
+                cs.result.getOrDefault(e.getKey(), Collections.emptyList()).forEach(o -> R.add(o.getRegion()));
+                Map<bacmman.data_structure.Region, bacmman.data_structure.Region> sMain = new HashMap<>();
+                for (bacmman.data_structure.Region s : S) sMain.put(s, mainOverlap(s, G));
+                Map<bacmman.data_structure.Region, Integer> pieces = new HashMap<>();
+                sMain.values().stream().filter(Objects::nonNull).forEach(g -> pieces.merge(g, 1, Integer::sum));
+                res[2] += (int) pieces.values().stream().filter(n -> n > 1).count();
+                for (bacmman.data_structure.Region s : S) if (G.stream().filter(g -> s.getOverlapArea(g) >= 0.5 * g.size()).count() > 1) res[5]++;
+                for (bacmman.data_structure.Region r : R) { // merges
+                    List<bacmman.data_structure.Region> inside = new ArrayList<>();
+                    for (bacmman.data_structure.Region s : S) if (r.getOverlapArea(s) >= 0.5 * s.size()) inside.add(s);
+                    if (inside.size() < 2) continue;
+                    res[1]++;
+                    bacmman.data_structure.Region g = mainOverlap(r, G);
+                    if (g != null && inside.stream().allMatch(s -> sMain.get(s) == g)) res[0]++;
+                }
+                for (bacmman.data_structure.Region s : S) { // splits
+                    List<bacmman.data_structure.Region> parts = new ArrayList<>();
+                    for (bacmman.data_structure.Region r : R) if (s.getOverlapArea(r) >= 0.5 * r.size()) parts.add(r);
+                    if (parts.size() < 2) continue;
+                    res[4]++;
+                    List<bacmman.data_structure.Region> mains = new ArrayList<>();
+                    for (bacmman.data_structure.Region r : parts) mains.add(mainOverlap(r, G));
+                    if (mains.stream().allMatch(Objects::nonNull) && new HashSet<>(mains).size() == mains.size()) res[3]++;
+                }
+            }
+        }
+        return res;
+    }
+
+    static String evaluate(PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> tracks) {
+        ProcessingOptimizer opt = new ProcessingOptimizer(p, oc, tracks);
+        // segmentation before tracking (regions copied: tracking may modify the objects)
+        List<Map<Integer, List<bacmman.data_structure.Region>>> segmented = new ArrayList<>();
+        for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
+            Map<Integer, List<bacmman.data_structure.Region>> byFrame = new HashMap<>();
+            cs.result.forEach((f, l) -> byFrame.put(f, l.stream().map(o -> o.getRegion().duplicate()).collect(java.util.stream.Collectors.toList())));
+            segmented.add(byFrame);
+        }
+        opt.evaluateTracking(tracks); // segmentation (from the cache) + tracking, not timed
+        long t0 = System.currentTimeMillis();
+        ObjectiveScore aogm = opt.evaluateTracking(tracks);
+        long time = System.currentTimeMillis() - t0;
+        List<bacmman.processing.optimization.CuratedSample> samples = new ArrayList<>();
+        for (CuratedTracks.Track t : tracks) samples.add(t.sample(oc));
+        ObjectiveScore stm = stmObjective(false).evaluate(samples);
+        ObjectiveScore stmEdge = edgeContactThreshold() >= 0 ? stmObjective(true).evaluate(samples) : null;
+        bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
+        int[] div = new int[5];
+        for (int tol = 0; tol <= 1; ++tol) {
+            bacmman.processing.tracking_evaluation.TrackGraphComparison comp = new bacmman.processing.tracking_evaluation.TrackGraphComparison(m).setDivisionTolerance(tol);
+            for (bacmman.processing.optimization.CuratedSample s : samples) {
+                bacmman.processing.tracking_evaluation.TrackGraphComparison.Result<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> r = comp.compare(s.groundTruthView(true), s.resultView(true));
+                if (tol == 0) {
+                    div[0] += r.getGroundTruthDivisions();
+                    div[1] += r.getResultDivisions();
+                }
+                div[2 + tol] += r.getMatchedDivisions();
+            }
+        }
+        int[] sm = splitMergeCorrections(segmented, samples);
+        return String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret: %s |", edgeContactThreshold(), stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3]);
+    }
+}

@@ -36,6 +36,21 @@ public interface DiskBackedImageManager {
     <I extends Image<I>> DiskBackedImage<I> createDiskBackedImage(I image, boolean writable, boolean freeMemory) throws IOException;
     boolean detach(DiskBackedImage image, boolean freeMemory);
     void clear(boolean freeMemory);
+
+    /**
+     * Persistent image: stored in {@param file} (written once if it does not exist), which is kept when the image is detached or the manager is cleared, so that it can be re-opened by a later run with {@link #openPersistentDiskBackedImage} (e.g. a cache of neural-network predictions).
+     * The image is not writable and its memory is freed.
+     */
+    default <I extends Image<I>> DiskBackedImage<I> createPersistentDiskBackedImage(I image, File file) throws IOException {
+        throw new UnsupportedOperationException("Persistent images not supported by " + getClass().getSimpleName());
+    }
+
+    /**
+     * @return image stored by {@link #createPersistentDiskBackedImage} in {@param file} (content read on demand), or null if it does not exist
+     */
+    default DiskBackedImage openPersistentDiskBackedImage(File file) throws IOException {
+        throw new UnsupportedOperationException("Persistent images not supported by " + getClass().getSimpleName());
+    }
     void close();
     static void clearDiskBackedImageFiles(String directory) { // only valid when stored in temp directory
         if (directory == null) return;

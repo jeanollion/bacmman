@@ -127,6 +127,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
     protected DefaultWorker runner;
     protected String currentContainer;
     protected boolean needUpdate = false;
+    protected bacmman.hitl.HITLSession hitlSession;
     final protected ActionListener moveDirPersistence;
     protected JProgressBar currentProgressBar = trainingProgressBar;
     protected double minLoss = Double.POSITIVE_INFINITY, maxLoss = Double.NEGATIVE_INFINITY;
@@ -293,18 +294,29 @@ public class DockerTrainingWindow implements ProgressDisplay {
                 }
             });
         });
+        startTrainingButton.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent evt) {
+                if (SwingUtilities.isRightMouseButton(evt)) {
+                    JPopupMenu menu = new JPopupMenu();
+                    Action startHITL = new AbstractAction("Start Human-in-the-loop training") {
+                        @Override
+                        public void actionPerformed(ActionEvent e) {
+                            startHITL();
+                        }
+                    };
+                    startHITL.setEnabled(runner == null && workingDirPanel.getCurrentWorkingDirectory() != null && trainerParameter.getSelectedPluginClass() != null && bacmman.hitl.HumanInTheLoopTrainer.class.isAssignableFrom(trainerParameter.getSelectedPluginClass()));
+                    menu.add(startHITL);
+                    menu.show(startTrainingButton, evt.getX(), evt.getY());
+                }
+            }
+        });
         stopTrainingButton.addActionListener(ae -> {
-            if (runner != null) {
-                logger.debug("stopping runner");
-                runner.cancelSilently();
-                runner = null;
+            if (hitlSession != null && currentContainer != null) { // graceful stop: weights are saved by the training process
+                stopHITLTraining();
+                return;
             }
-            if (currentContainer != null) {
-                logger.debug("stopping container: {}", currentContainer);
-                dockerGateway.stopContainer(currentContainer);
-                currentContainer = null;
-            }
-            updateTrainingDisplay();
+            stopRunner();
         });
         computeMetricsButton.addActionListener(ae -> {
             updateExtractDisplay(); // in case dataset has be closed
@@ -771,6 +783,171 @@ public class DockerTrainingWindow implements ProgressDisplay {
             updateTrainingDisplay();
         });
         this.focusGained();
+    }
+
+    protected void stopRunner() {
+        if (runner != null) {
+            logger.debug("stopping runner");
+            runner.cancelSilently();
+            runner = null;
+        }
+        if (currentContainer != null) {
+            logger.debug("stopping container: {}", currentContainer);
+            dockerGateway.stopContainer(currentContainer);
+            currentContainer = null;
+        }
+        if (hitlSession != null) {
+            stopHITLSession(hitlSession);
+            hitlSession = null;
+        }
+        updateTrainingDisplay();
+    }
+
+    /**
+     * Starts a human-in-the-loop session: annotations (fg / bg selections) are exported in the background to the training container, that trains continuously and serves predictions to the manual segmenter (create objects command)
+     */
+    protected void startHITL() {
+        if (dockerGateway == null) {
+            setMessage("Docker Gateway not reachable");
+            return;
+        }
+        MasterDAO mDAO = GUI.hasInstance() ? GUI.getDBConnection() : null;
+        if (mDAO == null) {
+            setMessage("Human-in-the-loop training: open the dataset to annotate first");
+            return;
+        }
+        promptSaveConfig();
+        writeConfigFile(false, true, false, false);
+        writeModelTrainConfigFile();
+        bacmman.hitl.HumanInTheLoopTrainer trainer = (bacmman.hitl.HumanInTheLoopTrainer)trainerParameter.instantiatePlugin();
+        if (extractConfig == null) {
+            setMessage("Human-in-the-loop training: set extraction parameters (channels, classes) first");
+            return;
+        }
+        // extraction parameters (channels, classes, parent class) are configured in the extraction panel
+        ParameterUtils.setContent(trainer.getDatasetExtractionParameters(), ((ContainerParameter<Parameter, ?>) extractConfig.getRoot()).getChildren().toArray(new Parameter[0]));
+        for (Parameter p : trainer.getDatasetExtractionParameters()) p.setParent(mDAO.getExperiment());
+        Path wd = Paths.get(workingDirPanel.getCurrentWorkingDirectory());
+        Path exchange = DockerGateway.hasShm() ? Paths.get("/dev/shm", "bacmman_hitl_" + bacmman.data_structure.dao.UUID.get().toHexString()) : wd.resolve(bacmman.hitl.HITLSession.HITL_DIR).resolve("exchange");
+        bacmman.hitl.HITLSession session;
+        try {
+            session = new bacmman.hitl.HITLSession(mDAO, trainer, wd, exchange, trainer.getConfiguration().getGlobalDatasetParameters().getInputShape());
+            session.setConfigurationUpdater(r -> SwingUtilities.invokeLater(() -> { // manual segmenter is replaced when the model is available
+                r.run();
+                if (GUI.hasInstance()) GUI.getInstance().updateConfigurationTree();
+            }));
+            session.start();
+        } catch (Exception e) {
+            setMessage("Could not start human-in-the-loop session: " + e.getMessage());
+            logger.error("Error starting HITL session", e);
+            return;
+        }
+        hitlSession = session;
+        GUI.getInstance().populateSelections(); // HITL selections may have been created
+        session.setSelectionState(GUI.getInstance().getSelections());
+        GUI.getInstance().updateConfigurationTree(); // manual segmenter has been replaced
+        GUI.getInstance().updateSelectionListUI();
+        GUI.updateRoiDisplayForSelections();
+        currentProgressBar = trainingProgressBar;
+        runLater(() -> {
+            try {
+                Map<String, String> mounts = fixDirectories(trainer);
+                mounts.put(exchange.toString(), "/hitl_exchange");
+                currentContainer = getContainer(trainer, dockerGateway, false, null, mounts, false);
+                if (currentContainer == null) return;
+                String[] cmds = new String[]{"python", "train.py", "/data", "--hitl", "--hitl_exchange", "/hitl_exchange", "--min_script_version", trainer.minimalScriptVersion()};
+                if (trainer instanceof DockerDLTrainer.MixedPrecision && ((DockerDLTrainer.MixedPrecision)trainer).mixedPrecision()) cmds = ArrayUtil.append(cmds, "--mixed_precision");
+                dockerGateway.exec(currentContainer, this::parseHITLProgress, this::printError, true, cmds);
+            } catch (InterruptedException e) {
+                // stopped
+            } finally {
+                currentContainer = null;
+                stopHITLSession(session);
+                if (hitlSession == session) hitlSession = null;
+                if (exchange.startsWith("/dev/shm")) Utils.deleteDirectory(exchange.toFile());
+            }
+        });
+    }
+
+    /**
+     * Called before the dataset is closed: the human-in-the-loop session (if any) restores the manual segmenter and stops tracking annotations, training continues
+     */
+    public void datasetClosing(MasterDAO mDAO) {
+        bacmman.hitl.HITLSession session = hitlSession;
+        if (session == null || session.getMasterDAO() != mDAO) return;
+        if (GUI.hasInstance()) session.restoreSelectionState(GUI.getInstance().getSelections());
+        session.detach();
+    }
+
+    /**
+     * Called when a dataset is opened: if a human-in-the-loop session is running on this dataset, annotation tracking is resumed
+     */
+    public void datasetOpened(MasterDAO mDAO) {
+        bacmman.hitl.HITLSession session = hitlSession;
+        if (session == null || mDAO == null || !session.isRunning()) return;
+        if (!session.isAttached() && !session.isSameDataset(mDAO)) { // another dataset: annotations cannot be resumed
+            String message = "Human-in-the-loop training stopped: another dataset (" + mDAO.getDBName() + ") has been opened";
+            Core.userLog(message);
+            stopHITLTraining();
+            setMessage(message);
+            return;
+        }
+        if (!session.attach(mDAO)) return;
+        if (!GUI.hasInstance()) return;
+        GUI.getInstance().populateSelections();
+        session.setSelectionState(GUI.getInstance().getSelections());
+        GUI.getInstance().updateConfigurationTree();
+        GUI.getInstance().updateSelectionListUI();
+        GUI.updateRoiDisplayForSelections();
+    }
+
+    /**
+     * Graceful stop of human-in-the-loop training: the training process is asked to stop (weights are saved), the container is stopped after at most 60s
+     */
+    protected void stopHITLTraining() {
+        bacmman.hitl.HITLSession session = hitlSession;
+        String container = currentContainer;
+        if (session == null) return;
+        if (container == null) {
+            stopRunner();
+            return;
+        }
+        session.sendCommand("stop");
+        setMessage("Stopping human-in-the-loop training...");
+        stopTrainingButton.setEnabled(false);
+        Thread t = new Thread(() -> {
+            long t0 = System.currentTimeMillis();
+            while (System.currentTimeMillis() - t0 < 60000 && currentContainer != null && dockerGateway.isContainerRunning(container)) {
+                try {Thread.sleep(500);} catch (InterruptedException e) {break;}
+            }
+            SwingUtilities.invokeLater(this::stopRunner);
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * Stops the session and restores the state of selections (active groups, display)
+     */
+    protected void stopHITLSession(bacmman.hitl.HITLSession session) {
+        session.stop();
+        Runnable restore = () -> {
+            if (!GUI.hasInstance() || GUI.getDBConnection() == null || GUI.getDBConnection() != session.getMasterDAO() && session.getMasterDAO() != null) return;
+            session.restoreSelectionState(GUI.getInstance().getSelections());
+            GUI.getInstance().updateConfigurationTree(); // manual segmenter has been restored
+            GUI.getInstance().updateSelectionListUI();
+            GUI.updateRoiDisplayForSelections();
+        };
+        if (SwingUtilities.isEventDispatchThread()) restore.run();
+        else SwingUtilities.invokeLater(restore);
+    }
+
+    protected void parseHITLProgress(String message) {
+        if (message == null || message.isEmpty()) return;
+        if (message.contains("HITL:")) {
+            setMessage(message.substring(message.indexOf("HITL:")).replace("HITL:", "Human-in-the-loop:"));
+            if (message.contains("model available")) Core.userLog("Human-in-the-loop: model available, create objects with ctrl + C on points");
+        } else if (!message.startsWith("Epoch ")) parseTrainingProgress(message);
     }
 
     protected AbstractDatasetExportTask<?> getDatasetExportTask(Path dir, String fileName, List<String> selectionList) {

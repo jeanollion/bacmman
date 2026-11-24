@@ -9,6 +9,7 @@ import bacmman.processing.linking.EventProbabilityProvider;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.matching.GraphObjectMapper;
 import org.junit.Test;
+import org.junit.Assume;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
@@ -70,6 +71,41 @@ public class ILPLinkerTest {
             Pt prev = res.graph.getPrevious(p);
             assertNotNull(prev);
             assertTrue(Math.abs(prev.x - p.x) < 1);
+        }
+    }
+
+    /**
+     * Segmentation alternatives (cover groups): an object over-segmented in two pieces at frame 2 (pieces at x = -1 and x = 1, merge hypothesis at x = 0): the merge hypothesis is chosen (continuous track); under-segmentation of two tracks at frame 2 (merged object at x = 5, split hypotheses at 4 and 6): the parts are chosen. Reward scale: a merge hypothesis covers two objects
+     */
+    @Test
+    public void segmentationAlternatives() {
+        Assume.assumeTrue(ILPLinker.METHOD.COMPACT.equals(method));
+        List<Pt> pts = new ArrayList<>();
+        for (int f = 0; f < 5; ++f) if (f != 2) pts.add(new Pt(f, 0));
+        Pt a = new Pt(2, -1), b = new Pt(2, 1), ab = new Pt(2, 0);
+        pts.addAll(Arrays.asList(a, b, ab));
+        for (int f = 0; f < 5; ++f) if (f != 2) {pts.add(new Pt(f, 4)); pts.add(new Pt(f, 6));}
+        Pt cd = new Pt(2, 5), c = new Pt(2, 4), d = new Pt(2, 6);
+        pts.addAll(Arrays.asList(cd, c, d));
+        for (boolean select : new boolean[]{true, false}) {
+            LinkingProblem<Pt> p = problem(pts, 1.5, 0).setSplitAndMerge(false, false);
+            p.addCoverGroup(Arrays.asList(a, ab)).addCoverGroup(Arrays.asList(b, ab)); // original: a, b
+            p.addCoverGroup(Arrays.asList(c, cd)).addCoverGroup(Arrays.asList(d, cd)); // original: cd; a group per region that must be covered once (here each part)
+            Map<Pt, Double> scale = new HashMap<>();
+            scale.put(ab, 2.);
+            scale.put(c, 0.5);
+            scale.put(d, 0.5);
+            p.setObjectCostModifiers(o -> scale.getOrDefault(o, 1.), o -> 0.);
+            ILPCosts costs = new ILPCosts();
+            costs.selectObjects = select;
+            Linker.LinkingResult<Pt> res = run(p, costs);
+            assertTrue("select=" + select, res.isSelected(ab));
+            assertFalse(res.isSelected(a));
+            assertFalse(res.isSelected(b));
+            assertTrue(res.isSelected(c));
+            assertTrue(res.isSelected(d));
+            assertFalse(res.isSelected(cd));
+            assertEquals(12, res.graph.edgeCount());
         }
     }
 

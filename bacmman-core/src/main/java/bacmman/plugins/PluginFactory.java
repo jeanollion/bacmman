@@ -311,6 +311,13 @@ public class PluginFactory {
         return null;
     }
 
+    /**
+     * @return classes of all registered plugins (e.g. to locate the jars that provide them)
+     */
+    public static synchronized java.util.Collection<Class> getPluginClasses() {
+        return new ArrayList<>(PLUGIN_NAMES_MAP_CLASS.values());
+    }
+
     public static <T extends Plugin> List<String> getPluginNames(Class<T> clazz) {
         return PLUGIN_NAMES_MAP_CLASS.entrySet().stream().filter((e) -> (clazz.isAssignableFrom(e.getValue()))).map(Map.Entry::getKey).sorted().collect(Collectors.toList());
     }
