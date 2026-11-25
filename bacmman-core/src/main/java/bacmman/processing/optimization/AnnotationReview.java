@@ -147,7 +147,7 @@ public class AnnotationReview {
         /** curated objects that match no candidate (included in {@link #segmentation} with probability 0) */
         public final Set<SegmentedObject> notDetected = new HashSet<>();
         /** curated links that are not candidate links (both ends included in {@link #tracking} with probability 0) */
-        public int notCandidateLinks, suspiciousLinks, missingLinks;
+        public int notCandidateLinks, suspiciousLinks, missingLinks, skippedTracks;
         public final Map<SegmentedObject, Double> missed = new HashMap<>();
         /** curated track of each missed object */
         public final Map<SegmentedObject, CuratedTracks.Track> missedTrack = new HashMap<>();
@@ -186,7 +186,15 @@ public class AnnotationReview {
             CuratedTracks.Track t = tracks.get(ti);
             boolean seg = segSet.contains(t), trk = trackSet.contains(t);
             synchronized (t) {
-                CuratedSample s = opt.candidateSamples(Collections.singletonList(t)).get(0);
+                CuratedSample s;
+                try {
+                    s = opt.candidateSamples(Collections.singletonList(t)).get(0);
+                } catch (RuntimeException e) { // e.g. missing images
+                    log.accept("annotation review: " + t + " is skipped: the segmentation failed (" + e.getMessage() + ")");
+                    logger.warn("annotation review: segmentation of " + t, e);
+                    ++res.skippedTracks;
+                    continue;
+                }
                 Map<SegmentedObject, SegmentedObject> toGt = new HashMap<>();
                 s.groundTruth.forEach((fr, gt) -> {
                     List<SegmentedObject> r = s.result.get(fr);
@@ -282,6 +290,7 @@ public class AnnotationReview {
                 res.segmentation.size(), res.notDetected.size(), missedObjects ? ", " + res.missed.size() + " possibly missed objects" : "", res.suspiciousLinks, res.notCandidateLinks, res.missingLinks, res.tracking.size());
         if (!reviewSeg) res.summary = res.summary.replaceFirst("segmentation: [^;]*; ", "");
         if (!reviewTrack) res.summary = res.summary.replaceFirst("; tracking: .*", "");
+        if (res.skippedTracks > 0) res.summary += String.format(" (%d of %d curated tracks skipped: segmentation failed)", res.skippedTracks, tracks.size());
         log.accept("annotation review: " + res.summary);
         return res;
     }
