@@ -157,6 +157,7 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
         run.status = OptimizationRun.STATUS.CREATED;
         Path localRunDir = job.library.writeRun(run);
         job.library.writeProcessingChain(run, OptimizationLibrary.INITIAL_FILE, job.chain);
+        job.publishInitialChain();
         Path tmp = Files.createTempDirectory("bacmman-remote-run");
         try {
             remote.status = OptimizationRun.STATUS.CREATED;

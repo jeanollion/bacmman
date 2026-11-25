@@ -124,8 +124,6 @@ public class ParameterTuningPanel {
     final JLabel reviewStatus = new JLabel();
     volatile Thread reviewThread;
     NextFramesProcessing nextFramesProcessing;
-    /** whether the processing chain before the HITL session was stored in the library */
-    boolean initialStored;
     /** best score copied to the processing chain, by stage (HITL mode) */
     final Map<String, Double> copiedBest = new HashMap<>();
     bacmman.processing.optimization.ProcessingOptimizer.Progress pendingBest;
@@ -258,7 +256,7 @@ public class ParameterTuningPanel {
         runButtons.add(cancel);
         runButtons.add(status);
         JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain before the first copy is stored in the library).<br>When the curated selections change (objects added, removed or edited), the optimization restarts from the current configuration on the updated curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
+        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain at the start of each run is stored in the library).<br>When the curated selections change (objects added, removed or edited), the optimization restarts from the current configuration on the updated curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
         hitl.addActionListener(e -> setHITL(hitl.isSelected()));
         frameAction.setToolTipText("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")");
         windowSize.setToolTipText("Number of frames processed (and written) at once");
@@ -1175,7 +1173,6 @@ public class ParameterTuningPanel {
                 .setLogger(s -> SwingUtilities.invokeLater(() -> log(s)))
                 .setProgressListener(p -> SwingUtilities.invokeLater(() -> {
                     plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
-            onProgress(p);
                     status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
                     onProgress(p);
                 }));
@@ -1186,6 +1183,8 @@ public class ParameterTuningPanel {
         String st = (String) stageChoice.getSelectedItem();
         if (STAGE_SEG.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
         else if (STAGE_TRACK.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.TRACKING);
+        job.publishInitialChain(); // processing chain at start in the library (unless already there)
+        refreshLibrary();
         String exec = (String) executor.getSelectedItem();
         if (LOCAL.equals(exec)) {
             remoteRun = null;
@@ -1632,7 +1631,6 @@ public class ParameterTuningPanel {
     void setHITL(boolean on) {
         if (hitl.isSelected() != on) hitl.setSelected(on);
         if (on) {
-            initialStored = false;
             copiedBest.clear();
             hitlRunStarted = running();
             trackCuratedSelections();
@@ -1692,7 +1690,6 @@ public class ParameterTuningPanel {
         if (p == null || pc == null || !hitl.isSelected()) return;
         Map<List<String>, Object> values = p.pathValues != null ? p.pathValues : valuesByPath(p.values);
         if (values.isEmpty()) return;
-        storeInitialConfiguration(pc);
         List<List<String>> unresolved = OptimizationRun.setValues(pc, values);
         if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
         refreshParameters();
@@ -1710,21 +1707,6 @@ public class ParameterTuningPanel {
             if (paths != null && paths.size() == 1) res.put(paths.get(0), v instanceof Number ? ((Number) v).doubleValue() : v);
         });
         return res;
-    }
-
-    void storeInitialConfiguration(ProcessingChain pc) {
-        if (initialStored) return;
-        initialStored = true;
-        MasterDAO<?, ?> db = db();
-        if (db == null || db.getDatasetDir() == null) return;
-        String date = new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
-        try {
-            new OptimizationLibrary(db.getDatasetDir()).publishChain((String) objectClass.getSelectedItem(), "initial-" + date, "Processing chain before the HITL session of " + date, (org.json.simple.JSONObject) pc.toJSONEntry());
-            log("HITL: processing chain before the session stored in the library (initial-" + date + ")");
-            refreshLibrary();
-        } catch (Exception e) {
-            log("HITL: could not store the initial processing chain in the library: " + e.getMessage());
-        }
     }
 
     void restartOnCuration() {

@@ -39,6 +39,7 @@ public class OptimizationJob implements Runnable {
     final OptimizationLibrary library;
     Consumer<ProcessingOptimizer.Progress> progressListener;
     Consumer<String> log = logger::info;
+    boolean initialPublished;
     boolean cachePreFilteredImages = true;
     volatile ProcessingOptimizer optimizer;
     volatile boolean cancelled, paused;
@@ -201,6 +202,20 @@ public class OptimizationJob implements Runnable {
         }
     }
 
+    /**
+     * Adds the processing chain at the start of the run to the configuration library of the object class (unless an identical chain is already there), so that it can be restored
+     */
+    public synchronized void publishInitialChain() {
+        if (initialPublished) return;
+        initialPublished = true;
+        try {
+            String existing = library.publishChainIfNew(run.objectClass, run.name + "-initial", "Processing chain at the start of the optimization run " + run.name, chain);
+            log.accept(existing == null ? "processing chain at start added to the library of " + run.objectClass + " (" + run.name + "-initial)" : "processing chain at start already in the library of " + run.objectClass + " (" + existing + ")");
+        } catch (Exception e) {
+            log.accept("could not add the processing chain at start to the library: " + e);
+        }
+    }
+
     @Override
     public void run() {
         Map<java.nio.file.Path, MasterDAO<?, ?>> opened = new HashMap<>();
@@ -213,6 +228,7 @@ public class OptimizationJob implements Runnable {
             PluginParameter<ProcessingPipeline> pipeline = chain.duplicate();
             library.writeRun(run);
             library.writeProcessingChain(run, OptimizationLibrary.INITIAL_FILE, chain);
+            publishInitialChain();
             Path runDir = library.getRunDirectory(run.objectClass, run.name);
             control = new JobControl(runDir).ignoreExistingCommands();
             writeStatus("running", null, true);

@@ -170,6 +170,27 @@ public class OptimizationLibrary {
     }
 
     /**
+     * Adds {@param chain} to the configuration library of {@param objectClass} unless an identical processing chain is already there
+     * @return name of the identical item of the library, or null if {@param chain} was added
+     */
+    public String publishChainIfNew(String objectClass, String name, String description, bacmman.configuration.experiment.ProcessingChain chain) throws IOException {
+        bacmman.github.gist.LocalRepository repo = getLibraryRepository(objectClass);
+        for (bacmman.github.gist.GistItem item : repo.list()) {
+            try {
+                bacmman.github.gist.GistConfiguration g = new bacmman.github.gist.GistConfiguration(item);
+                if (g.getType() != bacmman.github.gist.GistConfiguration.TYPE.PROCESSING) continue;
+                bacmman.configuration.experiment.ProcessingChain other = new bacmman.configuration.experiment.ProcessingChain(chain.getName());
+                other.initFromJSONEntry(g.getContent());
+                if (other.sameContent(chain)) return g.name();
+            } catch (Exception e) {
+                logger.debug("library item {} could not be compared", item, e);
+            }
+        }
+        publishChain(objectClass, name, description, (JSONObject) chain.toJSONEntry());
+        return null;
+    }
+
+    /**
      * @return one-line summary of a run: status, scores (initial → optimized) of each stage on optimization and evaluation data, optimized values
      */
     public static String describe(OptimizationRun run) {
