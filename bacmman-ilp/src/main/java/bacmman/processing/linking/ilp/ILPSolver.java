@@ -58,6 +58,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
 
     @Override
     void solveComponent(int[] nodes, int workers) {
+        if (solvePinned(nodes)) return;
         if (hasCoverGroups(nodes)) { // segmentation alternatives: the whole component with the MIP solver (the reduced-cost fixing splits components by links, which would separate exclusive objects), CP-SAT as fallback
             List<Integer> edgeIdx = new ArrayList<>();
             for (int v : nodes) for (int e : graph.outgoing(v)) edgeIdx.add(e);
@@ -83,6 +84,35 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             return;
         }
         addObjective(solveRestricted(nodes, workers, null));
+    }
+
+    /**
+     * A component whose links are all pinned and that is a valid solution as it is (every object linked; continuations, and splits / merges between successive frames when allowed, at most {@link ILPCosts#maxChildren} children or parents, no many-to-many link; no exclusive group, no track-level term) is kept without solving (e.g. the consistent part of a first linking, see {@link bacmman.processing.linking.LinkingProblem#addPinnedLink(GraphObject, GraphObject, boolean)})
+     * @return whether the component was decided
+     */
+    boolean solvePinned(int[] nodes) {
+        if (costs.hasTrackLevelTerms() || hasCoverGroups(nodes)) return false;
+        List<Integer> edgeIdx = new ArrayList<>();
+        for (int v : nodes) {
+            int[] in = graph.incoming(v), out = graph.outgoing(v);
+            if (in.length + out.length == 0) return false;
+            int maxOut = problem.allowSplit() ? Math.max(1, costs.maxChildren) : 1, maxIn = problem.allowMerge() ? Math.max(1, costs.maxChildren) : 1;
+            if (out.length > maxOut || in.length > maxIn) return false;
+            for (int e : out) {
+                CandidateGraph.Edge ed = graph.edges.get(e);
+                if (!ed.pinned) return false;
+                if (out.length > 1 && (ed.frameDiff != 1 || graph.incoming(ed.target).length > 1)) return false;
+                edgeIdx.add(e);
+            }
+            for (int e : in) {
+                CandidateGraph.Edge ed = graph.edges.get(e);
+                if (!ed.pinned || (in.length > 1 && ed.frameDiff != 1)) return false;
+            }
+        }
+        for (int v : nodes) selectedNodes[v] = true;
+        for (int e : edgeIdx) selectedEdges[e] = true;
+        addObjective(evaluate(nodes, edgeIdx));
+        return true;
     }
 
     boolean hasCoverGroups(int[] nodes) {

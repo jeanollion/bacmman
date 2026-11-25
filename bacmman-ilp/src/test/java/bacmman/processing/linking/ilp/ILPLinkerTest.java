@@ -267,6 +267,80 @@ public class ILPLinkerTest {
     }
 
     /**
+     * Free split: the mother divides; a pinned link keeps the division, an exclusive pinned link removes the other candidate links of both objects (pinned continuation)
+     */
+    @Test
+    public void exclusivePinnedLink() {
+        Pt s = new Pt(0, 0), a = new Pt(1, 0.3), b = new Pt(1, -0.3);
+        List<Pt> pts = Arrays.asList(s, a, b);
+        ILPCosts costs = new ILPCosts();
+        costs.splitCost = 0;
+        assertEquals(2, run(problem(pts, 1, 0).setSplitAndMerge(true, false).addPinnedLink(s, a), costs).graph.getAllNexts(s).size());
+        LinkingProblem<Pt> p = problem(pts, 1, 0).setSplitAndMerge(true, false).addPinnedLink(s, a, true);
+        assertEquals(1, new bacmman.processing.linking.CandidateGraph<>(p, false).edges.size());
+        Linker.LinkingResult<Pt> res = run(p, costs);
+        assertEquals(Collections.singletonList(a), new ArrayList<>(res.graph.getAllNexts(s)));
+        assertNull(res.graph.getPrevious(b));
+    }
+
+    /**
+     * A consistent division of a first linking: two exclusive pinned links from the mother; the division is kept although splits are expensive, and no other link reaches the daughters
+     */
+    @Test
+    public void pinnedDivision() {
+        Pt mother = new Pt(0, 0), d1 = new Pt(1, -0.3), d2 = new Pt(1, 0.3), other = new Pt(1, 0.1);
+        List<Pt> pts = Arrays.asList(mother, d1, d2, other, new Pt(2, -0.3), new Pt(2, 0.3));
+        ILPCosts costs = new ILPCosts();
+        costs.splitCost = 5;
+        LinkingProblem<Pt> p = problem(pts, 1, 0).setSplitAndMerge(true, false).addPinnedLink(mother, d1, true).addPinnedLink(mother, d2, true);
+        Linker.LinkingResult<Pt> res = run(p, costs);
+        assertEquals(new HashSet<>(Arrays.asList(d1, d2)), new HashSet<>(res.graph.getAllNexts(mother)));
+        assertNull(res.graph.getPrevious(other));
+        assertEquals(d1, res.graph.getPrevious(pts.get(4)));
+        assertEquals(d2, res.graph.getPrevious(pts.get(5)));
+    }
+
+    /**
+     * A required object is kept although it is isolated and of low quality (compact model only)
+     */
+    @Test
+    public void requiredObject() {
+        Pt isolated = new Pt(2, 50, 0.5);
+        List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0), new Pt(1, 0), new Pt(2, 0), new Pt(3, 0), new Pt(4, 0), isolated)); // not at a temporal border (no start / end cost there)
+        assertFalse(run(problem(pts, 1, 0), new ILPCosts()).isSelected(isolated));
+        LinkingProblem<Pt> p = problem(pts, 1, 0).addRequiredObject(isolated);
+        if (ILPLinker.METHOD.COLUMN_GENERATION.equals(method)) {
+            try {
+                run(p, new ILPCosts());
+                fail("required objects are not supported by column generation");
+            } catch (UnsupportedOperationException expected) {}
+            return;
+        }
+        assertTrue(run(p, new ILPCosts()).isSelected(isolated));
+    }
+
+    /**
+     * Pinned links and required objects that make the problem infeasible are rejected
+     */
+    @Test
+    public void inconsistentPins() {
+        Pt s = new Pt(0, 0), a = new Pt(1, 0.3), b = new Pt(1, -0.3), a2 = new Pt(3, 0.3);
+        List<Pt> pts = Arrays.asList(s, a, b, a2);
+        List<LinkingProblem<Pt>> invalid = Arrays.asList(
+                problem(pts, 1, 0).addPinnedLink(s, a, true).addPinnedLink(s, b, true), // division without splits
+                problem(pts, 1, 0).setSplitAndMerge(true, false).addPinnedLink(s, a, true).addPinnedLink(s, b, false), // exclusive and not exclusive on the same side
+                problem(pts, 1, 2).setSplitAndMerge(true, false).addPinnedLink(s, a, true).addPinnedLink(s, a2, true), // split across a gap
+                problem(pts, 1, 0).addRequiredObject(a).addRequiredObject(b).addCoverGroup(Arrays.asList(a, b)) // two required alternatives
+        );
+        for (LinkingProblem<Pt> p : invalid) {
+            try {
+                new bacmman.processing.linking.CandidateGraph<>(p, false);
+                fail("inconsistent problem accepted");
+            } catch (IllegalArgumentException expected) {}
+        }
+    }
+
+    /**
      * 50 independent tracks: 50 components solved in parallel
      */
     @Test

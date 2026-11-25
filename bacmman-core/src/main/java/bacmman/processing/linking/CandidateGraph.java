@@ -9,11 +9,12 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 /**
- * Candidate links of a {@link LinkingProblem}: all pairs of objects whose frame difference is at most maxGap + 1 and whose distance is within the maximal distances, plus pinned links.
+ * Candidate links of a {@link LinkingProblem}: all pairs of objects whose frame difference is at most maxGap + 1 and whose distance is within the maximal distances, plus pinned links. An object with exclusive pinned links on one side has no other link on that side (see {@link LinkingProblem#addPinnedLink(GraphObject, GraphObject, boolean)}).
  * Nodes and edges are indexed so that solvers can use arrays.
  * @param <S> graph object type
  */
 public class CandidateGraph<S extends GraphObject<S>> {
+    static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(CandidateGraph.class);
     public static class Edge {
         public final int source, target, frameDiff;
         public final double squareDistance;
@@ -61,6 +62,14 @@ public class CandidateGraph<S extends GraphObject<S>> {
         int maxDiff = problem.getMaxGap() + 1;
         List<Integer> frames = new ArrayList<>(byFrame.keySet());
         Set<UnaryPair<S>> pinned = problem.getPinnedLinks();
+        List<String> warnings = problem.checkConsistency(index.keySet());
+        if (!warnings.isEmpty()) logger.warn("linking problem: {} warning(s) on pinned links / required objects, first: {}", warnings.size(), warnings.get(0));
+        // objects with exclusive pinned links: no other next (earlier object) / previous (later object) link
+        Set<S> exclusiveOut = new HashSet<>(), exclusiveIn = new HashSet<>();
+        for (UnaryPair<S> p : problem.getExclusivePinnedLinks()) {
+            exclusiveOut.add(p.key);
+            exclusiveIn.add(p.value);
+        }
         Map<Integer, SpatialGrid<S>> grids = new HashMap<>();
         if (problem.hasCandidateSearch()) {
             Utils.parallel(frames.stream(), parallel).map(f -> new AbstractMap.SimpleEntry<>(f, new SpatialGrid<>(byFrame.get(f), problem.getPositionFunction(), problem.getSearchRadius()))).collect(Collectors.toList()).forEach(e -> grids.put(e.getKey(), e.getValue()));
@@ -76,6 +85,7 @@ public class CandidateGraph<S extends GraphObject<S>> {
                     final int fd = d;
                     java.util.function.Consumer<S> test = t -> {
                         boolean pin = pinned.contains(new UnaryPair<>(s, t));
+                        if (!pin && (exclusiveOut.contains(s) || exclusiveIn.contains(t))) return; // excluded by exclusive pinned links
                         double d2 = problem.linkSquareDistance(s, t);
                         if (Double.isFinite(d2)) res.add(new Edge(si, index.get(t), fd, d2, pin));
                         else if (!pin && Double.isFinite(d2 = problem.eventOnlyLinkSquareDistance(s, t))) res.add(new Edge(si, index.get(t), fd, d2, false, true));

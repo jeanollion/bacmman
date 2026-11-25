@@ -48,6 +48,8 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     BorderInfo<S> lengthBorderInfo;
     /** objects that must be kept (tiles: decided by a neighbouring tile); null: none */
     boolean[] fixedNodes;
+    /** required objects of the problem (see {@link bacmman.processing.linking.LinkingProblem#addRequiredObject}): kept like fixed objects */
+    final boolean[] required;
     /** track state inherited by objects whose track started outside of the graph (tiles); null: none */
     Map<Integer, TrackState> initialStates;
     /** tiled components of the last call to {@link #solve()} */
@@ -82,6 +84,8 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
         selectedEdges = new boolean[graph.edges.size()];
         secondary = new boolean[graph.nodes.size()];
         lowQuality = new boolean[graph.nodes.size()];
+        required = new boolean[graph.nodes.size()];
+        if (problem.hasRequiredObjects()) for (int v = 0; v < required.length; ++v) required[v] = problem.isRequired(graph.nodes.get(v));
         boolean q = problem.hasQuality() && Double.isFinite(problem.getQualityThreshold());
         for (int v = 0; v < secondary.length; ++v) {
             S o = graph.nodes.get(v);
@@ -140,7 +144,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     }
 
     boolean isFixed(int v) {
-        return fixedNodes != null && fixedNodes[v];
+        return required[v] || (fixedNodes != null && fixedNodes[v]);
     }
 
     TrackState initialState(int v) {

@@ -17,7 +17,7 @@ import java.util.stream.Collectors;
  *     <li>objects, registered with their region in a {@link GraphObjectMapper} so that the result can be written with {@link bacmman.processing.matching.ObjectGraph#setTrackLinks}</li>
  *     <li>a custom square distance between two objects (as {@link Spot#squareDistanceTo}), +∞ if they cannot be linked. It may include a gap penalty</li>
  *     <li>structural options: maximal distances, maximal gap, splits and merges (only between successive frames)</li>
- *     <li>optional: object quality, link-event probabilities, temporal borders, pinned links</li>
+ *     <li>optional: object quality, link-event probabilities, temporal borders, pinned links (exclusive or not), required objects</li>
  * </ul>
  * @param <S> graph object type
  */
@@ -39,6 +39,9 @@ public class LinkingProblem<S extends GraphObject<S>> {
     EventProbabilityProvider<S> eventProbabilities;
     BorderInfo<S> borderInfo, trackLengthBorderInfo;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
+    /** pinned links that exclude the other links of their objects (subset of {@link #pinnedLinks}) */
+    final Set<UnaryPair<S>> exclusivePinnedLinks = new HashSet<>();
+    final Set<S> requiredObjects = new HashSet<>();
     java.util.function.Function<S, double[]> position;
     double searchRadius = Double.NaN;
     double distanceUnit = 1;
@@ -211,9 +214,87 @@ public class LinkingProblem<S extends GraphObject<S>> {
      * Links that must be part of the solution (e.g. manually edited links)
      */
     public LinkingProblem<S> addPinnedLink(S source, S target) {
-        if (source.getFrame() > target.getFrame()) pinnedLinks.add(new UnaryPair<>(target, source));
-        else pinnedLinks.add(new UnaryPair<>(source, target));
+        return addPinnedLink(source, target, false);
+    }
+
+    /**
+     * Link that must be part of the solution
+     * @param exclusive whether the exclusive pinned links of an object are its only links on that side: the earlier object has no other next link than its exclusive pinned links, the later object no other previous link. Used to fix the consistent part of a first linking (e.g. greedy) so that the solver only decides the ambiguous part: a continuation is one exclusive link, a division two (or more) exclusive links from the mother, a merge two exclusive links to the merged object. The other candidate links of these objects are not created, so that the candidate graph falls apart into small components. Not exclusive (e.g. manually edited links): the objects may have other links
+     */
+    public LinkingProblem<S> addPinnedLink(S source, S target, boolean exclusive) {
+        if (source.getFrame() == target.getFrame()) throw new IllegalArgumentException("a pinned link must join objects of different frames: " + source + " " + target);
+        UnaryPair<S> p = source.getFrame() > target.getFrame() ? new UnaryPair<>(target, source) : new UnaryPair<>(source, target);
+        pinnedLinks.add(p);
+        if (exclusive) exclusivePinnedLinks.add(p);
         return this;
+    }
+
+    /**
+     * Object that must be kept by the solver whatever its cost, when the solver selects objects (with exclusive groups, the other objects of its groups are discarded)
+     */
+    public LinkingProblem<S> addRequiredObject(S object) {
+        requiredObjects.add(object);
+        return this;
+    }
+
+    public boolean isRequired(S object) {
+        return requiredObjects.contains(object);
+    }
+
+    public boolean hasRequiredObjects() {
+        return !requiredObjects.isEmpty();
+    }
+
+    /**
+     * @return pinned links (earlier object, later object) that are exclusive (see {@link #addPinnedLink(GraphObject, GraphObject, boolean)})
+     */
+    public Set<UnaryPair<S>> getExclusivePinnedLinks() {
+        return Collections.unmodifiableSet(exclusivePinnedLinks);
+    }
+
+    /**
+     * Consistency of the pinned links and required objects with the objects of the candidate graph ({@param objects}), the allowed events and the exclusive groups.
+     * @throws IllegalArgumentException when they make the problem infeasible: several pinned links on the same side of an object while the matching event (split / merge) is not allowed, or across a gap; a split whose child is also a merge (many-to-many); a pinned link on the side of an object that has exclusive pinned links on that side; several required objects (or objects of pinned links) in the same exclusive group
+     * @return warnings (the problem stays feasible): pinned links or required objects that are not objects of the graph (ignored), pinned links on an object of an exclusive group (the link decides the alternative)
+     */
+    public List<String> checkConsistency(Set<S> objects) {
+        List<String> warnings = new ArrayList<>();
+        Map<S, List<UnaryPair<S>>> out = new HashMap<>(), in = new HashMap<>();
+        Set<S> forced = new HashSet<>();
+        for (UnaryPair<S> p : pinnedLinks) {
+            if (!objects.contains(p.key) || !objects.contains(p.value)) {
+                warnings.add("pinned link " + p.key + "->" + p.value + " ignored: object not in the problem (e.g. below the minimal quality)");
+                continue;
+            }
+            out.computeIfAbsent(p.key, k -> new ArrayList<>()).add(p);
+            in.computeIfAbsent(p.value, k -> new ArrayList<>()).add(p);
+            forced.add(p.key);
+            forced.add(p.value);
+        }
+        for (int side = 0; side < 2; ++side) {
+            boolean forward = side == 0;
+            for (Map.Entry<S, List<UnaryPair<S>>> e : (forward ? out : in).entrySet()) {
+                List<UnaryPair<S>> links = e.getValue();
+                long exclusive = links.stream().filter(exclusivePinnedLinks::contains).count();
+                if (exclusive > 0 && exclusive < links.size()) throw new IllegalArgumentException("object " + e.getKey() + " has exclusive and non-exclusive pinned " + (forward ? "next" : "previous") + " links: " + links);
+                if (links.size() < 2) continue;
+                if (forward ? !allowSplit : !allowMerge) throw new IllegalArgumentException("object " + e.getKey() + " has " + links.size() + " pinned " + (forward ? "next links but splits" : "previous links but merges") + " are not allowed");
+                for (UnaryPair<S> p : links) {
+                    if (p.value.getFrame() - p.key.getFrame() != 1) throw new IllegalArgumentException((forward ? "split" : "merge") + " link " + p.key + "->" + p.value + " across a gap: splits and merges are only between successive frames");
+                    if (forward && in.getOrDefault(p.value, Collections.emptyList()).size() > 1) throw new IllegalArgumentException("pinned link " + p.key + "->" + p.value + " is both a split link and a merge link");
+                }
+            }
+        }
+        for (S r : requiredObjects) {
+            if (objects.contains(r)) forced.add(r);
+            else warnings.add("required object " + r + " ignored: not in the problem (e.g. below the minimal quality)");
+        }
+        for (List<S> g : coverGroups) {
+            List<S> f = g.stream().filter(forced::contains).collect(Collectors.toList());
+            if (f.size() > 1) throw new IllegalArgumentException("objects " + f + " of the same exclusive group are all required or linked by pinned links");
+            if (f.size() == 1 && !requiredObjects.contains(f.get(0))) warnings.add("pinned link on " + f.get(0) + ", which belongs to an exclusive group: the link decides the alternative");
+        }
+        return warnings;
     }
 
     /**
