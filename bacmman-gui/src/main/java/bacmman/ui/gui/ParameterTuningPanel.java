@@ -1,5 +1,7 @@
 package bacmman.ui.gui;
 
+import bacmman.ui.gui.objects.CollapsiblePanel;
+
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.ProcessingChain;
 import bacmman.configuration.parameters.*;
@@ -137,7 +139,15 @@ public class ParameterTuningPanel {
         JPanel left = new JPanel(new BorderLayout());
         left.setPreferredSize(new Dimension(640, 600));
         settingsScroll.setPreferredSize(new Dimension(380, 170));
-        left.add(titled(settingsScroll, "Settings"), BorderLayout.NORTH);
+        JPanel selectors = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        selectors.add(new JLabel("Object class:"));
+        selectors.add(objectClass);
+        selectors.add(new JLabel("Optimize:"));
+        selectors.add(stageChoice);
+        JPanel leftTop = new JPanel(new BorderLayout());
+        leftTop.add(selectors, BorderLayout.NORTH);
+        leftTop.add(titled(settingsScroll, "Settings"), BorderLayout.CENTER);
+        left.add(leftTop, BorderLayout.NORTH);
         JPanel params = new JPanel(new BorderLayout());
         parameterTable.setAutoCreateRowSorter(false);
         parameterTable.getTableHeader().setToolTipText("<html><em>Opt.</em>: optimized. <em>Value</em>: current value in the processing chain (editable). <em>Min / Max / Log</em>: range of the search.<br><em>Choices</em>: choices tried for a choice parameter (double-click to edit). Hover a row for the help of the parameter</html>");
@@ -216,20 +226,16 @@ public class ParameterTuningPanel {
         addTask.addActionListener(e -> addToTaskList());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
-        JPanel selectors = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        selectors.add(new JLabel("Object class:"));
-        selectors.add(objectClass);
-        selectors.add(new JLabel("Optimize:"));
-        selectors.add(stageChoice);
-        selectors.add(new JLabel("on"));
-        selectors.add(executor);
-        selectors.add(hosts);
+        JPanel executorRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        executorRow.add(new JLabel("Run on:"));
+        executorRow.add(executor);
+        executorRow.add(hosts);
         runButtons.setLayout(new FlowLayout(FlowLayout.LEFT, 4, 2));
         JButton attach = new JButton("Attach remote run…");
         attach.setToolTipText("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends");
         attach.addActionListener(e -> attachRun());
+        executorRow.add(attach);
         runButtons.add(run);
-        runButtons.add(attach);
         runButtons.add(addTask);
         runButtons.add(pause);
         runButtons.add(cancel);
@@ -255,13 +261,13 @@ public class ParameterTuningPanel {
         hitlRow.add(nextFrames);
         hitlRow.add(stopFrames);
         hitlRow.add(nextFramesStatus);
-        JPanel reviewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        JPanel reviewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2)), reviewStatusRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
         review.setToolTipText("<html><b>Review of the curated data</b>: creates selections of curated objects that may be wrongly annotated, using the probabilities given by the processing pipeline (e.g. spot quality probability, link probability):<ul>"
                 + "<li><em>Review &lt;class&gt; segmentation</em>: curated objects whose probability is below the threshold (curated data used for segmentation)</li>"
                 + "<li><em>Review &lt;class&gt; not detected</em>: curated objects that the segmenter does not detect, even without minimal quality (often objects too faint for the segmenter rather than annotation errors)</li>"
                 + "<li><em>Review &lt;class&gt; tracking</em>: both ends of curated links whose probability is below the threshold (or that are not candidate links), and of very likely links (probability above 1 - threshold) between curated objects that are not curated (curated data used for tracking)</li>"
                 + "<li><em>Review &lt;class&gt; missed</em> (option <em>missed objects</em>): very likely objects (probability above 1 - threshold) that are not curated are created in the curated object class (and added to curated selections of this class): delete the wrong ones</li></ul>"
-                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. NestedSpotTracker)</html>");
+                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. DistanceTracker)</html>");
         reviewMode.setToolTipText("<html><b>Current model</b>: probabilities given by the current models of the pipeline (a model trained on the curated data may have learned its errors).<br><b>Cross-validated</b>: the curated data is cut into contiguous segments of frames; each segment is scored by a model fitted on the other segments (models that are not fitted, e.g. neural networks, are only recalibrated)</html>");
         reviewFolds.setToolTipText("<html>Number of segments (models) of the cross-validation. 0: automatic, depending on the amount of curated data<br>(10 below 200 curated objects / links, 5 below 1000, 3 above: models keep enough training data and the review stays fast)</html>");
         reviewThreshold.setToolTipText("Curated objects / links with a probability below this threshold are suspicious; non-curated objects / links with a probability above 1 - threshold are possibly missing");
@@ -276,14 +282,20 @@ public class ParameterTuningPanel {
         reviewRow.add(new JLabel("threshold"));
         reviewRow.add(reviewThreshold);
         reviewRow.add(reviewMissed);
-        reviewRow.add(reviewStatus);
+        reviewStatusRow.add(reviewStatus);
+        JPanel reviewPanel = new JPanel(new GridLayout(0, 1));
+        reviewPanel.add(reviewRow);
+        reviewPanel.add(reviewStatusRow);
+        JPanel setsAndReview = new JPanel(new BorderLayout());
+        setsAndReview.add(titled(sets, "Curated data"), BorderLayout.CENTER);
+        setsAndReview.add(new CollapsiblePanel("Review annotations", reviewPanel), BorderLayout.SOUTH);
+        paramSets.setBottomComponent(setsAndReview);
         copyTimer.setRepeats(false);
         restartTimer.setRepeats(false);
         JPanel controls = new JPanel(new GridLayout(0, 1));
-        controls.add(selectors);
+        controls.add(executorRow);
         controls.add(runButtons);
         controls.add(hitlRow);
-        controls.add(reviewRow);
         runPanel.add(controls, BorderLayout.NORTH);
         plot.setPreferredSize(new Dimension(400, 260));
         plot.setMinimumSize(new Dimension(300, 200));
@@ -292,9 +304,10 @@ public class ParameterTuningPanel {
         runPanel.add(plotScroll, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
         lib.add(libraryContainer, BorderLayout.CENTER);
-        JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(runPanel, "Run"), titled(lib, "Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)"));
-        rightSplit.setResizeWeight(0.55);
-        right.add(rightSplit, BorderLayout.CENTER);
+        CollapsiblePanel runFold = new CollapsiblePanel("Run", runPanel, true);
+        CollapsiblePanel libFold = new CollapsiblePanel("Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)", lib, true);
+        libFold.setCollapsed(true);
+        right.add(stack(runFold, libFold), BorderLayout.CENTER);
 
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, left, right);
         main.setResizeWeight(0.5);
@@ -307,6 +320,36 @@ public class ParameterTuningPanel {
         });
         mainPanel.add(main, BorderLayout.CENTER);
         updateButtons();
+    }
+
+    /** vertical stack of foldable panels: unfolded panels share the height, folded panels take their header height */
+    static JPanel stack(CollapsiblePanel... panels) {
+        JPanel p = new JPanel(new GridBagLayout());
+        JPanel filler = new JPanel();
+        Runnable layout = () -> {
+            p.removeAll();
+            boolean anyOpen = Arrays.stream(panels).anyMatch(c -> !c.isCollapsed());
+            GridBagConstraints g = new GridBagConstraints();
+            g.gridx = 0;
+            g.fill = GridBagConstraints.BOTH;
+            g.weightx = 1;
+            for (int i = 0; i < panels.length; ++i) {
+                g.gridy = i;
+                g.weighty = panels[i].isCollapsed() ? 0 : 1;
+                panels[i].setPreferredSize(panels[i].isCollapsed() ? null : new Dimension(100, 100)); // unfolded panels share the height evenly, whatever their content
+                p.add(panels[i], g);
+            }
+            if (!anyOpen) {
+                g.gridy = panels.length;
+                g.weighty = 1;
+                p.add(filler, g);
+            }
+            p.revalidate();
+            p.repaint();
+        };
+        for (CollapsiblePanel c : panels) c.addToggleListener(layout);
+        layout.run();
+        return p;
     }
 
     static JComponent titled(JComponent c, String title) {
@@ -1744,7 +1787,7 @@ public class ParameterTuningPanel {
         }
         PluginParameter<bacmman.plugins.ProcessingPipeline> pipeline = pc.duplicate();
         if (!bacmman.processing.optimization.AnnotationReview.isSupported(pipeline)) {
-            JOptionPane.showMessageDialog(mainPanel, "No plugin of the processing pipeline of " + objectClass.getSelectedItem() + " gives probabilities to review curated data (e.g. NestedSpotTracker)", "Review annotations", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(mainPanel, "No plugin of the processing pipeline of " + objectClass.getSelectedItem() + " gives probabilities to review curated data (e.g. DistanceTracker)", "Review annotations", JOptionPane.WARNING_MESSAGE);
             return;
         }
         if (setModel.sets.isEmpty()) {
