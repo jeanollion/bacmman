@@ -104,6 +104,13 @@ public class ParameterTuningPanel {
     final JSpinner windowSize = new JSpinner(new SpinnerNumberModel(10, 1, 100000, 1)), contextFrames = new JSpinner(new SpinnerNumberModel(1, 0, 1000, 1));
     final JButton nextFrames = new JButton("Start"), stopFrames = new JButton("Stop");
     final JLabel nextFramesStatus = new JLabel();
+    // annotation review
+    final JButton review = new JButton("Review annotations");
+    final JComboBox<String> reviewMode = new JComboBox<>(new String[]{"Current model", "Cross-validated"});
+    final JSpinner reviewFolds = new JSpinner(new SpinnerNumberModel(0, 0, 100, 1)), reviewThreshold = new JSpinner(new SpinnerNumberModel(0.2, 0.01, 0.5, 0.05));
+    final JCheckBox reviewMissed = new JCheckBox("missed objects");
+    final JLabel reviewStatus = new JLabel();
+    volatile Thread reviewThread;
     NextFramesProcessing nextFramesProcessing;
     /** whether the processing chain before the HITL session was stored in the library */
     boolean initialStored;
@@ -248,12 +255,34 @@ public class ParameterTuningPanel {
         hitlRow.add(nextFrames);
         hitlRow.add(stopFrames);
         hitlRow.add(nextFramesStatus);
+        JPanel reviewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        review.setToolTipText("<html><b>Review of the curated data</b>: creates selections of curated objects that may be wrongly annotated, using the probabilities given by the processing pipeline (e.g. spot quality probability, link probability):<ul>"
+                + "<li><em>Review &lt;class&gt; segmentation</em>: curated objects whose probability is below the threshold, or that are not detected by the segmentation (curated data used for segmentation)</li>"
+                + "<li><em>Review &lt;class&gt; tracking</em>: both ends of curated links whose probability is below the threshold (or that are not candidate links), and of very likely links (probability above 1 - threshold) between curated objects that are not curated (curated data used for tracking)</li>"
+                + "<li><em>Review &lt;class&gt; missed</em> (option <em>missed objects</em>): very likely objects (probability above 1 - threshold) that are not curated are created in the curated object class (and added to curated selections of this class): delete the wrong ones</li></ul>"
+                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. NestedSpotTracker)</html>");
+        reviewMode.setToolTipText("<html><b>Current model</b>: probabilities given by the current models of the pipeline (a model trained on the curated data may have learned its errors).<br><b>Cross-validated</b>: the curated data is cut into contiguous segments of frames; each segment is scored by a model fitted on the other segments (models that are not fitted, e.g. neural networks, are only recalibrated)</html>");
+        reviewFolds.setToolTipText("<html>Number of segments (models) of the cross-validation. 0: automatic, depending on the amount of curated data<br>(10 below 200 curated objects / links, 5 below 1000, 3 above: models keep enough training data and the review stays fast)</html>");
+        reviewThreshold.setToolTipText("Curated objects / links with a probability below this threshold are suspicious; non-curated objects / links with a probability above 1 - threshold are possibly missing");
+        reviewMissed.setToolTipText("Creates the very likely objects that are not curated (selection Review <class> missed, distinct from the other review selections)");
+        ((JSpinner.DefaultEditor) reviewFolds.getEditor()).getTextField().setColumns(2);
+        ((JSpinner.DefaultEditor) reviewThreshold.getEditor()).getTextField().setColumns(3);
+        review.addActionListener(e -> reviewAnnotations());
+        reviewRow.add(review);
+        reviewRow.add(reviewMode);
+        reviewRow.add(new JLabel("segments"));
+        reviewRow.add(reviewFolds);
+        reviewRow.add(new JLabel("threshold"));
+        reviewRow.add(reviewThreshold);
+        reviewRow.add(reviewMissed);
+        reviewRow.add(reviewStatus);
         copyTimer.setRepeats(false);
         restartTimer.setRepeats(false);
         JPanel controls = new JPanel(new GridLayout(0, 1));
         controls.add(selectors);
         controls.add(runButtons);
         controls.add(hitlRow);
+        controls.add(reviewRow);
         runPanel.add(controls, BorderLayout.NORTH);
         plot.setPreferredSize(new Dimension(400, 260));
         plot.setMinimumSize(new Dimension(300, 200));
@@ -1673,6 +1702,112 @@ public class ParameterTuningPanel {
                 }));
         log("next frames: " + action.name().toLowerCase().replace('_', ' ') + " of " + objectClass.getSelectedItem() + " from frame " + startFrame + " (" + track.get(0).getTrackHead() + "), windows of " + windowSize.getValue() + " frames");
         nextFramesProcessing.start();
+    }
+
+    // ---------- annotation review ----------
+
+    /**
+     * @return matching between curated and candidate objects: that of the objectives of the optimization settings (tracking, then segmentation), or of the default objectives of the pipeline
+     */
+    static bacmman.processing.tracking_evaluation.ObjectMatcher reviewMatcher(ProcessingChain pc) {
+        java.util.List<Object> objectives = new ArrayList<>();
+        bacmman.plugins.OptimizationProblem tp = pc.getOptimizationSettings().getProblem(pc, OptimizationHint.STAGE.TRACKING), sp = pc.getOptimizationSettings().getProblem(pc, OptimizationHint.STAGE.SEGMENTATION);
+        if (tp instanceof bacmman.plugins.TrackingProblem) objectives.add(((bacmman.plugins.TrackingProblem) tp).getObjective());
+        if (sp instanceof bacmman.plugins.SegmentationProblem) objectives.add(((bacmman.plugins.SegmentationProblem) sp).getObjective());
+        bacmman.plugins.ProcessingPipeline p = pc.instantiatePlugin();
+        java.util.List<Object> plugins = new ArrayList<>();
+        if (p instanceof bacmman.plugins.ProcessingPipelineWithTracking) plugins.add(((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p).getTracker());
+        plugins.add(p);
+        for (Object o : plugins) if (o instanceof bacmman.plugins.OptimizationObjectiveProvider) {
+            objectives.add(((bacmman.plugins.OptimizationObjectiveProvider) o).getTrackingObjective());
+            objectives.add(((bacmman.plugins.OptimizationObjectiveProvider) o).getSegmentationObjective());
+        }
+        for (Object o : objectives) {
+            if (o instanceof bacmman.plugins.plugins.optimization.AOGMObjective) return ((bacmman.plugins.plugins.optimization.AOGMObjective) o).getMatcher();
+            if (o instanceof bacmman.plugins.plugins.optimization.SpotDetectionObjective) return ((bacmman.plugins.plugins.optimization.SpotDetectionObjective) o).getMatcher();
+        }
+        throw new IllegalArgumentException("No matching between curated and candidate objects: set a spot detection or AOGM objective in the optimization settings");
+    }
+
+    /**
+     * Creates selections of curated objects that may be wrongly annotated (see {@link bacmman.processing.optimization.AnnotationReview}), in the background
+     */
+    void reviewAnnotations() {
+        MasterDAO<?, ?> db = db();
+        int oc = objectClassIdx();
+        ProcessingChain pc = chain();
+        if (db == null || oc < 0 || pc == null) return;
+        if (reviewThread != null && reviewThread.isAlive()) {
+            reviewStatus.setText("a review is running");
+            return;
+        }
+        PluginParameter<bacmman.plugins.ProcessingPipeline> pipeline = pc.duplicate();
+        if (!bacmman.processing.optimization.AnnotationReview.isSupported(pipeline)) {
+            JOptionPane.showMessageDialog(mainPanel, "No plugin of the processing pipeline of " + objectClass.getSelectedItem() + " gives probabilities to review curated data (e.g. NestedSpotTracker)", "Review annotations", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        if (setModel.sets.isEmpty()) {
+            JOptionPane.showMessageDialog(mainPanel, "No curated data: add curated selections or positions", "Review annotations", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        bacmman.processing.tracking_evaluation.ObjectMatcher matcher;
+        try {
+            matcher = reviewMatcher(pc);
+        } catch (RuntimeException e) {
+            JOptionPane.showMessageDialog(mainPanel, e.getMessage(), "Review annotations", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        bacmman.processing.optimization.AnnotationReview.MODE mode = reviewMode.getSelectedIndex() == 1 ? bacmman.processing.optimization.AnnotationReview.MODE.CROSS_VALIDATED : bacmman.processing.optimization.AnnotationReview.MODE.CURRENT;
+        int folds = (Integer) reviewFolds.getValue();
+        double threshold = ((Number) reviewThreshold.getValue()).doubleValue();
+        boolean missed = reviewMissed.isSelected();
+        List<bacmman.processing.optimization.CuratedSetReference> refs = new ArrayList<>(setModel.sets);
+        review.setEnabled(false);
+        reviewStatus.setText("reviewing…");
+        java.util.function.Consumer<String> out = s -> SwingUtilities.invokeLater(() -> log(s));
+        reviewThread = new Thread(() -> {
+            String status;
+            try {
+                bacmman.plugins.ProcessingPipeline.PARENT_TRACK_MODE trackMode = bacmman.plugins.ProcessingPipeline.parentTrackMode(pipeline.instantiatePlugin());
+                List<bacmman.processing.optimization.CuratedTracks.Track> seg = new ArrayList<>(), trk = new ArrayList<>();
+                Map<bacmman.processing.optimization.CuratedTracks.Track, Selection> selections = new HashMap<>();
+                for (bacmman.processing.optimization.CuratedSetReference ref : refs) {
+                    if (ref.dataset != null) {
+                        out.accept("annotation review: " + ref + " is skipped (curated data of another dataset)");
+                        continue;
+                    }
+                    bacmman.processing.optimization.CuratedTracks ct = ref.load(db, new HashMap<>(), oc, trackMode);
+                    Selection sel = ref.selection == null ? null : db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(ref.selection)).findAny().orElse(null);
+                    for (bacmman.processing.optimization.CuratedTracks.Track t : ct.getTracks()) {
+                        if (ref.use.segmentation()) seg.add(t);
+                        if (ref.use.tracking()) trk.add(t);
+                        if (sel != null) selections.put(t, sel);
+                    }
+                }
+                bacmman.processing.optimization.AnnotationReview.Result res = new bacmman.processing.optimization.AnnotationReview(pipeline, oc, matcher)
+                        .setMode(mode).setFolds(folds).setThreshold(threshold).setMissedObjects(missed).setLogger(out)
+                        .run(seg, trk);
+                List<String> names = new ArrayList<>();
+                SwingUtilities.invokeAndWait(() -> {
+                    names.addAll(bacmman.data_structure.AnnotationReviewWriter.write(db, oc, res, !seg.isEmpty(), !trk.isEmpty(), selections::get));
+                    if (GUI.getInstance() != null) GUI.getInstance().populateSelections();
+                    GUI.updateRoiDisplayForSelections();
+                });
+                out.accept("annotation review: selections " + String.join(", ", names));
+                status = res.segmentation.size() + " seg. / " + res.tracking.size() + " track." + (missed ? " / " + res.missed.size() + " missed" : "");
+            } catch (Throwable e) {
+                out.accept("annotation review: error: " + e.getMessage());
+                logger.debug("annotation review", e);
+                status = "error: " + e.getMessage();
+            }
+            String st = status;
+            SwingUtilities.invokeLater(() -> {
+                reviewStatus.setText(st);
+                review.setEnabled(true);
+            });
+        }, "AnnotationReview");
+        reviewThread.setDaemon(true);
+        reviewThread.start();
     }
 
     public void stopNextFrames() {

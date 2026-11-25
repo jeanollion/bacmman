@@ -24,6 +24,10 @@ public class SpotDetectionObjective implements SegmentationObjective, Hint {
     final BoundedNumberParameter discriminationWeight = new BoundedNumberParameter("Discrimination Weight", 3, 1, 0, null).setHint("Weight of 1 - discrimination: discrimination is the probability that a detected curated object has a higher quality than a false positive above the quality threshold. It rewards qualities that separate true from false positives, and only depends on their ranking (quality formulas can be compared)");
     final BoundedNumberParameter tpRetention = new BoundedNumberParameter("Retained Proportion", 3, 0.95, 0.5, 1).setHint("The quality threshold keeps this proportion of detected curated objects: false positives below it are considered discriminated by their quality");
 
+    public ObjectMatcher getMatcher() {
+        return matcher.getMatcher();
+    }
+
     public SpotDetectionObjective setMatching(ObjectMatcher.MODE mode, double maxDistance, boolean calibrated) {
         matcher.setDistance(mode, maxDistance, calibrated);
         return this;

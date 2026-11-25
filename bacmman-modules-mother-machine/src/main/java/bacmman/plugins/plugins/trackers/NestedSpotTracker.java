@@ -64,7 +64,7 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization, bacmman.plugins.OptimizationObjectiveProvider {
+public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.AnnotationReviewProvider {
     final static Logger logger = LoggerFactory.getLogger(NestedSpotTracker.class);
     private static final String CONF_HINT = "<br /><br /><b>Checking the configuration</b><br />In test mode, select exactly two spots and choose <em>Display Spot Projection</em> from the right-click menu: the first spot projected into the bacterium of the second spot is shown in orange (and the second spot projected back into the bacterium of the first spot), and the distances are written in the console (projection only, with rotation correction, with gap penalty, and the linking distance compared to the thresholds). <em>Display Spine</em> also opens the spines of the two bacteria.<br />The test image <em>Bacteria Spines</em> (contour, width directions, center line and first pole) shows the spine computed for each bacterium";
     public static String calibrationTT = "<br />Unit: µm if <em>Use calibrated distance</em> is set (check that the image calibration is correct, or set it manually in the parameters of the position: see <a href='https://github.com/jeanollion/bacmman/wiki/Image-Import#Image-calibration'>Image calibration on bacmman's wiki</a>), pixels otherwise";
@@ -680,6 +680,109 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     public Segmenter getSegmenter() {
         return segmenter.instantiatePlugin();
     }
+    // ---------- annotation review (see bacmman.processing.optimization.AnnotationReview) ----------
+
+    /** segmentation model of the review: spot model plugin (log-odds), logistic spot probability model (spot features), or segmenter quality */
+    enum REVIEW_OBJECT_MODEL {SPOT_MODEL_PLUGIN, PROBABILITY_MODEL, QUALITY}
+
+    REVIEW_OBJECT_MODEL reviewObjectModel() {
+        if (dnnSpotModel.getSelected()) return REVIEW_OBJECT_MODEL.SPOT_MODEL_PLUGIN;
+        if (probabilityModel.getSelected()) return REVIEW_OBJECT_MODEL.PROBABILITY_MODEL;
+        return REVIEW_OBJECT_MODEL.QUALITY;
+    }
+
+    static bacmman.plugins.AnnotationReviewProvider.Model model(bacmman.processing.optimization.LogisticModel m) {
+        return m == null ? null : m::probability;
+    }
+
+    static bacmman.plugins.AnnotationReviewProvider.Model fit(String[] names, List<double[]> X, List<Boolean> y) {
+        try {
+            return model(bacmman.processing.optimization.LogisticModel.fit(names, X, y, 1));
+        } catch (RuntimeException e) {
+            logger.debug("review model could not be fitted", e);
+            return null;
+        }
+    }
+
+    @Override
+    public void configureForReview() {
+        minSpotQuality.setValue(-1e9); // all candidate spots are kept
+    }
+
+    @Override
+    public Map<SegmentedObject, double[]> objectFeatures(int structureIdx, List<SegmentedObject> parentTrack) {
+        switch (reviewObjectModel()) {
+            case SPOT_MODEL_PLUGIN: {
+                Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> pred = spotModelPredictions(structureIdx, parentTrack);
+                Map<SegmentedObject, double[]> res = new HashMap<>();
+                pred.forEach((o, p) -> res.put(o, new double[]{p.logOdds}));
+                return res;
+            }
+            case PROBABILITY_MODEL:
+                return spotFeatures(structureIdx, parentTrack);
+            default: {
+                Map<SegmentedObject, double[]> res = new HashMap<>();
+                SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), structureIdx).forEach(o -> {
+                    Object q = o.getAttribute(SEGMENTER_QUALITY);
+                    res.put(o, new double[]{q instanceof Number ? ((Number) q).doubleValue() : o.getRegion().getQuality()});
+                });
+                return res;
+            }
+        }
+    }
+
+    String[] reviewObjectFeatureNames() {
+        switch (reviewObjectModel()) {
+            case SPOT_MODEL_PLUGIN: return new String[]{"spot model log-odds"};
+            case PROBABILITY_MODEL: return featureNames();
+            default: return new String[]{"quality"};
+        }
+    }
+
+    @Override
+    public bacmman.plugins.AnnotationReviewProvider.Model objectModel() {
+        switch (reviewObjectModel()) {
+            case SPOT_MODEL_PLUGIN: return x -> 1 / (1 + Math.exp(-x[0]));
+            case PROBABILITY_MODEL: return model(spotModel());
+            default: return null; // the segmenter quality is not a probability
+        }
+    }
+
+    @Override
+    public bacmman.plugins.AnnotationReviewProvider.Model fitObjectModel(List<double[]> X, List<Boolean> y) {
+        return fit(reviewObjectFeatureNames(), X, y);
+    }
+
+    @Override
+    public List<Object[]> linkFeatures(int structureIdx, List<SegmentedObject> parentTrack) {
+        return candidateLinks(structureIdx, parentTrack);
+    }
+
+    @Override
+    public bacmman.plugins.AnnotationReviewProvider.Model linkModel() {
+        String json = linkModelJSONValue();
+        if (json == null || json.trim().isEmpty()) return null;
+        bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        if (lm.numFeatures() != linkFeatureNames().length) return null;
+        return model(lm);
+    }
+
+    @Override
+    public bacmman.plugins.AnnotationReviewProvider.Model fitLinkModel(List<double[]> X, List<Boolean> y) {
+        return fit(linkFeatureNames(), X, y);
+    }
+
+    @Override
+    public String describeReview() {
+        String seg;
+        switch (reviewObjectModel()) {
+            case SPOT_MODEL_PLUGIN: seg = "spot model plugin (log-odds recalibrated when cross-validated: the plugin is not trained again)"; break;
+            case PROBABILITY_MODEL: seg = "spot probability model"; break;
+            default: seg = "segmenter quality (logistic calibration)";
+        }
+        return "segmentation: " + seg + "; tracking: link probability model (" + linkFeatureSet.getSelectedEnum() + (linkModel.getSelected() ? "" : ", default model") + ")";
+    }
+
     @Override public void track(int structureIdx, List<SegmentedObject> parentTrack, TrackLinkEditor editor) {
         bacmman.processing.linking.LinkingProblem<NestedSpot> settings = linkingSettings(linker.instantiatePlugin(), parentTrack);
         track(structureIdx, parentTrack, false, settings.allowSplit(), settings.allowMerge(), null, editor);
