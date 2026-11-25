@@ -1064,7 +1064,7 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
                                     error = e;
                                 }
                                 rawImagesC.set(im, channelIdx);
-                                if (im==null) logger.error("Could not find preProcessed Image for: {}" + (error == null ? "" : " ({})"), this, error);
+                                if (im==null) logger.error("Could not find preProcessed Image for: {}{}", this, error == null ? "" : " (" + error + ")");
                             }
                         }
                     } else { // look in parent

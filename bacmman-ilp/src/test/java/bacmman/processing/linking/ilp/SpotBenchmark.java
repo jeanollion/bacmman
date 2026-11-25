@@ -9,8 +9,8 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.ProcessingPipelineWithTracking;
 import bacmman.plugins.plugins.linkers.ILPLinker;
-import bacmman.plugins.plugins.linkers.LAPLinkerPlugin;
-import bacmman.plugins.plugins.trackers.NestedSpotTracker;
+import bacmman.plugins.plugins.linkers.LAPLinker;
+import bacmman.plugins.plugins.trackers.DistanceTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.linking.TrackLengthDistribution;
@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Linking of curated spots with the distance of the NestedSpotTracker configured in a dataset, compared with the curated links. Read-only. Run with:
+ * Linking of curated spots with the distance of the DistanceTracker configured in a dataset, compared with the curated links. Read-only. Run with:
  * -Dilp.dataset=DIR -Dilp.objectClass=Spots [-Dilp.selection=NAME (bacteria selection: only spots in these bacteria are evaluated)] [-Dilp.methods=LAP,COMPACT,COLUMN_GENERATION] [-Dilp.split=false -Dilp.merge=false] [-Dilp.lengthMean=0 -Dilp.lengthSD=0 -Dilp.minLength=0 -Dilp.maxLength=0] [-Dilp.threads=1] [-Dilp.maxParentTracks=0]
  */
 public class SpotBenchmark {
@@ -115,7 +115,7 @@ public class SpotBenchmark {
             int oc = xp.getStructureIdx(System.getProperty("ilp.objectClass", "Spots"));
             int parentOC = xp.experimentStructure.getParentObjectClassIdx(oc);
             ProcessingPipeline<?> pp = xp.getStructure(oc).getProcessingScheme();
-            NestedSpotTracker tracker = (NestedSpotTracker) ((ProcessingPipelineWithTracking<?, ?>) pp).getTracker();
+            DistanceTracker tracker = (DistanceTracker) ((ProcessingPipelineWithTracking<?, ?>) pp).getTracker();
             String selName = System.getProperty("ilp.selection");
             Selection sel = selName == null ? null : db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(selName)).findAny().orElseThrow(() -> new IllegalArgumentException("Selection not found: " + selName));
             int compartmentOC = -1;
@@ -194,7 +194,7 @@ public class SpotBenchmark {
         }
     }
 
-    static boolean splitSetting(NestedSpotTracker tracker, String name) {
+    static boolean splitSetting(DistanceTracker tracker, String name) {
         return find(Arrays.asList(tracker.getParameters()), name);
     }
 
@@ -210,7 +210,7 @@ public class SpotBenchmark {
     static TrackLengthDistribution curatedLength;
 
     static Linker linker(String method) {
-        if (method.equals("LAP")) return new LAPLinkerPlugin();
+        if (method.equals("LAP")) return new LAPLinker().setDistances(0.2, 2, 1, 3.75, 0);
         ILPCosts costs = new ILPCosts();
         costs.selectObjects = Boolean.parseBoolean(System.getProperty("ilp.select", "true"));
         double lengthMean = Double.parseDouble(System.getProperty("ilp.lengthMean", "0"));

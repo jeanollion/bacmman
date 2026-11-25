@@ -85,6 +85,11 @@
             <artifactId>bacmman-distnet2d</artifactId>
             <version>${bacmman.version}</version>
         </dependency>
+        <dependency> <!-- ILP linking algorithm (ILPLinker) -->
+            <groupId>com.github.jeanollion.bacmman</groupId>
+            <artifactId>bacmman-ilp</artifactId>
+            <version>${bacmman.version}</version>
+        </dependency>
     </dependencies>
     <repositories>
         <repository>

@@ -51,4 +51,34 @@ public class ModeFitTest {
             check(values(150, 8, f, true), 150, 8);
         }
     }
+
+    @Test
+    public void fewValues() { // small cells: fitted on the values (no histogram); average error over repetitions
+        Random r = new Random(1);
+        for (int n : new int[]{30, 50, 100, 300}) {
+            double errMu = 0, errLogSd = 0;
+            int reps = 200;
+            for (int k = 0; k < reps; ++k) {
+                double[] v = new double[n];
+                for (int i = 0; i < n; ++i) v[i] = 100 + 10 * r.nextGaussian() + (i < n / 10 ? 60 : 0); // 10% of foreground values
+                double[] ms = ModeFit.fit(v, new bacmman.image.HistogramBinning(BIN_SIZE_METHOD.DEFAULT, bacmman.image.HistogramBinning.FUNCTION.LINEAR, 1));
+                errMu += Math.abs(ms[0] - 100) / reps;
+                errLogSd += Math.abs(Math.log(ms[1] / 10)) / reps;
+            }
+            assertEquals("n=" + n + " mean", 0, errMu, 3.5);
+            assertEquals("n=" + n + " log sd", 0, errLogSd, 0.3);
+        }
+    }
+
+    @Test
+    public void transitionIsContinuous() { // estimation between EXACT_MAX_COUNT and HISTOGRAM_MIN_COUNT values: between the exact and the histogram estimations
+        Random r = new Random(2);
+        int n = (ModeFit.EXACT_MAX_COUNT + ModeFit.HISTOGRAM_MIN_COUNT) / 2;
+        double[] v = new double[n];
+        for (int i = 0; i < n; ++i) v[i] = Math.rint(100 + 10 * r.nextGaussian());
+        double[] exact = ModeFit.fitValues(v, 0);
+        double[] histo = ModeFit.fitHistogram(HistogramFactory.getHistogram(() -> DoubleStream.of(v), BIN_SIZE_METHOD.DEFAULT));
+        double[] ms = ModeFit.fit(v, new bacmman.image.HistogramBinning(BIN_SIZE_METHOD.DEFAULT, bacmman.image.HistogramBinning.FUNCTION.LINEAR, 1));
+        for (int i = 0; i < 2; ++i) assertEquals(0.5 * (exact[i] + histo[i]), ms[i], 1e-9);
+    }
 }

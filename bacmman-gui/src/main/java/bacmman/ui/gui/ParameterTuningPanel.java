@@ -59,6 +59,16 @@ public class ParameterTuningPanel {
     boolean updatingSettings;
     // parameters
     final ParameterTableModel parameterModel = new ParameterTableModel();
+    final FitTableModel fitModel = new FitTableModel();
+    final JTable fitTable = new JTable(fitModel) {
+        @Override
+        public String getToolTipText(java.awt.event.MouseEvent e) {
+            int r = rowAtPoint(e.getPoint());
+            if (r < 0 || r >= fitModel.fits.size()) return null;
+            OptimizationSettings.Fit f = fitModel.fits.get(r);
+            return "<html><b>" + String.join(" / ", f.path) + "</b><br>" + (f.status == null ? "fitted for the current settings" : f.status) + "</html>";
+        }
+    };
     final JTable parameterTable = new JTable(parameterModel) {
         @Override
         public javax.swing.table.TableCellEditor getCellEditor(int row, int column) {
@@ -157,6 +167,13 @@ public class ParameterTuningPanel {
         for (int c = 3; c <= 5; ++c) parameterTable.getColumnModel().getColumn(c).setPreferredWidth(60);
         parameterTable.getColumnModel().getColumn(6).setMaxWidth(40);
         params.add(new JScrollPane(parameterTable), BorderLayout.CENTER);
+        fitTable.getColumnModel().getColumn(0).setMaxWidth(40);
+        fitTable.getColumnModel().getColumn(1).setPreferredWidth(300);
+        fitTable.getColumnModel().getColumn(2).setPreferredWidth(200);
+        fitTable.getTableHeader().setToolTipText("<html>Models stored in the processing chain that are <b>fitted</b> on the curated data (not tuned): selected models are fitted first, before the parameters are optimized,<br>then they are used by the optimization of the parameters. The object model is fitted before the link model (link features may use the object model).<br>A run with only models selected fits them and ends. By default, a model is selected if it is not fitted for the current settings</html>");
+        JScrollPane fitScroll = new JScrollPane(fitTable);
+        fitScroll.setPreferredSize(new Dimension(380, 62));
+        params.add(titled(fitScroll, "Fitted models (fitted first)"), BorderLayout.NORTH);
         JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton prune = new JButton("Prune stale entries");
         prune.setToolTipText("<html>Removes the optimization settings of parameters that do not exist anymore in the processing chain<br>(e.g. after a change of plugin), and of plugins whose optimization parameters are not used anymore</html>");
@@ -564,6 +581,49 @@ public class ParameterTuningPanel {
             staleLabel.setForeground(Color.red.darker());
         }
         parameterModel.fireTableDataChanged();
+        fitModel.fits.clear();
+        if (pc != null && pc.isOnePluginSet()) {
+            try {
+                fitModel.fits.addAll(pc.getOptimizationSettings().resolveFits(pc));
+            } catch (RuntimeException e) {
+                logger.error("Could not resolve fitted models", e);
+            }
+        }
+        fitModel.fireTableDataChanged();
+    }
+
+    class FitTableModel extends AbstractTableModel {
+        final List<OptimizationSettings.Fit> fits = new ArrayList<>();
+        @Override public int getRowCount() { return fits.size(); }
+        @Override public int getColumnCount() { return 3; }
+        @Override public String getColumnName(int c) { return new String[]{"Fit", "Model", "Status"}[c]; }
+        @Override public Class<?> getColumnClass(int c) { return c == 0 ? Boolean.class : String.class; }
+        @Override public boolean isCellEditable(int r, int c) { return c == 0; }
+        @Override public Object getValueAt(int r, int c) {
+            OptimizationSettings.Fit f = fits.get(r);
+            switch (c) {
+                case 0: return f.selected;
+                case 1: return f.task.name().toLowerCase() + " model: " + String.join(" › ", f.path.subList(Math.max(0, f.path.size() - 3), f.path.size()));
+                default: return f.status == null ? "fitted" : f.fallback ? "fallback" : "not fitted";
+            }
+        }
+        @Override public void setValueAt(Object value, int r, int c) {
+            if (c != 0) return;
+            ProcessingChain pc = chain();
+            if (pc == null) return;
+            pc.getOptimizationSettings().setFitSelected(fits.get(r).path, Boolean.TRUE.equals(value));
+            refreshParameters();
+        }
+    }
+
+    /**
+     * Selects only the model stored at {@param path} (path in the processing chain of the current object class) for fitting: all the parameters and other models are deselected
+     */
+    public void selectOnlyFit(List<String> path) {
+        ProcessingChain pc = chain();
+        if (pc == null) return;
+        pc.getOptimizationSettings().selectOnlyFit(pc, path);
+        refreshParameters();
     }
 
     /**
@@ -1294,7 +1354,7 @@ public class ParameterTuningPanel {
         if (r.started > 0) sb.append("started ").append(f.format(new Date(r.started))).append(r.finished > 0 ? ", finished " + f.format(new Date(r.finished)) : "").append(", ").append(r.evaluations).append(" evaluations<br>");
         if (r.remoteHost != null) sb.append("host ").append(r.remoteHost).append(": ").append(r.remoteRunDir).append(" (pid ").append(r.remotePid).append(")<br>");
         sb.append("curated data: ").append(r.curatedSets.stream().map(Object::toString).collect(Collectors.joining("; "))).append("<br>");
-        r.optimizedValues.forEach((p, v) -> sb.append("&nbsp;&nbsp;").append(String.join(" › ", p)).append(": ").append(r.initialValues.getOrDefault(p, "?")).append(" → ").append(v).append("<br>"));
+        r.optimizedValues.forEach((p, v) -> sb.append("&nbsp;&nbsp;").append(String.join(" › ", p)).append(": ").append(r.initialValues.containsKey(p) ? bacmman.processing.optimization.OptimizationRun.describeValue(r.initialValues.get(p)) : "?").append(" → ").append(bacmman.processing.optimization.OptimizationRun.describeValue(v)).append("<br>"));
         if (r.calibrationQ50 != null) sb.append("quality calibration: q50=").append(format(r.calibrationQ50)).append(" slope=").append(format(r.calibrationSlope)).append("<br>");
         r.metrics.forEach((k, m) -> sb.append(k).append(": ").append(m.entrySet().stream().map(e -> e.getKey() + "=" + format(e.getValue())).collect(Collectors.joining(", "))).append("<br>"));
         return sb.append("</html>").toString();

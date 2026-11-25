@@ -121,8 +121,71 @@ public class OptimizationSettings {
     /** key: path of the plugin parameter, value: JSON of the optimization parameters of the plugin */
     final Map<List<String>, JSONArray> optimizationParameters = new LinkedHashMap<>();
 
+    /** models selected (true) or not (false) for fitting, by path of the group storing them (see {@link ModelFitting}). Absent: default (selected if the model is not fitted) */
+    final Map<List<String>, Boolean> fits = new LinkedHashMap<>();
+
     public boolean isEmpty() {
-        return stages.values().stream().allMatch(StageSettings::isEmpty) && entries.isEmpty() && optimizationParameters.isEmpty();
+        return stages.values().stream().allMatch(StageSettings::isEmpty) && entries.isEmpty() && optimizationParameters.isEmpty() && fits.isEmpty();
+    }
+
+    // ---------- fitted models: fitted first, before the parameters are optimized ----------
+
+    /**
+     * A model of the processing chain that can be fitted on the curated data (see {@link ModelFitting})
+     */
+    public static class Fit {
+        public final List<String> path;
+        public final ModelFitting.TASK task;
+        public final boolean selected;
+        /** null if the stored model is fitted for the current settings, otherwise the reason why it is not, or why it is only a fallback (see {@link #fallback}) */
+        public final String status;
+        public boolean fallback;
+        Fit(List<String> path, ModelFitting.TASK task, boolean selected, String status) {
+            this.path = path;
+            this.task = task;
+            this.selected = selected;
+            this.status = status;
+        }
+        @Override
+        public String toString() {
+            return String.join("/", path) + " (" + task + (selected ? ", selected" : "") + (status == null ? "" : ", " + status) + ")";
+        }
+    }
+
+    /**
+     * @return models of {@param root} that can be fitted, with their selection: by default a model is selected if it is not fitted for the current settings, or if it is a fallback model
+     */
+    public List<Fit> resolveFits(Parameter root) {
+        List<Fit> res = new ArrayList<>();
+        ModelFitting.fittableModels(root).forEach((task, path) -> {
+            Parameter g = new ParameterSpec(path).get(root);
+            String status = g != null && g.isValid() ? (g instanceof GroupParameter ? LogisticModelParameter.getFallbackStatus((GroupParameter) g) : null) : task.name().toLowerCase() + " model not fitted for the current settings";
+            Boolean sel = fits.get(path);
+            Fit f = new Fit(path, task, sel != null ? sel : status != null, status);
+            f.fallback = status != null && g != null && g.isValid();
+            res.add(f);
+        });
+        return res;
+    }
+
+    /** @return tasks of the models selected for fitting in {@param root} */
+    public Set<ModelFitting.TASK> fitTasks(Parameter root) {
+        Set<ModelFitting.TASK> res = EnumSet.noneOf(ModelFitting.TASK.class);
+        for (Fit f : resolveFits(root)) if (f.selected) res.add(f.task);
+        return res;
+    }
+
+    public OptimizationSettings setFitSelected(List<String> path, boolean selected) {
+        fits.put(new ArrayList<>(path), selected);
+        return this;
+    }
+
+    /** deselects all the parameters and all the models of {@param root} except the model stored at {@param path}, which is selected for fitting */
+    public OptimizationSettings selectOnlyFit(Parameter root, List<String> path) {
+        for (Resolved r : resolve(root)) if (r.spec.isOptimized()) setSelected(root, r.spec.getPath(), false);
+        for (Fit f : resolveFits(root)) setFitSelected(f.path, f.path.equals(path));
+        setFitSelected(path, true);
+        return this;
     }
 
     // ---------- stages: problem, search, budget ----------
@@ -455,6 +518,16 @@ public class OptimizationSettings {
             });
             res.put("optimizationParameters", a);
         }
+        if (!fits.isEmpty()) {
+            JSONArray a = new JSONArray();
+            fits.forEach((path, sel) -> {
+                JSONObject o = new JSONObject();
+                o.put("path", toJSONArray(path));
+                o.put("selected", sel);
+                a.add(o);
+            });
+            res.put("fits", a);
+        }
         return res;
     }
 
@@ -478,6 +551,10 @@ public class OptimizationSettings {
             JSONObject eo = (JSONObject) e;
             optimizationParameters.put(toList((JSONArray) eo.get("path")), (JSONArray) eo.get("parameters"));
         }
+        if (o.containsKey("fits")) for (Object e : (JSONArray) o.get("fits")) {
+            JSONObject eo = (JSONObject) e;
+            fits.put(toList((JSONArray) eo.get("path")), Boolean.TRUE.equals(eo.get("selected")));
+        }
         return this;
     }
 
@@ -485,6 +562,7 @@ public class OptimizationSettings {
         stages.clear();
         entries.clear();
         optimizationParameters.clear();
+        fits.clear();
     }
 
     public void setContentFrom(OptimizationSettings other) {

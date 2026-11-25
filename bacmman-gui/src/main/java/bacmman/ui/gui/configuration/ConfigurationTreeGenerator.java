@@ -566,6 +566,7 @@ public class ConfigurationTreeGenerator {
                                 submenu.setEnabled(cia.getConfigID() != null);
                             }
                         }
+                        if (lastO instanceof GroupParameter && bacmman.processing.optimization.LogisticModelParameter.isModelGroup((Parameter) lastO)) addModelFittingItems(path, menu);
                         if (lastO instanceof ProcessingChain) { // optimization
                             Experiment xp = ParameterUtils.getExperiment((Parameter)lastO);
                             Structure s = ParameterUtils.getFirstParameterFromParents(Structure.class, (Parameter)lastO, false);
@@ -720,6 +721,69 @@ public class ConfigurationTreeGenerator {
         if (treeModel!=null) treeModel.setCompareTree(otherTree);
         if (tree!=null) tree.updateUI();
     }
+    /**
+     * Right-click on a stored model (see {@link bacmman.processing.optimization.LogisticModelParameter}): fit on the curated data (Parameter Tuning tab with only this model selected) or on the default dataset of the plugin
+     */
+    void addModelFittingItems(TreePath treePath, JMenu menu) {
+        Parameter group = (Parameter) treePath.getLastPathComponent();
+        ProcessingChain pc = ParameterUtils.getFirstParameterFromParents(ProcessingChain.class, group, false);
+        Structure s = ParameterUtils.getFirstParameterFromParents(Structure.class, group, false);
+        Experiment xp = ParameterUtils.getExperiment(group);
+        if (pc == null || s == null) return;
+        // path of the group from the processing chain
+        List<String> path = new java.util.ArrayList<>();
+        boolean in = false;
+        for (Object o : treePath.getPath()) {
+            if (o == pc) {
+                in = true;
+                continue;
+            }
+            if (!in || !(o instanceof Parameter)) continue;
+            Parameter p = (Parameter) o;
+            String n = p.getName();
+            if (n == null && p.getParent() instanceof ListParameter) n = bacmman.processing.optimization.ParameterSpec.INDEX_PREFIX + ((ListParameter<?, ?>) p.getParent()).getChildren().indexOf(p);
+            path.add(n);
+        }
+        bacmman.processing.optimization.ModelFitting.TASK task;
+        try {
+            task = bacmman.processing.optimization.ModelFitting.getTask(pc, path);
+        } catch (RuntimeException e) {
+            logger.debug("fittable model", e);
+            task = null;
+        }
+        menu.addSeparator();
+        int ocIdx = s.getIndex();
+        JMenuItem fitCurated = new JMenuItem("Fit on curated data…");
+        fitCurated.setToolTipText(task == null ? "This model is not used by the current settings" : "<html>Opens the Parameter Tuning tab on this object class with only this model selected:<br>a run fits it on the curated data (selections of curated objects)</html>");
+        fitCurated.setEnabled(task != null && xp != null && xp.getPath() != null);
+        fitCurated.addActionListener(ae -> {
+            if (GUI.getInstance() != null) GUI.getInstance().openParameterTuning(ocIdx, path);
+        });
+        menu.add(fitCurated);
+        String status;
+        try {
+            status = task == null ? "This model is not used by the current settings" : bacmman.processing.optimization.ModelFitting.defaultDatasetStatus(pc, path);
+        } catch (RuntimeException e) {
+            status = e.getMessage();
+        }
+        JMenuItem fitDefault = new JMenuItem("Fit on default dataset");
+        fitDefault.setToolTipText(status == null ? "<html>Fits this model on the default dataset of the plugin (curated objects of reference datasets), with the features of the current settings that it contains.<br>If some features are missing from the default dataset, the model is a <em>fallback</em> model (fitted without them): it can be used until it is fitted on the wanted training data</html>" : "<html>Not available: " + status + "</html>");
+        fitDefault.setEnabled(status == null);
+        fitDefault.addActionListener(ae -> {
+            try {
+                bacmman.processing.optimization.LogisticModel m = bacmman.processing.optimization.ModelFitting.fitOnDefaultDataset(pc, path);
+                String fallback = bacmman.processing.optimization.LogisticModelParameter.getFallbackStatus((GroupParameter) group);
+                GUI.log("Model " + String.join(" / ", path) + " fitted on the default dataset (" + m.numFeatures() + " features)" + (fallback == null ? "" : ". " + fallback));
+                if (treeModel != null) treeModel.nodeStructureChanged((TreeNode) group);
+                if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+            } catch (RuntimeException e) {
+                GUI.log("Could not fit the model on the default dataset: " + e.getMessage());
+                logger.error("fit on default dataset", e);
+            }
+        });
+        menu.add(fitDefault);
+    }
+
     public static void addToMenu(Object[] UIElements, JPopupMenu menu) {
         for (Object o : UIElements) {
             if (o instanceof Action) menu.add((Action)o);

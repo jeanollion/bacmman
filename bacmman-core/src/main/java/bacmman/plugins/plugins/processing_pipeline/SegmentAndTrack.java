@@ -103,6 +103,19 @@ public class SegmentAndTrack extends SegmentationAndTrackingProcessingPipeline<S
         return parameters;
     }
 
+    /**
+     * Switching from SegmentThenTrack: the segmenter of the previous pipeline becomes the segmenter of the tracker, if it has one
+     */
+    @Override
+    public void configureFrom(List<Parameter> previousParameters) {
+        transferTracker(tracker, previousParameters);
+        PluginParameter<?> previousSegmenter = previousParameters.stream().filter(p -> p instanceof PluginParameter && "Segmentation algorithm".equals(p.getName())).map(p -> (PluginParameter<?>) p).findAny().orElse(null);
+        if (previousSegmenter == null || !previousSegmenter.isOnePluginSet() || !tracker.isOnePluginSet()) return;
+        for (Object c : tracker.getChildren()) {
+            if (c instanceof PluginParameter && previousSegmenter.getName().equals(((Parameter) c).getName()) && bacmman.plugins.Segmenter.class.isAssignableFrom(((PluginParameter<?>) c).getPluginType())) ((Parameter) c).setContentFrom(previousSegmenter);
+        }
+    }
+
     /*public int setThreadNumber(int numThreads) {
         nThreads = numThreads;
         return nThreads;

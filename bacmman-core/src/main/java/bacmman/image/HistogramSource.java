@@ -81,6 +81,16 @@ public class HistogramSource {
         return of(h);
     }
 
+    /**
+     * @param maxCount maximal number of values
+     * @return the values of this source if there are fewer than {@param maxCount}, null otherwise or if this source has no values (created from a histogram)
+     */
+    public double[] getValuesIfFewerThan(int maxCount) {
+        if (values == null) return null;
+        if (values.get().filter(Double::isFinite).limit(maxCount).count() >= maxCount) return null;
+        return values.get().filter(Double::isFinite).toArray();
+    }
+
     private synchronized HistogramFactory.StatsAndCoarseHistogram getStats() {
         if (stats == null) stats = HistogramFactory.getStatsAndCoarseHistogram(values.get());
         return stats;

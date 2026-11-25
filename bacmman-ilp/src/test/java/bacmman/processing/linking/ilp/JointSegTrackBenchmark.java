@@ -10,7 +10,7 @@ import bacmman.data_structure.dao.*;
 import bacmman.configuration.parameters.PostFilterSequence;
 import bacmman.plugins.ProcessingPipelineWithTracking;
 import bacmman.configuration.parameters.TrackPreFilterSequence;
-import bacmman.plugins.plugins.trackers.NestedSpotTracker;
+import bacmman.plugins.plugins.trackers.DistanceTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.optimization.CompassSearch;
@@ -27,7 +27,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Real use case: permissive segmentation + linking with object selection, compared with the curated spots and links. Segmentation parameters, quality thresholds and linking costs are optimized together on half of the curated parent tracks and evaluated on the other half, against the current pipeline (NestedSpotTracker with its configured parameters: LAP + low-quality spot logic).
+ * Real use case: permissive segmentation + linking with object selection, compared with the curated spots and links. Segmentation parameters, quality thresholds and linking costs are optimized together on half of the curated parent tracks and evaluated on the other half, against the current pipeline (DistanceTracker with its configured parameters: LAP + low-quality spot logic).
  * Parent tracks are duplicated in memory (as in test mode): the dataset is never modified. Run with:
  * -Dilp.datasets=DIR1,DIR2 -Dilp.selection=curated_bacteria [-Dilp.matchDist=3 (pixels)] [-Dilp.maxEvaluations=80] [-Dilp.threads=8] [-Dilp.maxGapOverride=3 -Dilp.maxDistOverride=0.7 -Dilp.maxDistGCOverride=1.1]
  */
@@ -56,7 +56,8 @@ public class JointSegTrackBenchmark {
     static class Dataset {
         String name;
         int oc;
-        NestedSpotTracker tracker;
+        DistanceTracker tracker;
+        bacmman.plugins.Segmenter segmenter;
         TrackPreFilterSequence tpf;
         PostFilterSequence pf;
         final List<Track> tracks = new ArrayList<>();
@@ -92,15 +93,17 @@ public class JointSegTrackBenchmark {
         ds.name = ds.db.getDBName();
         ds.oc = xp.getStructureIdx("Spots");
         int parentOC = xp.experimentStructure.getParentObjectClassIdx(ds.oc);
-        ProcessingPipelineWithTracking<?, ?> psc = (ProcessingPipelineWithTracking<?, ?>) xp.getStructure(ds.oc).getProcessingScheme();
-        ds.tracker = (NestedSpotTracker) psc.getTracker();
+        bacmman.configuration.parameters.PluginParameter<bacmman.plugins.ProcessingPipeline> pp = xp.getStructure(ds.oc).getProcessingPipelineParameter().duplicate();
+        ProcessingOptimizationBenchmark.useDistanceTracker(pp); // SegmentThenTrack with DistanceTracker (LAP configuration of the dataset)
+        ProcessingPipelineWithTracking<?, ?> psc = (ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin();
+        ds.tracker = (DistanceTracker) psc.getTracker();
+        ds.segmenter = ((bacmman.plugins.plugins.processing_pipeline.SegmentThenTrack) psc).getSegmenter();
         ds.tpf = psc.getTrackPreFilters(true);
         ds.pf = psc.getPostFilters();
         // tracker limits estimated from curated distances (in memory)
         for (String[] o : new String[][]{{"Maximum Frame Gap", "ilp.maxGapOverride"}, {"Maximum Linking Distance (FTF)", "ilp.maxDistOverride"}, {"Maximum Linking Distance", "ilp.maxDistGCOverride"}}) {
             String v = System.getProperty(o[1]);
-            NumberParameter<?> p = findNumber(Arrays.asList(ds.tracker.getParameters()), o[0]);
-            if (v != null && p != null) p.setValue(Double.parseDouble(v));
+            if (v != null) ds.tracker.setLinkerParameter(o[0].equals("Maximum Frame Gap") ? o[0] : o[0].endsWith("(FTF)") ? "Max. Distance" : "Max. Gap Distance", o[0].equals("Maximum Frame Gap") ? Double.parseDouble(v) : Double.parseDouble(v) / 0.19); // distances: multiples of the distance scale (0.19 µm, see ProcessingOptimizationBenchmark#useDistanceTracker)
         }
         Selection sel = ds.db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals(selName)).findAny().orElseThrow(() -> new IllegalArgumentException("Selection not found: " + selName));
         for (String position : sel.getAllPositions()) {
@@ -147,7 +150,8 @@ public class JointSegTrackBenchmark {
     static void segment(Dataset ds, Track t) {
         SegmentedObjectFactory factory = construct(SegmentedObjectFactory.class, new Class[]{int.class}, ds.oc);
         TrackLinkEditor editor = construct(TrackLinkEditor.class, new Class[]{int.class, Set.class, boolean.class}, ds.oc, new HashSet<>(), true);
-        ds.tracker.segment(ds.oc, t.parentTrackDup, ds.tpf, ds.pf, factory, editor);
+        new bacmman.plugins.plugins.processing_pipeline.SegmentOnly(ds.segmenter).setTrackPreFilters(ds.tpf).setPostFilters(ds.pf).segmentAndTrack(ds.oc, t.parentTrackDup, factory, editor);
+        ds.tracker.filterSpots(ds.oc, t.parentTrackDup, factory); // quality and minimal quality of the object selection
     }
 
     /**
@@ -179,7 +183,7 @@ public class JointSegTrackBenchmark {
     }
 
     /**
-     * Current pipeline (NestedSpotTracker: segmentation, LAP + low-quality logic) on the duplicated tracks, evaluated against the curated spots
+     * Current pipeline (DistanceTracker: segmentation, LAP + low-quality logic) on the duplicated tracks, evaluated against the curated spots
      */
     static LinkingTrainingSet.Errors currentPipeline(Dataset ds, List<Track> tracks, double matchDist) {
         LinkingTrainingSet.Errors total = new LinkingTrainingSet.Errors();

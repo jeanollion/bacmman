@@ -39,6 +39,11 @@ public interface TrackerSegmenter extends Tracker {
      * @param factory object allowing to create SegmentedObject from regions
      */
     void segmentAndTrack(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor);
+
+    /**
+     * @param segmenterInPipeline whether the objects are segmented by the processing pipeline (e.g. SegmentThenTrack): the segmenter of the tracker, if any, is then not used, and should not be shown
+     */
+    default void setSegmenterInPipeline(boolean segmenterInPipeline) {}
     /**
      * Optional method, can return null
      * @return ObjectSplitter for manual curation

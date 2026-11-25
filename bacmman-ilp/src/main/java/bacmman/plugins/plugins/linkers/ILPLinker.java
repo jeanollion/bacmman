@@ -7,6 +7,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.MultiThreaded;
 import bacmman.processing.linking.CandidateGraph;
 import bacmman.processing.linking.LinkingProblem;
+import bacmman.processing.linking.ObjectSelection;
 import bacmman.processing.linking.TrackLengthDistribution;
 import bacmman.processing.linking.ilp.ILPCosts;
 import bacmman.processing.linking.ilp.AbstractLinkingSolver;
@@ -30,27 +31,26 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
 
     // linking settings (applied by configure(problem), see Linker)
     static final String DUNIT = "<br />Unit: distance unit of the tracker that uses this linker";
-    /** median displacement of true links between successive frames on the curated spot datasets (µm), reference of the default link and spot models of NestedSpotTracker */
-    public static final double DEFAULT_DISTANCE_SCALE = 0.19;
-    BoundedNumberParameter distanceScale = new BoundedNumberParameter("Distance Scale", 3, DEFAULT_DISTANCE_SCALE, 0, null).setLegacyInitializationValue(0).setEmphasized(true).setHint("Typical distance between an object and its position in the next frame, e.g. the median displacement of true links between successive frames. It is the unit of the distances of the link costs: a link at distance d costs <em>Distance Cost</em> × (d / scale)², and the link probability model of the tracker, if any (e.g. NestedSpotTracker), uses distances in units of this scale, so that a model fitted on other data follows the scale. A single value that can be measured or optimized: the maximal linking distances are hard limits on the candidate links and should be a few times larger (during optimization they keep their ratio to the scale).<br />0: the scale is the <em>Maximum Linking Distance (FTF)</em> (configurations of previous versions)" + DUNIT);
-    BoundedNumberParameter maxDistance = new BoundedNumberParameter("Maximum Linking Distance (FTF)", 3, 0.4, 0, null).setEmphasized(true).setHint("Largest distance between objects of successive frames that can be linked. Candidate links beyond this distance are not considered" + DUNIT);
+    BoundedNumberParameter distanceScale = new BoundedNumberParameter("Distance Scale", 3, 0.2, 0.001, null).setEmphasized(true).setHint("Typical distance between an object and its position in the next frame, e.g. the median displacement of true links between successive frames (0.19 µm for spots in bacteria of the curated datasets). It is the unit of the distances of this linker: the maximal distances and the gap distance penalty are multiples of it, and a link at distance d costs <em>Distance Cost</em> × (d / scale)²; link probability models of the tracker (see <em>Link Model</em>) also use distances in units of the scale, so that a model fitted on other data follows the scale. A single value that can be measured or optimized" + DUNIT);
+    BoundedNumberParameter maxDistance = new BoundedNumberParameter("Max. Distance", 2, 2, 0, null).setEmphasized(true).setHint("Largest distance between objects of successive frames that can be linked, in units of the <em>Distance Scale</em>. Candidate links beyond this distance are not considered");
     BoundedNumberParameter maxGap = new BoundedNumberParameter("Maximum Frame Gap", 0, 1, 0, null).setEmphasized(true).setHint("Maximum number of consecutive frames in which an object can be missing while still being linked across the gap. 0: links only between successive frames");
-    BoundedNumberParameter maxDistanceGap = new BoundedNumberParameter("Maximum Linking Distance", 3, 0.75, 0, null).setEmphasized(true).setHint("Largest distance of links across missing frames (the distance may include a gap penalty, see the tracker)" + DUNIT);
+    BoundedNumberParameter maxDistanceGap = new BoundedNumberParameter("Max. Gap Distance", 2, 3.75, 0, null).setEmphasized(true).setHint("Largest distance of links across missing frames, in units of the <em>Distance Scale</em> (gap distance penalty included)");
+    BoundedNumberParameter gapPenalty = new BoundedNumberParameter("Gap Distance Penalty", 3, 0.75, 0, null).setHint("Each missing frame of a link adds this value (in units of the <em>Distance Scale</em>) to its distance, which is compared to <em>Max. Gap Distance</em> and used by the distance cost: links between successive frames are favoured. With a link model, the number of missing frames is a feature of the model: set it to 0");
     BooleanParameter allowSplitting = new BooleanParameter("Allow splitting", false).setHint("If set, an object can be linked to several objects of the next frame (see <em>Split Cost</em> and <em>Max. Children</em>)");
     BooleanParameter allowMerging = new BooleanParameter("Allow merging", false).setHint("If set, several objects can be linked to the same object of the next frame (see <em>Merge Cost</em>)");
-    BoundedNumberParameter splitMergeDistance = new BoundedNumberParameter("Split / Merge Distance", 3, 0, 0, null).setHint("Largest distance of split / merge links (e.g. between a mother cell and its daughters), when it is larger than the maximal linking distance. 0: same as the maximal linking distance" + DUNIT);
-    BoundedNumberParameter qualityThreshold = new BoundedNumberParameter("Quality Threshold", 3, 0, null, null).setEmphasized(true).setHint("Only used when the tracker provides object qualities (e.g. NestedSpotTracker when segmentation and tracking are run together). Objects with quality at least equal to this value are high-quality objects: track quality rules count high-quality objects. With the QUALITY object reward, <em>Selection Reward</em> is the reward of an object at this quality; with the PROBABILITY object reward, it is the quality at which an object is as likely true as false");
-    GroupParameter linkingParameters = new GroupParameter("Linking", distanceScale, maxDistance, maxGap, maxDistanceGap, allowSplitting, allowMerging, splitMergeDistance, qualityThreshold).setEmphasized(true).setHint("Which objects can be linked, and quality reference");
+    BoundedNumberParameter splitMergeDistance = new BoundedNumberParameter("Split / Merge Distance", 2, 0, 0, null).setHint("Largest distance of split / merge links (e.g. between a mother cell and its daughters), in units of the <em>Distance Scale</em>, when it is larger than the maximal distance. 0: the maximal distance");
+    GroupParameter linkingParameters = new GroupParameter("Linking", distanceScale, maxDistance, maxGap, maxDistanceGap, gapPenalty, allowSplitting, allowMerging, splitMergeDistance).setEmphasized(true).setHint("Which objects can be linked (distances in units of the distance scale)");
 
     @Override
     public <S extends GraphObject<S>> void configure(LinkingProblem<S> problem) {
-        double u = problem.getDistanceUnit();
-        problem.setMaxDistance(maxDistance.getDoubleValue() * u)
-                .setDistanceScale(distanceScale.getDoubleValue() * u)
+        double u = problem.getDistanceUnit() * distanceScale.getDoubleValue();
+        problem.setDistanceScale(u)
+                .setMaxDistance(maxDistance.getDoubleValue() * u)
                 .setGaps(maxGap.getIntValue(), maxDistanceGap.getDoubleValue() * u)
+                .setGapDistancePenalty(gapPenalty.getDoubleValue() * u)
                 .setSplitAndMerge(allowSplitting.getSelected(), allowMerging.getSelected())
-                .setSplitMergeDistance(splitMergeDistance.getDoubleValue() > 0 ? splitMergeDistance.getDoubleValue() * u : Double.NaN)
-                .setQualityThreshold(qualityThreshold.getDoubleValue());
+                .setSplitMergeDistance(splitMergeDistance.getDoubleValue() > 0 ? splitMergeDistance.getDoubleValue() * u : Double.NaN);
+        if (selection.selectsObjects()) problem.setQualityThreshold(selection.getScoreThreshold());
         switch (lengthBorder.getSelectedEnum()) {
             case FRAMES:
                 problem.setTrackLengthBorderInfo(new bacmman.processing.linking.BorderInfo<S>() { // evaluated lazily: objects may be added after configuration
@@ -75,7 +75,6 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     BoundedNumberParameter mergeCost = new BoundedNumberParameter("Merge Cost", 3, 1, 0, null).setHint("Cost of a merge (an object linked to several objects of the previous frame). Only used if the tracker allows merges" + UNIT);
     BoundedNumberParameter maxChildren = new BoundedNumberParameter("Max. Children", 0, 2, 2, 10).setHint("Maximal number of objects linked to a split object (or to a merge object)");
     BoundedNumberParameter extraChildCost = new BoundedNumberParameter("Extra Child Cost", 3, 1, 0, null).setHint("Cost of each child beyond 2 (e.g. to penalize divisions of cells into 3 daughters)" + UNIT);
-    BooleanParameter selectObjects = new BooleanParameter("Select Objects", true).setEmphasized(true).setHint("If set, objects can be discarded: an object is kept if it lowers the global cost. Combined with a permissive segmentation, this improves specificity: isolated low-quality objects are removed, while low-quality objects that connect tracks are kept.<br />If not set, all objects are kept");
     BoundedNumberParameter selectionReward = new BoundedNumberParameter("Selection Reward", 3, 1.2, 0, null).setHint("Reward for keeping an object whose quality equals the quality threshold of the tracker. An isolated object (track of one object) is kept if its reward is larger than the sum of the track start and end costs: with the default values, isolated objects are kept if their quality is at least the quality threshold" + UNIT);
     BoundedNumberParameter qualityWeight = new BoundedNumberParameter("Quality Weight", 3, 1, 0, null).setHint("Additional reward per unit of quality above the quality threshold (penalty below the threshold)" + UNIT + " per unit of quality");
     EnumChoiceParameter<ILPCosts.ObjectReward> objectReward = new EnumChoiceParameter<>("Object Reward", ILPCosts.ObjectReward.values(), ILPCosts.ObjectReward.QUALITY).setHint("How the reward of keeping an object depends on its quality (only when the tracker provides object qualities)<ul>" +
@@ -94,10 +93,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
             .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight, maxLogOdds)
             .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight)
             .setActionParameters(ILPCosts.ObjectReward.LINEAR, qualitySlope, contextBonus, logOddsWeight, objectBias, maxLogOdds);
-    ConditionalParameter<Boolean> selectObjectsCond = new ConditionalParameter<>(selectObjects).setActionParameters(true, objectRewardCond);
-    BoundedNumberParameter linkProbabilityWeight = new BoundedNumberParameter("Link Probability Weight", 3, 0, 0, null).setHint("Only used when the tracker gives calibrated link probabilities (e.g. a link probability model): each link costs this weight × (-log P(link)), in addition to its distance cost. 0: not used" + UNIT);
-    BoundedNumberParameter linkBias = new BoundedNumberParameter("Link Cost Bias", 4, 0, null, null).setHint("Log-odds link cost (see <em>Link Cost as Log-Odds</em>): constant cost added to each link; set by structured learning of the costs" + UNIT);
-    BooleanParameter linkCostLogOdds = new BooleanParameter("Link Cost as Log-Odds", false).setHint("Form of the cost of the link probabilities (see <em>Link Probability Weight</em>). Not set: weight × (-log P). Set: weight × (-log-odds of P), clipped to ± the maximal log-odds: a likely link has a negative cost, on the same scale as the log-odds object reward. In this form the link probability can replace the distance cost, the gap cost and the gap distance penalty (set them to 0)");
+    final ObjectSelection selection = new ObjectSelection(true, true, objectRewardCond);
     BoundedNumberParameter probabilityWeight = new BoundedNumberParameter("Event Probability Weight", 3, 1, 0, null).setHint("Only used when the tracker provides probabilities of link events (e.g. predicted by a neural network): each event (no link, one link, several links, before and after each object) costs this value × -log(probability)" + UNIT);
     // track length
     static final String TRACK_DEF = "<br />A track is a sequence of linked objects without split or merge (gaps allowed); its length is counted in frames, gaps included. A track ends at a split or merge, and a new one starts after it";
@@ -132,16 +128,6 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     EnumChoiceParameter<METHOD> method = new EnumChoiceParameter<>("Method", METHOD.values(), METHOD.COMPACT).setHint("How the global problem is solved<ul><li>COMPACT: one variable per object and per candidate link, solved exactly with CP-SAT. Fast without track-level terms (track length, track quality rules). With track-level terms it is exact but becomes very slow when tracks can exchange links</li><li>COLUMN_GENERATION: one variable per track (sequence of linked objects without split or merge), whose cost includes the track-level terms. Tracks are generated by a shortest-path search guided by the linear relaxation, then the best combination of generated tracks is selected with CP-SAT. Recommended with track-level terms. Heuristic: tracks that are not generated cannot be selected; the gap to the linear lower bound is reported in the log</li></ul>");
     BoundedNumberParameter maxRounds = new BoundedNumberParameter("Max. Rounds", 0, 200, 1, null).setHint("Maximal number of rounds of track generation per connected group of objects");
     ConditionalParameter<METHOD> methodCond = new ConditionalParameter<>(method).setActionParameters(METHOD.COLUMN_GENERATION, maxRounds);
-    // secondary objects
-    public enum SECONDARY {IGNORE, GAP_FILL, CONTINUATION, POST_STEP}
-    EnumChoiceParameter<SECONDARY> secondaryObjects = new EnumChoiceParameter<>("Secondary Objects", SECONDARY.values(), SECONDARY.IGNORE).setHint("How the secondary objects given by the tracker are used: objects below the minimal quality of the tracker, down to a secondary minimal quality (e.g. faint spots, see the tracker). They are never kept alone.<ul>" +
-            "<li>IGNORE: not used</li>" +
-            "<li>GAP_FILL: in the optimization, a secondary object can only be kept if it is linked to a previous and to a next object: it fills a gap of a track</li>" +
-            "<li>CONTINUATION: in the optimization, a secondary object can only be kept if it is linked to another object: it fills a gap or extends a track. Low-quality objects that continue a track are rewarded (see <em>Continuation Bonus</em>)</li>" +
-            "<li>POST_STEP: after the optimization, gaps of tracks are filled and tracks are extended with objects that were not kept (secondary objects and discarded objects), see <em>Max. Extension</em>. Cheaper: the optimization does not contain the secondary objects</li></ul>");
-    BoundedNumberParameter continuationBonus = new BoundedNumberParameter("Continuation Bonus", 3, 0, 0, null).setHint("Reward of each link of an object whose quality is below the quality threshold (low-quality and secondary objects): such objects that continue a track are more likely true than isolated ones, in particular at the extremities of tracks, where keeping an object does not save a track start or end" + UNIT);
-    BoundedNumberParameter maxExtension = new BoundedNumberParameter("Max. Extension", 0, 3, 0, null).setHint("Maximal number of frames by which a track is extended at its start and at its end by objects that were not kept (secondary objects and discarded objects), between successive frames within the maximal distance. Conflicts (an object that can extend several tracks) are solved by the shortest link. 0: no extension (gaps are still filled)");
-    ConditionalParameter<SECONDARY> secondaryCond = new ConditionalParameter<>(secondaryObjects).setActionParameters(SECONDARY.CONTINUATION, continuationBonus).setActionParameters(SECONDARY.POST_STEP, maxExtension);
     // tiling
     EnumChoiceParameter<Tiling.MODE> tilingMode = new EnumChoiceParameter<>("Tiling", Tiling.MODE.values(), Tiling.MODE.NONE).setHint("Optional decomposition of very large groups of connected objects into spatio-temporal tiles, solved one after the other (tiles that do not interact in parallel). Each tile is solved with a margin around it, in which the decisions of the tiles already solved are fixed; only the decisions in the core of the tile are kept. Not globally optimal: differences with the whole-problem solution occur near the borders of the tiles. Use it when a group is too large (memory, time), e.g. dense movies with many frames and a large linking distance. Requires object positions for spatial tiles (otherwise only time is cut)<ul><li>NONE: each connected group is solved as a whole (exact)</li><li>AUTOMATIC: groups with more candidate links than the target are tiled; margins are derived from the longest candidate link and the track-level terms; the axis (space or time) with the lowest overhead is cut until tiles are below the target</li><li>MANUAL: tile sizes and margins are given</li></ul>");
     BoundedNumberParameter tilingTarget = new BoundedNumberParameter("Target Links", 0, 0, 0, null).setHint("Target number of candidate links per tile (core and margin), for one candidate link per object; it is divided by the number of candidate links per object. 0: default (" + Tiling.DEFAULT_TARGET_LINKS + ")");
@@ -172,7 +158,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         mergeCost.setValue(c.mergeCost);
         maxChildren.setValue(c.maxChildren);
         extraChildCost.setValue(c.extraChildCost);
-        selectObjects.setSelected(c.selectObjects);
+        if (!c.selectObjects) selection.setMode(ObjectSelection.MODE.NONE);
+        else if (!selection.selectsObjects()) selection.setMode(ObjectSelection.MODE.QUALITY);
         selectionReward.setValue(c.selectionReward);
         qualityWeight.setValue(c.qualityWeight);
         objectReward.setSelectedEnum(c.objectReward);
@@ -182,9 +169,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         logOddsWeight.setValue(c.objectProbabilityWeight);
         maxLogOdds.setValue(c.maxLogOdds);
         probabilityWeight.setValue(c.probabilityWeight);
-        linkProbabilityWeight.setValue(c.linkProbabilityWeight);
-        linkCostLogOdds.setSelected(c.linkCostLogOdds);
-        linkBias.setValue(c.linkBias);
+        if (c.linkProbabilityWeight > 0 && !ObjectSelection.LINK_MODEL.NONE.equals(selection.getLinkModel())) selection.setLinkWeightAndBias(c.linkProbabilityWeight, c.linkBias);
         objectBias.setValue(c.objectBias);
         minTrackLength.setValue(c.minTrackLength);
         maxTrackLength.setValue(c.maxTrackLength);
@@ -196,8 +181,10 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         useMinMeanQuality.setSelected(!Double.isNaN(c.minMeanQuality));
         if (!Double.isNaN(c.minMeanQuality)) minMeanQuality.setValue(c.minMeanQuality);
         forbidLQGapExtremities.setSelected(c.forbidLowQualityGapExtremities);
-        secondaryObjects.setSelectedEnum(c.secondaryObjects == null ? SECONDARY.IGNORE : ILPCosts.SecondaryObjects.GAP_FILL.equals(c.secondaryObjects) ? SECONDARY.GAP_FILL : SECONDARY.CONTINUATION);
-        continuationBonus.setValue(c.continuationBonus);
+        if (c.secondaryObjects != null && selection.selectsObjects()) {
+            selection.setSecondary(ILPCosts.SecondaryObjects.GAP_FILL.equals(c.secondaryObjects) ? ObjectSelection.SECONDARY.GAP_FILL : ObjectSelection.SECONDARY.CONTINUATION, selection.getSecondaryRatio(), selection.getSecondaryReference());
+            selection.setContinuationBonus(c.continuationBonus);
+        }
         this.customTrackLength = c.trackLength;
         return this;
     }
@@ -227,12 +214,10 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     }
 
     /**
-     * @param maxExtension maximal extension of tracks of the post-step (see {@link SECONDARY#POST_STEP})
+     * @param maxExtension maximal extension of tracks of the post-step (see {@link ObjectSelection.SECONDARY#POST_STEP})
      */
-    public ILPLinker setSecondaryObjects(SECONDARY mode, double continuationBonus, int maxExtension) {
-        secondaryObjects.setSelectedEnum(mode);
-        this.continuationBonus.setValue(continuationBonus);
-        this.maxExtension.setValue(maxExtension);
+    public ILPLinker setSecondaryObjects(ObjectSelection.SECONDARY mode, double ratio, ObjectSelection.SECONDARY_REFERENCE reference, double continuationBonus, int maxExtension) {
+        selection.setSecondary(mode, ratio, reference).setContinuationBonus(continuationBonus).setMaxExtension(maxExtension);
         return this;
     }
 
@@ -276,7 +261,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.mergeCost = mergeCost.getDoubleValue();
         c.maxChildren = maxChildren.getIntValue();
         c.extraChildCost = extraChildCost.getDoubleValue();
-        c.selectObjects = selectObjects.getSelected();
+        c.selectObjects = selection.selectsObjects();
         c.selectionReward = selectionReward.getDoubleValue();
         c.qualityWeight = qualityWeight.getDoubleValue();
         c.objectReward = objectReward.getSelectedEnum();
@@ -286,9 +271,9 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.objectProbabilityWeight = logOddsWeight.getDoubleValue();
         c.maxLogOdds = maxLogOdds.getDoubleValue();
         c.probabilityWeight = probabilityWeight.getDoubleValue();
-        c.linkProbabilityWeight = linkProbabilityWeight.getDoubleValue();
-        c.linkCostLogOdds = linkCostLogOdds.getSelected();
-        c.linkBias = linkBias.getDoubleValue();
+        c.linkProbabilityWeight = selection.getLinkWeight(); // link model: log-odds cost
+        c.linkCostLogOdds = true;
+        c.linkBias = selection.getLinkBias();
         c.objectBias = objectBias.getDoubleValue();
         c.minTrackLength = minTrackLength.getIntValue();
         c.maxTrackLength = maxTrackLength.getIntValue();
@@ -299,11 +284,11 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.minHighQualityObjects = minHQObjects.getIntValue();
         c.minMeanQuality = useMinMeanQuality.getSelected() ? minMeanQuality.getDoubleValue() : Double.NaN;
         c.forbidLowQualityGapExtremities = forbidLQGapExtremities.getSelected();
-        switch (secondaryObjects.getSelectedEnum()) {
+        switch (selection.getSecondary()) {
             case GAP_FILL: c.secondaryObjects = ILPCosts.SecondaryObjects.GAP_FILL; break;
             case CONTINUATION:
                 c.secondaryObjects = ILPCosts.SecondaryObjects.CONTINUATION;
-                c.continuationBonus = continuationBonus.getDoubleValue();
+                c.continuationBonus = selection.getContinuationBonus();
                 break;
             default: break;
         }
@@ -316,7 +301,8 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     @Override
     public void setQualityCalibration(double q50, double slope) {
         if (ILPCosts.ObjectReward.QUALITY.equals(objectReward.getSelectedEnum())) objectReward.setSelectedEnum(ILPCosts.ObjectReward.LOG_ODDS);
-        qualityThreshold.setValue(q50);
+        if (!selection.selectsObjects()) selection.setMode(ObjectSelection.MODE.QUALITY);
+        selection.setScoreThreshold(q50);
         qualitySlope.setValue(slope);
     }
 
@@ -327,6 +313,20 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
 
     public ILPLinker setObjectReward(ILPCosts.ObjectReward reward) {
         objectReward.setSelectedEnum(reward);
+        return this;
+    }
+
+    @Override
+    public ObjectSelection getObjectSelection() {
+        return selection;
+    }
+
+    public ILPLinker setDistances(double scale, double maxDistanceFactor, int maxGap, double maxGapDistanceFactor, double gapPenaltyFactor) {
+        distanceScale.setValue(scale);
+        maxDistance.setValue(maxDistanceFactor);
+        this.maxGap.setValue(maxGap);
+        maxDistanceGap.setValue(maxGapDistanceFactor);
+        gapPenalty.setValue(gapPenaltyFactor);
         return this;
     }
 
@@ -352,12 +352,12 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
             result.addEdge(graph.nodes.get(ed.source), graph.nodes.get(ed.target), solver.getEdgeCost(e));
         }
         Set<S> selected = solver.getSelectedObjects();
-        if (SECONDARY.POST_STEP.equals(secondaryObjects.getSelectedEnum())) new TrackCompletion<>(problem, result, selected).fillGaps().extend(maxExtension.getIntValue());
+        if (ObjectSelection.SECONDARY.POST_STEP.equals(selection.getSecondary())) new TrackCompletion<>(problem, result, selected).fillGaps().extend(selection.getMaxExtension());
         return new LinkingResult<>(result, selected::contains);
     }
 
     /**
-     * Post-step of the optimization (see {@link SECONDARY#POST_STEP}): gaps of tracks are filled and tracks are extended with objects that were not kept (secondary objects of the problem and discarded objects), using links between successive frames within the maximal distance
+     * Post-step of the optimization (see {@link ObjectSelection.SECONDARY#POST_STEP}): gaps of tracks are filled and tracks are extended with objects that were not kept (secondary objects of the problem and discarded objects), using links between successive frames within the maximal distance
      */
     static class TrackCompletion<S extends GraphObject<S>> {
         final LinkingProblem<S> problem;
@@ -526,14 +526,11 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
         java.util.List<bacmman.processing.optimization.OptimizationHint> res = new java.util.ArrayList<>();
         java.util.function.Function<Parameter, bacmman.processing.optimization.OptimizationHint> h = bacmman.processing.optimization.OptimizationHint::of;
-        double scale = distanceScale.getDoubleValue();
-        if (scale > 0) {
-            res.add(h.apply(distanceScale).log(true));
-            res.add(h.apply(maxDistance).relativeTo(distanceScale, maxDistance.getDoubleValue() / scale));
-            if (maxGap.getIntValue() > 0) res.add(h.apply(maxDistanceGap).relativeTo(distanceScale, maxDistanceGap.getDoubleValue() / scale));
-        } else {
-            res.add(h.apply(maxDistance).log(true).selectedByDefault(false));
-            if (maxGap.getIntValue() > 0) res.add(h.apply(maxDistanceGap).log(true).selectedByDefault(false));
+        res.add(h.apply(distanceScale).log(true)); // the maximal distances and the gap penalty are multiples of the scale: they follow it
+        res.add(h.apply(maxDistance).range(1, 5).log(true).selectedByDefault(false));
+        if (maxGap.getIntValue() > 0) {
+            res.add(h.apply(maxDistanceGap).range(1, 8).log(true).selectedByDefault(false));
+            res.add(h.apply(gapPenalty).range(0.05, 3).log(true).selectedByDefault(gapPenalty.getDoubleValue() > 0));
         }
         res.add(h.apply(distanceWeight).range(0.01, 10).log(true).selectedByDefault(false));
         res.add(h.apply(startCost).range(0.02, 5).log(true));
@@ -541,8 +538,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         if (maxGap.getIntValue() > 0) res.add(h.apply(gapCost).range(0.005, 2).log(true));
         if (allowSplitting.getSelected()) res.add(h.apply(splitCost).range(0.02, 10).log(true));
         if (allowMerging.getSelected()) res.add(h.apply(mergeCost).range(0.02, 10).log(true));
-        res.add(h.apply(qualityThreshold).selectedByDefault(false));
-        if (selectObjects.getSelected()) {
+        if (selection.selectsObjects()) {
             switch (objectReward.getSelectedEnum()) {
                 case QUALITY:
                     res.add(h.apply(selectionReward).range(0.1, 10).log(true));
@@ -556,22 +552,27 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
                     res.add(h.apply(logOddsWeight).range(0.05, 20).log(true));
             }
         }
-        if (linkProbabilityWeight.getDoubleValue() > 0) {
-            res.add(h.apply(linkProbabilityWeight).range(0.05, 20).log(true));
-            if (linkCostLogOdds.getSelected()) res.add(h.apply(linkBias).range(-5, 5).log(false));
+        for (Parameter p : selection.tunableParameters()) { // minimal score, secondary ratio, continuation bonus, link weight and bias
+            switch (p.getName()) {
+                case "Min. Log-Odds": res.add(h.apply(p).range(-8, 3).log(false)); break;
+                case "Secondary Ratio": res.add(h.apply(p).range(0, 2).log(false)); break;
+                case "Continuation Bonus": res.add(h.apply(p).range(0, 3).log(false)); break;
+                case "Link Probability Weight": res.add(h.apply(p).range(0.05, 20).log(true)); break;
+                case "Link Cost Bias": res.add(h.apply(p).range(-5, 5).log(false)); break;
+                default: res.add(h.apply(p));
+            }
         }
         if (!LENGTH_DISTRIBUTION.NONE.equals(lengthDistribution.getSelectedEnum())) {
             res.add(h.apply(lengthMean).log(true).selectedByDefault(false));
             res.add(h.apply(lengthSD).range(0.1, 1).log(true).selectedByDefault(false));
             res.add(h.apply(lengthWeight).range(0.01, 10).log(true).selectedByDefault(false));
         }
-        if (SECONDARY.CONTINUATION.equals(secondaryObjects.getSelectedEnum())) res.add(h.apply(continuationBonus).range(0, 3).log(false));
         return res;
     }
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{linkingParameters, distanceWeight, startCost, endCost, gapCost, selectObjectsCond, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, linkProbabilityWeight, linkCostLogOdds, linkBias, trackLengthParameters, trackQualityParameters, secondaryCond, solverParameters};
+        return new Parameter[]{linkingParameters, selection.getParameter(), distanceWeight, startCost, endCost, gapCost, splitCost, mergeCost, maxChildren, extraChildCost, probabilityWeight, trackLengthParameters, trackQualityParameters, solverParameters};
     }
 
     public ILPLinker setNumThreads(int numThreads) {

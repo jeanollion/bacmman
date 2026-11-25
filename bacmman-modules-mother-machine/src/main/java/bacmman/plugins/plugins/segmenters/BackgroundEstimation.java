@@ -22,8 +22,6 @@ import bacmman.configuration.parameters.ConditionalParameter;
 import bacmman.configuration.parameters.EnumChoiceParameter;
 import bacmman.configuration.parameters.HistogramBinningParameter;
 import bacmman.configuration.parameters.PluginParameter;
-import bacmman.image.Histogram;
-import bacmman.image.HistogramFactory;
 import bacmman.image.Image;
 import bacmman.image.ImageMask;
 import bacmman.plugins.SimpleThresholder;
@@ -38,10 +36,10 @@ import bacmman.processing.ImageOperations;
 public class BackgroundEstimation {
     public enum METHOD {THRESHOLD, MODE_FIT}
     public static final String THLD_NAME = "Foreground Removal Thld";
-    final EnumChoiceParameter<METHOD> method = new EnumChoiceParameter<>("Background Estimation", METHOD.values(), METHOD.THRESHOLD)
+    final EnumChoiceParameter<METHOD> method = new EnumChoiceParameter<>("Background Estimation", METHOD.values(), METHOD.MODE_FIT)
             .setHint("How the mean (MEAN) and standard deviation (SD) of the background intensity are measured within the cell.<ul>" +
                     "<li>"+METHOD.THRESHOLD+": values above <em>"+THLD_NAME+"</em> (foreground, e.g. spots) are excluded, MEAN and SD are computed on the remaining values. With <em>BackgroundThresholder</em>, the MEAN and SD of its last iteration are used</li>" +
-                    "<li>"+METHOD.MODE_FIT+": a gaussian is fitted on the core of the main peak of the histogram of intensities (see <em>ModeFit</em>): MEAN and SD are its center and width. No threshold is needed, and the estimation is not influenced by the foreground (upper tail of the histogram)</li></ul>");
+                    "<li>"+METHOD.MODE_FIT+": a gaussian is fitted on the core of the main peak of the histogram of intensities (see <em>ModeFit</em>): MEAN and SD are its center and width. No threshold is needed, and the estimation is not influenced by the foreground (upper tail of the histogram). For small cells (few pixels), the gaussian is fitted directly on the pixel values (the histogram is unreliable with few values)</li></ul>Default: "+METHOD.MODE_FIT+" (configurations saved before this parameter existed use "+METHOD.THRESHOLD+")");
     final PluginParameter<SimpleThresholder> thresholder = new PluginParameter<>(THLD_NAME, SimpleThresholder.class, new BackgroundThresholder(6, 6, 2), true)
             .setHint("Values above this threshold (foreground, e.g. spots) are excluded from the computation of the MEAN and SD of the background. If no thresholder is set, all values within the cell are used");
     final HistogramBinningParameter binning = new HistogramBinningParameter();
@@ -61,6 +59,12 @@ public class BackgroundEstimation {
         return this;
     }
 
+    /** @return description of the estimation method and of its parameters */
+    public String describe() {
+        if (METHOD.MODE_FIT.equals(getMethod())) return METHOD.MODE_FIT + " (binning " + binning.getBinning().getMethod() + ")";
+        return METHOD.THRESHOLD + " (" + thresholder.toJSONEntry() + ")";
+    }
+
     public METHOD getMethod() {
         return method.getSelectedEnum();
     }
@@ -70,8 +74,7 @@ public class BackgroundEstimation {
      */
     public double[] getMeanAndSigma(Image input, ImageMask mask) {
         if (METHOD.MODE_FIT.equals(method.getSelectedEnum())) {
-            Histogram h = HistogramFactory.getHistogram(() -> input.stream(mask, true), binning.getBinning().getMethod());
-            return ModeFit.fit(h);
+            return ModeFit.fit(() -> input.stream(mask, true), binning.getBinning()); // few values (small cells): fitted on the values, without histogram
         } else return getMeanAndSigma(input, mask, thresholder.instantiatePlugin());
     }
 

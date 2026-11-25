@@ -49,4 +49,18 @@ public abstract class SegmentationAndTrackingProcessingPipeline<T extends Segmen
         return trackPostFilters;
     }
     public abstract U getTracker();
+
+    /**
+     * Copies the tracker of a previous pipeline into {@param tracker} when its plugin type differs (e.g. switching between SegmentThenTrack and SegmentAndTrack): the plugin is set if it is compatible, and its parameters are copied by name
+     */
+    static void transferTracker(bacmman.configuration.parameters.PluginParameter<?> tracker, java.util.List<bacmman.configuration.parameters.Parameter> previousParameters) {
+        if (tracker.isOnePluginSet()) return;
+        for (bacmman.configuration.parameters.Parameter p : previousParameters) {
+            if (!(p instanceof bacmman.configuration.parameters.PluginParameter) || !tracker.getName().equals(p.getName())) continue;
+            bacmman.configuration.parameters.PluginParameter<?> prev = (bacmman.configuration.parameters.PluginParameter<?>) p;
+            if (!prev.isOnePluginSet() || !tracker.getPluginType().isAssignableFrom(prev.getSelectedPluginClass())) continue;
+            tracker.setPlugin(prev.getPluginName());
+            bacmman.configuration.parameters.ParameterUtils.setContent(new java.util.ArrayList<>(tracker.getChildren()), new java.util.ArrayList<>(prev.getChildren())); // by name when the lists differ (e.g. a segmenter shown with one pipeline only)
+        }
+    }
 }

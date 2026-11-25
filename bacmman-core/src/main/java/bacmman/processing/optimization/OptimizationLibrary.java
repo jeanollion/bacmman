@@ -179,7 +179,7 @@ public class OptimizationLibrary {
             Double i = m.get("initial"), o = m.get("optimized");
             if (o != null) sb.append("; ").append(k).append(": ").append(i == null ? "" : String.format(Locale.US, "%.4g → ", i)).append(String.format(Locale.US, "%.4g", o));
         });
-        sb.append("; ").append(run.optimizedValues.entrySet().stream().map(e -> e.getKey().get(e.getKey().size() - 1) + "=" + (e.getValue() instanceof Double ? String.format(Locale.US, "%.4g", (Double) e.getValue()) : e.getValue())).collect(Collectors.joining(", ")));
+        sb.append("; ").append(run.optimizedValues.entrySet().stream().map(e -> e.getKey().get(e.getKey().size() - 1) + "=" + OptimizationRun.describeValue(e.getValue())).collect(Collectors.joining(", ")));
         return sb.toString();
     }
 

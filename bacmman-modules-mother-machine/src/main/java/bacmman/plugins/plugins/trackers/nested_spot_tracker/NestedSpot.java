@@ -39,7 +39,7 @@ public class NestedSpot extends SpotWithQuality<NestedSpot> {
     final protected Map<SegmentedObject, BacteriaSpineLocalizer> localizerMap;
     final BacteriaSpineCoord spineCoord;
     public NestedSpot(Region region, SegmentedObject parent, Map<SegmentedObject, BacteriaSpineLocalizer> localizerMap, DistanceComputationParameters distanceParameters) {
-        this(region, parent, localizerMap, distanceParameters, localizerMap.get(parent).getSpineCoord(region.getCenter()));
+        this(region, parent, localizerMap, distanceParameters, distanceParameters.euclidean ? null : localizerMap.get(parent).getSpineCoord(region.getCenter())); // euclidean distance: no spine (the parent can be any object, e.g. a microchannel)
     }
     private NestedSpot(Region region, SegmentedObject parent, Map<SegmentedObject, BacteriaSpineLocalizer> localizerMap, DistanceComputationParameters distanceParameters, BacteriaSpineCoord spineCoord) {
         super(region.getCenter().duplicate().multiplyDim(region.getScaleXY(), 0).multiplyDim(region.getScaleXY(), 1).multiplyDim(region.getScaleZ(), 2), 1, 1);
@@ -58,6 +58,17 @@ public class NestedSpot extends SpotWithQuality<NestedSpot> {
     public boolean isLowQuality() {
         return getFeatures().get(Spot.QUALITY)<distanceParameters.qualityThreshold;
     }
+    /** @return square distance between the centers of the two spots (calibrated) */
+    double euclideanSquareDistance(NestedSpot s) {
+        bacmman.utils.geom.Point a = region.getCenter(), b = s.region.getCenter();
+        double sxy = region.getScaleXY(), sz = region.getScaleZ();
+        double d2 = 0;
+        for (int i = 0; i < Math.min(a.numDimensions(), b.numDimensions()); ++i) {
+            double d = (a.get(i) - b.get(i)) * (i < 2 ? sxy : sz);
+            d2 += d * d;
+        }
+        return d2;
+    }
     @Override 
     public SegmentedObject parent() {
         return this.parent;
@@ -71,11 +82,16 @@ public class NestedSpot extends SpotWithQuality<NestedSpot> {
             if (this.getFrame()>s.getFrame()) return s.squareDistanceTo(this);
             if (!distanceParameters.includeLQ && (isLowQuality() || s.isLowQuality())) return Double.POSITIVE_INFINITY;
             if (s.getFrame()- getFrame()>distanceParameters.maxFrameDiff) return Double.POSITIVE_INFINITY;
-            if (s.getFrame()==getFrame() && parent!=s.parent) return Double.POSITIVE_INFINITY; // two different bacteria at same frame: not in same lineage
+            if (s.getFrame()==getFrame() && parent!=s.parent && !distanceParameters.euclidean) return Double.POSITIVE_INFINITY; // two different bacteria at same frame: not in same lineage
+            if (distanceParameters.euclidean) { // distance between the centers, within the parent track (no bacteria needed)
+                double d2 = euclideanSquareDistance(s);
+                d2 += distanceParameters.getSquareDistancePenalty(d2, this, s);
+                return Double.isNaN(d2) ? Double.POSITIVE_INFINITY : d2;
+            }
             //logger.debug("get distance: F{}->{}", frame(), ss.frame());
             double distSq = BacteriaSpineLocalizer.distanceSq(region.getCenter(), spineCoord, s.region.getCenter(), s.spineCoord, parent, s.parent, distanceParameters.distanceMode, distanceParameters.projectionType, distanceParameters.projectOnSameSides, localizerMap, false);
             //logger.debug("dist F{}-{}->F{}-{} = {} penalty = {}, spine coords: {} & {} centers: {} & {}", frame(), region.getLabel()-1, s.frame(), s.region.getLabel()-1, Math.sqrt(distSq), Math.sqrt(distanceParameters.getSquareDistancePenalty(distSq, this, s)), spineCoord.coords, s.spineCoord.coords, getRegion().getCenter(), s.getRegion().getCenter());
-            if (Double.isNaN(distSq) || Double.isInfinite(distSq)) return Double.POSITIVE_INFINITY;
+            if (Double.isNaN(distSq) || Double.isInfinite(distSq)) return Double.POSITIVE_INFINITY; // not in the same lineage
             distSq+=distanceParameters.getSquareDistancePenalty(distSq, this, s);
             return Double.isNaN(distSq) ? Double.POSITIVE_INFINITY : distSq; // NaN would pass the linking cost threshold
         } else return super.squareDistanceTo(s);

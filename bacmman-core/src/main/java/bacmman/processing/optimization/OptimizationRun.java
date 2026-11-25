@@ -1,6 +1,8 @@
 package bacmman.processing.optimization;
 
 import bacmman.configuration.parameters.AbstractChoiceParameter;
+import bacmman.configuration.parameters.GroupParameter;
+import bacmman.configuration.parameters.ParameterUtils;
 import bacmman.configuration.parameters.NumberParameter;
 import bacmman.configuration.parameters.Parameter;
 import org.json.simple.JSONArray;
@@ -44,6 +46,7 @@ public class OptimizationRun {
     public long remotePid;
 
     public static Object getValue(Parameter p) {
+        if (LogisticModelParameter.isModelGroup(p)) return modelValue((GroupParameter) p);
         if (p instanceof NumberParameter) return ((NumberParameter<?>) p).getDoubleValue();
         if (p instanceof AbstractChoiceParameter) return ((AbstractChoiceParameter<?, ?>) p).getSelectedItem();
         return null;
@@ -57,7 +60,8 @@ public class OptimizationRun {
         List<List<String>> unresolved = new ArrayList<>();
         values.forEach((path, v) -> {
             Parameter p = new ParameterSpec(path).get(root);
-            if (p instanceof NumberParameter && v instanceof Number) ((NumberParameter<?>) p).setValue(((Number) v).doubleValue());
+            if (LogisticModelParameter.isModelGroup(p) && v instanceof JSONObject) setModelValue((GroupParameter) p, (JSONObject) v);
+            else if (p instanceof NumberParameter && v instanceof Number) ((NumberParameter<?>) p).setValue(((Number) v).doubleValue());
             else if (p instanceof AbstractChoiceParameter && v instanceof String && Arrays.asList(((AbstractChoiceParameter<?, ?>) p).getChoiceList()).contains(v)) ((AbstractChoiceParameter<?, ?>) p).setSelectedItem((String) v);
             else unresolved.add(path);
         });
@@ -154,12 +158,41 @@ public class OptimizationRun {
         return r;
     }
 
+    /** @return short description of a value of a run: number, choice, or fitted model */
+    public static String describeValue(Object v) {
+        if (v instanceof JSONObject) {
+            Object m = ((JSONObject) v).get("model");
+            if (!(m instanceof JSONObject)) return "no model";
+            Object f = ((JSONObject) m).get("features");
+            return "fitted model (" + (f instanceof List ? ((List<?>) f).size() : "?") + " features)";
+        }
+        if (v instanceof Double) return String.format(Locale.US, "%.4g", (Double) v);
+        return String.valueOf(v);
+    }
+
+    /** @return value of a fitted model (see {@link ModelFitting}): {model: JSON of the logistic model (null if empty), settings: settings of the features} */
+    static JSONObject modelValue(GroupParameter group) {
+        LogisticModel m = LogisticModelParameter.getStoredModel(group);
+        JSONObject o = new JSONObject();
+        o.put("model", m == null ? null : m.toJSON());
+        LogisticModelParameter tmp = new LogisticModelParameter(group.getName(), "", false);
+        ParameterUtils.setContent(tmp.getParameter().getChildren(), group.getChildren());
+        o.put("settings", tmp.getSettings());
+        return o;
+    }
+
+    static void setModelValue(GroupParameter group, JSONObject v) {
+        Object m = v.get("model");
+        LogisticModelParameter.setModel(group, m == null ? null : LogisticModel.fromJSON(((JSONObject) m).toJSONString()), (String) v.get("settings"));
+    }
+
     static JSONArray valuesToJSON(Map<List<String>, Object> values) {
         JSONArray a = new JSONArray();
         values.forEach((path, v) -> {
             JSONObject o = new JSONObject();
             o.put("path", OptimizationSettings.toJSONArray(path));
-            if (v instanceof String) o.put("choice", v);
+            if (v instanceof JSONObject) o.put("model", v);
+            else if (v instanceof String) o.put("choice", v);
             else o.put("value", v);
             a.add(o);
         });
@@ -171,7 +204,7 @@ public class OptimizationRun {
         for (Object e : a) {
             JSONObject o = (JSONObject) e;
             List<String> path = OptimizationSettings.toList((JSONArray) o.get("path"));
-            res.put(path, o.containsKey("choice") ? o.get("choice") : ((Number) o.get("value")).doubleValue());
+            res.put(path, o.containsKey("model") ? o.get("model") : o.containsKey("choice") ? o.get("choice") : ((Number) o.get("value")).doubleValue());
         }
         return res;
     }

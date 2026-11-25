@@ -10,7 +10,7 @@ import bacmman.data_structure.dao.ObjectDAO;
 import bacmman.data_structure.MasterDAOFactory;
 import bacmman.plugins.Linker;
 import bacmman.plugins.plugins.linkers.ILPLinker;
-import bacmman.plugins.plugins.linkers.LAPLinkerPlugin;
+import bacmman.plugins.plugins.linkers.LAPLinker;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.linking.TrackLengthDistribution;
 import bacmman.processing.matching.GraphObjectMapper;
@@ -196,7 +196,7 @@ public class RealDataBenchmark {
                 return;
             }
             Linker linker;
-            if (method.equals("LAP")) linker = new LAPLinkerPlugin();
+            if (method.equals("LAP")) linker = new LAPLinker().setDistances(0.2, 2, 1, 3.75, 0);
             else {
                 ILPCosts costs = new ILPCosts();
                 double lengthMean = Double.parseDouble(System.getProperty("ilp.lengthMean", "0"));

@@ -60,4 +60,33 @@ public interface AnnotationReviewProvider {
     default String describeReview() {
         return getClass().getSimpleName();
     }
+
+    // ---------- fitting of stored models (see bacmman.processing.optimization.ModelFitting) ----------
+
+    /**
+     * @return name of the parameter group of this plugin (see {@link bacmman.processing.optimization.LogisticModelParameter}) that stores the logistic model of the object features ({@link #objectFeatures}), null if the object model is not a stored logistic model. The group is searched among the active parameters of this plugin
+     */
+    default String objectModelParameterName() {
+        return null;
+    }
+
+    /** @return name of the parameter group of this plugin that stores the logistic model of the link features ({@link #linkFeatures}), null if none */
+    default String linkModelParameterName() {
+        return null;
+    }
+
+    /** @return names of the object features (see {@link #objectFeatures}) of the stored object model */
+    default String[] objectModelFeatureNames() {
+        return null;
+    }
+
+    /** @return names of the link features (see {@link #linkFeatures}) of the stored link model */
+    default String[] linkModelFeatureNames() {
+        return null;
+    }
+
+    /** @return settings of the computation of the object features that are not given by their names (stored with the fitted model, see {@link bacmman.processing.optimization.LogisticModelParameter#getSettings()}), null: none */
+    default String objectFeatureSettings() {
+        return null;
+    }
 }

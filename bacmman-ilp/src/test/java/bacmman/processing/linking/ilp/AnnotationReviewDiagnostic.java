@@ -9,7 +9,7 @@ import bacmman.data_structure.Selection;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.plugins.optimization.AOGMObjective;
-import bacmman.plugins.plugins.trackers.NestedSpotTracker;
+import bacmman.plugins.plugins.trackers.DistanceTracker;
 import bacmman.processing.optimization.AnnotationReview;
 import bacmman.processing.optimization.CuratedTracks;
 import org.junit.Assume;
@@ -41,7 +41,7 @@ public class AnnotationReviewDiagnostic {
                 PluginParameter<ProcessingPipeline> pp = xp.getStructure(oc).getProcessingPipelineParameter().duplicate();
                 setBoolean(pp, "Spot Probability Model", Boolean.parseBoolean(System.getProperty("review.probabilityModel", "true")));
                 setBoolean(pp, "Link Probability Model", Boolean.parseBoolean(System.getProperty("review.linkModel", "true")));
-                NestedSpotTracker tracker = (NestedSpotTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                DistanceTracker tracker = (DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 bacmman.processing.tracking_evaluation.ObjectMatcher matcher = ((AOGMObjective) tracker.getTrackingObjective()).getMatcher();
                 for (AnnotationReview.MODE mode : AnnotationReview.MODE.values()) {
                     CuratedTracks curated = CuratedTracks.fromSelection(db, oc, sel);

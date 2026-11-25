@@ -32,6 +32,13 @@ public interface Linker extends Plugin {
     }
 
     /**
+     * @return the object selection of this linker (which objects are kept, from which score), null if it does not select objects. The tracker computes the scores (and the link probabilities, with a link model) accordingly
+     */
+    default bacmman.processing.linking.ObjectSelection getObjectSelection() {
+        return null;
+    }
+
+    /**
      * @return features of a {@link LinkingProblem} that this solver takes into account. Other features are ignored
      */
     EnumSet<FEATURE> supportedFeatures();

@@ -1454,6 +1454,15 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     }
 
     /**
+     * Opens the Parameter Tuning tab on an object class with only the model stored at {@param modelPath} (path in the processing chain) selected for fitting
+     */
+    public void openParameterTuning(int objectClassIdx, java.util.List<String> modelPath) {
+        bacmman.ui.gui.ParameterTuningPanel p = ensureParameterTuningTab();
+        p.setObjectClass(objectClassIdx);
+        p.selectOnlyFit(modelPath);
+    }
+
+    /**
      * Refreshes the display of a processing chain modified outside the configuration tree (e.g. optimized values applied)
      */
     public void processingChainChanged(bacmman.configuration.experiment.ProcessingChain pc) {

@@ -33,7 +33,7 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
     BackgroundEstimation background = new BackgroundEstimation().setMethod(BackgroundEstimation.METHOD.MODE_FIT);
     BoundedNumberParameter cropSize = new BoundedNumberParameter("Crop Size", 0, 16, 4, 128).setHint("Size (pixels) of the crops: must be the input size of the model");
     BooleanParameter temporal = new BooleanParameter("Temporal Channels", false).setHint("Crops at t-1 and t+1 centred on the position of the spot projected into these frames are added (the model must have been trained with them)");
-    PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, true).setHint("Projection of the spot position into the neighbouring frames. If none is set, the projection of the tracker is used (NestedSpotTracker: along the bacteria spine, with the tracker's growth mode)");
+    PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, true).setHint("Projection of the spot position into the neighbouring frames. If none is set, the projection of the tracker is used (DistanceTracker: along the bacteria spine, with the tracker's growth mode)");
     BooleanParameter availability = new BooleanParameter("Availability Channels", false).setHint("One constant channel per neighbouring frame (1 if the spot could be projected, 0 otherwise) is added after the crops");
     ConditionalParameter<Boolean> temporalCond = new ConditionalParameter<>(temporal).setActionParameters(true, projection, availability);
     BooleanParameter vectorOutput = new BooleanParameter("Vector Output", false).setHint("If the model has a second output (similarity vector of the spot), it is read and can be used by the link model (link features DISTANCE_PROBABILITY_VECTOR). Disabled by default");
@@ -155,6 +155,6 @@ public class DLSpotModel implements SpotProbabilityModel, Hint {
 
     @Override
     public String getHintText() {
-        return "Spot classifier DNN (trained with the <em>SpotClassTraining</em> trainer): predicts for each spot a calibrated log-odds of being a true spot (used as spot quality, e.g. by NestedSpotTracker with ILPLinker: quality threshold 0, slope 1), and optionally a vector of the spot used by the link probability model.<br />The input crops are centred on the spot center and normalized by the background intensity (MEAN, SD) of the compartment (e.g. bacterium) that contains the spot. All parameters must be those of the extraction of the training dataset";
+        return "Spot classifier DNN (trained with the <em>SpotClassTraining</em> trainer): predicts for each spot a calibrated log-odds of being a true spot (used as spot quality, e.g. by DistanceTracker with ILPLinker: quality threshold 0, slope 1), and optionally a vector of the spot used by the link probability model.<br />The input crops are centred on the spot center and normalized by the background intensity (MEAN, SD) of the compartment (e.g. bacterium) that contains the spot. All parameters must be those of the extraction of the training dataset";
     }
 }

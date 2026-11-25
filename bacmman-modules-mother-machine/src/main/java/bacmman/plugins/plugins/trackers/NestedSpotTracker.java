@@ -714,7 +714,15 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
     
     @Override
     public Parameter[] getParameters() {
-        return parameters;
+        if (!segmenterInPipeline) return parameters;
+        return Arrays.stream(parameters).filter(p -> p != segmenter).toArray(Parameter[]::new); // SegmentThenTrack: the segmenter of the pipeline is used
+    }
+
+    boolean segmenterInPipeline = false;
+
+    @Override
+    public void setSegmenterInPipeline(boolean segmenterInPipeline) {
+        this.segmenterInPipeline = segmenterInPipeline;
     }
 
 

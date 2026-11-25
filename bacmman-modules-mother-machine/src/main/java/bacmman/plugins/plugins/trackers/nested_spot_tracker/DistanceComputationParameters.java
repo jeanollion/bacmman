@@ -30,6 +30,8 @@ public class DistanceComputationParameters {
         private double gapSquareDistancePenalty;
         public double alternativeDistance;
         public boolean includeLQ = true;
+        /** distance between the spot centers instead of the distance along the bacteria spine (no bacteria: the parent of a spot is its segmentation parent) */
+        public boolean euclidean = false;
         public boolean allowGapBetweenLQ = false;
         public int maxFrameDiff = 1;
         boolean projectOnSameSides = true;
@@ -37,6 +39,10 @@ public class DistanceComputationParameters {
         public BacteriaSpineLocalizer.DISTANCE distanceMode = BacteriaSpineLocalizer.DISTANCE.FORWARD;
         public DistanceComputationParameters() {
             
+        }
+        public DistanceComputationParameters setEuclidean(boolean euclidean) {
+            this.euclidean = euclidean;
+            return this;
         }
         public DistanceComputationParameters setMaxFrameDifference(int maxFrameDiff) {
             this.maxFrameDiff = maxFrameDiff;

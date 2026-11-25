@@ -132,7 +132,9 @@ public class ProcessingSteps {
             java.util.stream.Stream<SegmentedObject> children = p.getChildren(objectClassIdx);
             if (children != null) children.forEach(c -> editor.resetTrackLinks(c, true, true, false));
         }
-        ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker().track(objectClassIdx, parentTrack, editor);
+        bacmman.plugins.Tracker tracker = ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTracker();
+        if (tracker instanceof bacmman.plugins.ObjectSelectingTracker) ((bacmman.plugins.ObjectSelectingTracker) tracker).trackAndSelect(objectClassIdx, parentTrack, new SegmentedObjectFactory(objectClassIdx), editor); // objects can be discarded
+        else tracker.track(objectClassIdx, parentTrack, editor);
     }
 
     /**

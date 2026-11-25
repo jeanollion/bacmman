@@ -45,7 +45,7 @@ public class DistanceScaleTest {
         Map<String, OptimizationHints.Entry> byName = entries.stream().collect(Collectors.toMap(e -> e.spec.getPath().get(e.spec.getPath().size() - 1), e -> e, (a, b) -> a));
         assertTrue(byName.toString(), byName.containsKey("Distance Scale"));
         assertTrue(byName.get("Distance Scale").hint.isSelectedByDefault());
-        assertTrue("maximal distance follows the scale", byName.get("Maximum Linking Distance (FTF)").spec.isDerived());
+        assertFalse("maximal distance: factor of the scale, proposed only", byName.get("Max. Distance").hint.isSelectedByDefault());
         assertTrue(byName.get("Track Start Cost").hint.isSelectedByDefault());
         assertFalse(byName.get("Distance Cost").hint.isSelectedByDefault());
         // track-length terms are proposed, not selected
@@ -54,9 +54,5 @@ public class DistanceScaleTest {
         OptimizationHints.Entry mean = entries.stream().filter(e -> e.spec.getPath().contains("Mean Length")).findAny().orElse(null);
         assertNotNull(mean);
         assertFalse(mean.hint.isSelectedByDefault());
-        // legacy configurations (no scale): maximal distances are not derived
-        ((NumberParameter<?>) ProcessingOptimizationBenchmark.findByName(root, "Distance Scale")).setValue(0);
-        entries = OptimizationHints.collect(new bacmman.configuration.parameters.PluginParameter<>("Linker", bacmman.plugins.Linker.class, l, false));
-        assertTrue(entries.stream().noneMatch(e -> e.spec.getPath().contains("Distance Scale")));
     }
 }

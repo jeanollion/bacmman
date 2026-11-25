@@ -10,7 +10,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.plugins.linkers.ILPLinker;
 import bacmman.plugins.plugins.optimization.AOGMObjective;
-import bacmman.plugins.plugins.trackers.NestedSpotTracker;
+import bacmman.plugins.plugins.trackers.DistanceTracker;
 import bacmman.processing.optimization.*;
 import bacmman.processing.tracking_evaluation.ObjectMatcher;
 import org.junit.Assume;
@@ -24,7 +24,7 @@ import java.util.*;
 import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.*;
 
 /**
- * Fits the default spot probability model and the default link probability models of {@link NestedSpotTracker} on all the curated tracks of the given datasets (pooled), and writes them as JSON files (to be copied to the resources of the tracker).
+ * Fits the default spot probability model and the default link probability models of {@link DistanceTracker} on all the curated tracks of the given datasets (pooled), and writes them as JSON files (to be copied to the resources of the tracker).
  * Same setting as the best benchmark variant (PKZ): segmentation of the benchmark (-Dilp.segmentation.DBNAME), default feature scales, link candidates within the generous fixed distances of the log-odds link cost (1.0 / 1.8, gap distance penalty 0, maximal gap 3).
  * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.defaultModels=OUTDIR [-Dilp.excludeFrames=0]
  */
@@ -63,17 +63,13 @@ public class DefaultSpotLinkModels {
                     else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
                 }
                 ((PostFilterSequence) findByName(pp, "Post-Filters")).removeAll();
-                set(pp, "Min. Spot Quality", 0);
+                useDistanceTracker(pp);
                 ((PluginParameter<Linker>) findByName(pp, "Linking Algorithm")).setPlugin(new ILPLinker());
-                set(pp, "Maximum Linking Distance (FTF)", 1.0);
-                set(pp, "Maximum Linking Distance", 1.8);
-                set(pp, "Maximum Frame Gap", 3);
-                set(pp, "Gap Distance Penalty", 0);
-                Parameter pm = findByName(pp, "Spot Probability Model");
-                ((BooleanParameter) (pm instanceof ConditionalParameterAbstract ? ((ConditionalParameterAbstract<?, ?>) pm).getActionableParameter() : pm)).setSelected(true); // all spots kept by the segmentation
+                setDistances(pp, 1.0, 1.0, 3, 1.8, 0); // scale 1 µm: distance features in µm, as the stored default models (DistanceTracker converts them to the scale of the linker)
+                selectWithLogisticModel(pp); // all spots kept by the segmentation (scored by the model)
                 ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, tracks);
                 ObjectMatcher matcher = ((AOGMObjective) opt.getTrackingObjective()).getMatcher();
-                NestedSpotTracker tracker = (NestedSpotTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                DistanceTracker tracker = (DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 spotNames = tracker.featureNames();
                 int s0 = spotX.size(), l0 = linkRaw.size();
                 for (CuratedTracks.Track t : tracks) {
@@ -124,17 +120,17 @@ public class DefaultSpotLinkModels {
         LogisticModel spot = LogisticModel.fit(spotNames, spotX, spotY, l2);
         log("ALL", "default spot model: " + spot);
         Files.write(outDir.resolve("default_spot_model.json"), spot.toJSON().toJSONString().getBytes());
-        for (NestedSpotTracker.LINK_FEATURE_SET set : new NestedSpotTracker.LINK_FEATURE_SET[]{NestedSpotTracker.LINK_FEATURE_SET.DISTANCE, NestedSpotTracker.LINK_FEATURE_SET.DISTANCE_PROBABILITY}) {
+        for (DistanceTracker.LINK_FEATURE_SET set : new DistanceTracker.LINK_FEATURE_SET[]{DistanceTracker.LINK_FEATURE_SET.DISTANCE, DistanceTracker.LINK_FEATURE_SET.DISTANCE_PROBABILITY}) {
             List<double[]> X = new ArrayList<>();
             for (double[][] r : linkRaw) {
                 double[] d = r[0];
-                if (set == NestedSpotTracker.LINK_FEATURE_SET.DISTANCE) X.add(d);
+                if (set == DistanceTracker.LINK_FEATURE_SET.DISTANCE) X.add(d);
                 else {
                     double la = spot.logit(r[1]), lb = spot.logit(r[2]);
                     X.add(new double[]{d[0], d[1], d[2], la, lb, Math.min(la, lb)});
                 }
             }
-            LogisticModel link = LogisticModel.fit(NestedSpotTracker.linkFeatureNames(set), X, linkY, l2);
+            LogisticModel link = LogisticModel.fit(DistanceTracker.linkFeatureNames(set), X, linkY, l2);
             log("ALL", "default link model " + set + ": " + link);
             Files.write(outDir.resolve("default_link_model_" + set.name().toLowerCase() + ".json"), link.toJSON().toJSONString().getBytes());
             for (Map.Entry<String, int[]> e : perDataset.entrySet()) {

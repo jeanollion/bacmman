@@ -10,7 +10,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.plugins.linkers.ILPLinker;
 import bacmman.plugins.plugins.optimization.AOGMObjective;
-import bacmman.plugins.plugins.trackers.NestedSpotTracker;
+import bacmman.plugins.plugins.trackers.DistanceTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.optimization.*;
@@ -62,15 +62,14 @@ public class StructuredLearningBenchmark {
                     else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
                 }
                 ((PostFilterSequence) findByName(pp, "Post-Filters")).removeAll();
+                useDistanceTracker(pp);
                 PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(pp, "Linking Algorithm");
                 linkerParam.setPlugin(new ILPLinker());
-                set(pp, "Maximum Linking Distance (FTF)", 1.0);
-                set(pp, "Maximum Linking Distance", 1.8);
-                set(pp, "Maximum Frame Gap", 3);
-                set(pp, "Gap Distance Penalty", 0);
-                if (System.getProperty("ilp.distanceScale") != null) set(pp, "Distance Scale", Double.parseDouble(System.getProperty("ilp.distanceScale"))); // 0: the maximal frame-to-frame distance is the scale (previous behaviour)
-                set(pp, "Min. Spot Quality", -8); // all spots given to the linker: the learned object bias selects them
-                set(pp, "Quality Threshold", 0);
+                double scale = System.getProperty("ilp.distanceScale") != null ? Double.parseDouble(System.getProperty("ilp.distanceScale")) : 0.19;
+                setDistances(pp, scale, 1.0, 3, 1.8, 0); // generous fixed distances: the link model scores the links
+                selectWithLogisticModel(pp);
+                set(pp, "Min. Log-Odds", -8); // all spots given to the linker: the learned object bias selects them
+                set(pp, "Log-Odds Threshold", 0);
                 ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, train);
                 ObjectMatcher matcher = ((AOGMObjective) opt.getTrackingObjective()).getMatcher();
                 long t0 = System.currentTimeMillis();
@@ -83,7 +82,7 @@ public class StructuredLearningBenchmark {
                 long t1 = System.currentTimeMillis();
                 // training problems
                 LinkingTrainingSet<NestedSpot> training = new LinkingTrainingSet<>();
-                NestedSpotTracker tracker = (NestedSpotTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                DistanceTracker tracker = (DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 int nGt = 0, nGtLinks = 0;
                 for (CuratedTracks.Track t : train) {
                     synchronized (t) {

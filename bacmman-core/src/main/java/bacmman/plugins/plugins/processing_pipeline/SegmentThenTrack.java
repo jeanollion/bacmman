@@ -34,7 +34,7 @@ import bacmman.plugins.plugins.ManualTracker;
  * @author Jean Ollion
  */
 public class SegmentThenTrack extends SegmentationAndTrackingProcessingPipeline<SegmentThenTrack, Tracker> implements ProcessingPipelineWithSegmenter, Hint {
-    protected PluginParameter<Tracker> tracker = new PluginParameter<>("Tracker", Tracker.class, true);
+    protected PluginParameter<Tracker> tracker = new PluginParameter<>("Tracker", Tracker.class, true).addNewInstanceConfiguration(t -> {if (t instanceof TrackerSegmenter) ((TrackerSegmenter) t).setSegmenterInPipeline(true);}); // the segmenter of the pipeline is used
     protected PluginParameter<Segmenter> segmenter = new PluginParameter<>("Segmentation algorithm", Segmenter.class, false);
     protected Parameter[] parameters = new Parameter[]{preFilters, trackPreFilters, segmenter, postFilters, tracker, trackPostFilters};
 
@@ -122,13 +122,29 @@ public class SegmentThenTrack extends SegmentationAndTrackingProcessingPipeline<
             parent.getChildren(structureIdx).forEach(c->editor.resetTrackLinks(c,true, true, false));
         }
         Tracker t = getTracker();
-        t.track(structureIdx, parentTrack, editor);
-        
+        if (t instanceof bacmman.plugins.ObjectSelectingTracker) ((bacmman.plugins.ObjectSelectingTracker) t).trackAndSelect(structureIdx, parentTrack, factory, editor); // objects can be discarded
+        else t.track(structureIdx, parentTrack, editor);
+
     }
 
     @Override
     public Parameter[] getParameters() {
         return parameters;
     }
-    
+
+    /**
+     * Switching from SegmentAndTrack: the segmenter of the tracker (if any) becomes the segmenter of this pipeline
+     */
+    @Override
+    public void configureFrom(List<Parameter> previousParameters) {
+        transferTracker(tracker, previousParameters);
+        if (segmenter.isOnePluginSet()) return;
+        for (Parameter p : previousParameters) {
+            if (!(p instanceof PluginParameter) || !"Tracker".equals(p.getName())) continue;
+            for (Object c : ((PluginParameter<?>) p).getChildren()) {
+                if (c instanceof PluginParameter && segmenter.getName().equals(((Parameter) c).getName()) && Segmenter.class.isAssignableFrom(((PluginParameter<?>) c).getPluginType())) segmenter.setContentFrom((Parameter) c);
+            }
+        }
+    }
+
 }

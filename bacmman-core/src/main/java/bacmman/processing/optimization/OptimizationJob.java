@@ -260,7 +260,8 @@ public class OptimizationJob implements Runnable {
                 if (isSelected(OptimizationHint.STAGE.TRACKING) && mode == ProcessingSteps.MODE.SEGMENT_ONLY && track.stream().anyMatch(ParameterSpec::isOptimized)) log.accept("tracking parameters are not optimized: the pipeline has no tracker");
             }
             trackStage = trackStage && track.stream().anyMatch(ParameterSpec::isOptimized);
-            if (!segStage && !trackStage) throw new IllegalArgumentException("No parameter selected for optimization in the selected stage(s)");
+            Set<ModelFitting.TASK> fitTasks = settings.fitTasks(pipeline); // fitted models: fitted first, on the curated data
+            if (!segStage && !trackStage && fitTasks.isEmpty()) throw new IllegalArgumentException("No parameter selected for optimization in the selected stage(s), and no model selected for fitting");
             if (segStage && segTrain.isEmpty()) throw new IllegalArgumentException("No curated track for the segmentation stage (curated data used for segmentation, role TRAIN or SPLIT)");
             if (trackStage && trackTrain.isEmpty()) throw new IllegalArgumentException("No curated track for the tracking stage (curated data used for tracking, role TRAIN or SPLIT)");
             List<ParameterSpec> optimized = new ArrayList<>();
@@ -304,6 +305,7 @@ public class OptimizationJob implements Runnable {
                 if (cancelled) o.cancel();
                 return o;
             };
+            if (!fitTasks.isEmpty()) fitModels(pipeline, fitTasks, segTrain, trackTrain, segProblem, trackProblem);
             log.accept(String.format("optimization of %s: segmentation stage: %s, tracking stage: %s", run.objectClass, segStage ? describe(segTrain, segTest) : "no", trackStage ? describe(trackTrain, trackTest) : "no"));
             PluginParameter<ProcessingPipeline> stagePipeline = pipeline;
             if (segStage) {
@@ -419,6 +421,27 @@ public class OptimizationJob implements Runnable {
      */
     ObjectiveScore evaluateOn(ProcessingOptimizer opt, List<CuratedTracks.Track> tracks, Evaluator evaluate) {
         return evaluate.evaluate(tracks);
+    }
+
+    /**
+     * Fits the selected models on the curated data (object model: curated data of the segmentation, link model: curated data of the tracking; the other if empty) and stores them in {@param pipeline}, before the stages: the fitted models are recorded as optimized values of the run
+     */
+    void fitModels(PluginParameter<ProcessingPipeline> pipeline, Set<ModelFitting.TASK> tasks, List<CuratedTracks.Track> segTrain, List<CuratedTracks.Track> trackTrain, OptimizationProblem segProblem, OptimizationProblem trackProblem) {
+        bacmman.processing.tracking_evaluation.ObjectMatcher matcher = ModelFitting.matcher(pipeline, trackProblem, segProblem);
+        for (ModelFitting.TASK t : ModelFitting.TASK.values()) {
+            if (!tasks.contains(t) || cancelled) continue;
+            List<CuratedTracks.Track> tracks = ModelFitting.TASK.OBJECT.equals(t) ? (segTrain.isEmpty() ? trackTrain : segTrain) : (trackTrain.isEmpty() ? segTrain : trackTrain);
+            if (tracks.isEmpty()) throw new IllegalArgumentException("No curated track to fit the " + t.name().toLowerCase() + " model");
+            List<String> path = ModelFitting.fittableModels(pipeline).get(t);
+            Object before = path == null ? null : OptimizationRun.getValue(new ParameterSpec(path).get(pipeline));
+            Map<List<String>, LogisticModel> fitted = ModelFitting.fit(pipeline, run.objectClassIdx, matcher, tracks, EnumSet.of(t), log);
+            synchronized (run) {
+                for (List<String> p : fitted.keySet()) {
+                    if (before != null) run.initialValues.put(p, before);
+                    run.optimizedValues.put(p, OptimizationRun.getValue(new ParameterSpec(p).get(pipeline)));
+                }
+            }
+        }
     }
 
     void recordBest(List<ParameterSpec> specs) {

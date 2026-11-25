@@ -26,6 +26,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     final ToDoubleBiFunction<S, S> squareDistance;
     double maxDistance = Double.POSITIVE_INFINITY;
     double distanceScale = Double.NaN;
+    double gapDistancePenalty = 0;
     double maxDistanceGap = Double.NaN;
     int maxGap = 0;
     boolean allowSplit = false, allowMerge = false;
@@ -313,7 +314,25 @@ public class LinkingProblem<S extends GraphObject<S>> {
     public double squareDistance(S source, S target) {
         if (source.getFrame() > target.getFrame()) return squareDistance(target, source);
         double d2 = squareDistance.applyAsDouble(source, target);
-        return Double.isNaN(d2) ? Double.POSITIVE_INFINITY : d2;
+        if (Double.isNaN(d2)) return Double.POSITIVE_INFINITY;
+        int gap = target.getFrame() - source.getFrame() - 1;
+        if (gap > 0 && gapDistancePenalty > 0 && Double.isFinite(d2)) {
+            double d = Math.sqrt(d2) + gap * gapDistancePenalty;
+            return d * d;
+        }
+        return d2;
+    }
+
+    /**
+     * @param penalty added to the distance of links across missing frames, for each missing frame (distance unit of the problem): links between successive frames are favoured. The penalized distance is compared to the maximal distance and used by the distance costs
+     */
+    public LinkingProblem<S> setGapDistancePenalty(double penalty) {
+        this.gapDistancePenalty = penalty;
+        return this;
+    }
+
+    public double getGapDistancePenalty() {
+        return gapDistancePenalty;
     }
 
     /**

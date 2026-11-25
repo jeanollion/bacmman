@@ -166,12 +166,14 @@ public class PluginParameter<T extends Plugin> extends ContainerParameterImpl<Pl
     public PluginParameter<T> setPlugin(T pluginInstance, boolean duplicateParameters) {
         if (pluginInstance==null) setPlugin(NO_SELECTION);
         else {
+            if (newInstanceConfiguration !=null) newInstanceConfiguration.accept(pluginInstance); // before the parameters are read: the configuration can change them
             Parameter[] parameters = pluginInstance.getParameters();
             if (parameters ==null) parameters = new Parameter[0];
             List<Parameter> parameterList = duplicateParameters ?
                     Arrays.stream(parameters).map(Parameter::duplicate).collect(Collectors.toList()) : Arrays.asList(parameters);
             if (this.pluginParameters != null && pluginInstance instanceof PersistentConfiguration) { // pre-configure
                 ParameterUtils.setContentMap(Arrays.asList(parameters), this.pluginParameters);
+                ((PersistentConfiguration) pluginInstance).configureFrom(this.pluginParameters);
             }
             this.pluginParameters=new ArrayList<>(parameterList);
             if (this.childrenValidation != null) {
@@ -223,8 +225,7 @@ public class PluginParameter<T extends Plugin> extends ContainerParameterImpl<Pl
                 this.pluginParameters=null;
                 return null;
             }
-            setPlugin(instance);
-            if (newInstanceConfiguration !=null) newInstanceConfiguration.accept(instance);
+            setPlugin(instance); // the instance configuration is applied before its parameters are read
             return instance;
         }
         return null;

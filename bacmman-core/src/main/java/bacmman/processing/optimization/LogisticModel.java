@@ -40,6 +40,30 @@ public class LogisticModel {
         return new LogisticModel(names, m, s, coef);
     }
 
+    /**
+     * @param names feature names
+     * @param mean mean of each feature (standardization)
+     * @param sd standard deviation of each feature (standardization)
+     * @param coef intercept then one coefficient per standardized feature
+     */
+    public static LogisticModel of(String[] names, double[] mean, double[] sd, double[] coef) {
+        if (mean.length != names.length || sd.length != names.length || coef.length != names.length + 1) throw new IllegalArgumentException("Logistic model: " + names.length + " features, " + mean.length + " means, " + sd.length + " standard deviations, " + coef.length + " coefficients (intercept included)");
+        return new LogisticModel(names, mean.clone(), sd.clone(), coef.clone());
+    }
+
+    public double[] getMean() {
+        return mean.clone();
+    }
+
+    public double[] getSd() {
+        return sd.clone();
+    }
+
+    /** @return intercept then one coefficient per standardized feature */
+    public double[] getCoefficients() {
+        return coef.clone();
+    }
+
     public int numFeatures() {
         return names.length;
     }

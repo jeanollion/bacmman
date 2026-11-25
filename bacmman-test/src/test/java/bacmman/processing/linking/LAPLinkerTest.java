@@ -4,7 +4,7 @@ import bacmman.data_structure.GraphObject;
 import bacmman.data_structure.Region;
 import bacmman.data_structure.Voxel;
 import bacmman.plugins.Linker;
-import bacmman.plugins.plugins.linkers.LAPLinkerPlugin;
+import bacmman.plugins.plugins.linkers.LAPLinker;
 import bacmman.processing.matching.GraphObjectMapper;
 import org.junit.Test;
 
@@ -12,7 +12,7 @@ import java.util.*;
 
 import static org.junit.Assert.*;
 
-public class LAPLinkerPluginTest {
+public class LAPLinkerTest {
     /** point on a line */
     static class Pt implements GraphObject<Pt> {
         final int frame;
@@ -46,7 +46,7 @@ public class LAPLinkerPluginTest {
             pts.add(new Pt(f, f * 0.5));
             pts.add(new Pt(f, 10 + f * 0.5));
         }
-        Linker.LinkingResult<Pt> res = new LAPLinkerPlugin().link(problem(pts, 2, 0));
+        Linker.LinkingResult<Pt> res = new LAPLinker().link(problem(pts, 2, 0));
         assertEquals(8, res.graph.edgeCount());
         for (Pt p : pts) {
             if (p.frame == 0) continue;
@@ -60,9 +60,9 @@ public class LAPLinkerPluginTest {
     @Test
     public void gapClosing() {
         List<Pt> pts = new ArrayList<>(Arrays.asList(new Pt(0, 0), new Pt(1, 0.2), new Pt(3, 0.4), new Pt(4, 0.5)));
-        Linker.LinkingResult<Pt> noGap = new LAPLinkerPlugin().link(problem(pts, 1, 0));
+        Linker.LinkingResult<Pt> noGap = new LAPLinker().link(problem(pts, 1, 0));
         assertEquals(2, noGap.graph.edgeCount());
-        Linker.LinkingResult<Pt> gap = new LAPLinkerPlugin().link(problem(pts, 1, 1));
+        Linker.LinkingResult<Pt> gap = new LAPLinker().link(problem(pts, 1, 1));
         assertEquals(3, gap.graph.edgeCount());
         assertEquals(pts.get(1), gap.graph.getPrevious(pts.get(2)));
     }
@@ -75,7 +75,7 @@ public class LAPLinkerPluginTest {
         quality.put(pts.get(1), 0.);
         quality.put(pts.get(2), 1.);
         LinkingProblem<Pt> p = problem(pts, 1, 1).setQuality(quality::get, 0.5, 0.5);
-        Linker.LinkingResult<Pt> res = new LAPLinkerPlugin().link(p);
+        Linker.LinkingResult<Pt> res = new LAPLinker().link(p);
         assertEquals(1, res.graph.edgeCount());
         assertEquals(pts.get(0), res.graph.getPrevious(pts.get(2)));
     }
