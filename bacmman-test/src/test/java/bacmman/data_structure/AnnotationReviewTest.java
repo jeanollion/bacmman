@@ -34,7 +34,7 @@ public class AnnotationReviewTest {
         bacmman.plugins.PluginFactory.findPlugins("bacmman.data_structure.review");
     }
     static final String POS = "pos";
-    static final int FRAMES = 10, WRONG_FRAME = 2, MISSED_FRAME = 3, SWAP_FRAME = 5;
+    static final int FRAMES = 10, WRONG_FRAME = 2, MISSED_FRAME = 3, SWAP_FRAME = 5, NOT_DETECTED_FRAME = 8;
 
     static SegmentedObject object(SegmentedObject parent, int idx, int x, int y) {
         return new SegmentedObject(parent.getFrame(), 0, idx, new Region(new BlankMask(4, 4, 1, x, y, 0, 1, 1), idx + 1, true), parent);
@@ -42,7 +42,7 @@ public class AnnotationReviewTest {
 
     /**
      * Each frame: two bright squares (true objects) and a dim square (false candidate). Curated objects: the bright squares, linked by index, except:
-     * the dim square is curated at frame {@link #WRONG_FRAME}, the second bright square is not curated at frame {@link #MISSED_FRAME}, links are swapped between frames {@link #SWAP_FRAME} and {@link #SWAP_FRAME} + 1
+     * the dim square is curated at frame {@link #WRONG_FRAME}, an object is curated on the background at frame {@link #NOT_DETECTED_FRAME}, the second bright square is not curated at frame {@link #MISSED_FRAME}, links are swapped between frames {@link #SWAP_FRAME} and {@link #SWAP_FRAME} + 1
      */
     MasterDAO<?, ?> dataset() throws Exception {
         Path dir = folder.newFolder("ds").toPath();
@@ -85,6 +85,7 @@ public class AnnotationReviewTest {
             l.add(object(r, 0, 2, 5));
             l.add(r.getFrame() == MISSED_FRAME ? null : object(r, 1, 12, 5));
             if (r.getFrame() == WRONG_FRAME) l.add(object(r, 2, 12, 14));
+            if (r.getFrame() == NOT_DETECTED_FRAME) l.add(object(r, 2, 2, 14));
             factory.setChildren(r, l.stream().filter(Objects::nonNull).collect(Collectors.toList()));
             byFrame.add(l);
         }
@@ -117,7 +118,7 @@ public class AnnotationReviewTest {
         MasterDAO<?, ?> db = dataset();
         AnnotationReview.Result res = review(db, AnnotationReview.MODE.CURRENT);
         assertEquals("wrongly curated dim object", new TreeSet<>(Collections.singleton(WRONG_FRAME + ":12,14")), describe(res.segmentation.keySet()));
-        assertTrue(res.notDetected.isEmpty());
+        assertEquals("background object", new TreeSet<>(Collections.singleton(NOT_DETECTED_FRAME + ":2,14")), describe(res.notDetected));
         assertEquals("missed bright object", new TreeSet<>(Collections.singleton(MISSED_FRAME + ":12,5")), describe(res.missed.keySet()));
         assertEquals(2, res.suspiciousLinks);
         assertEquals(2, res.missingLinks);
@@ -125,7 +126,8 @@ public class AnnotationReviewTest {
 
         // written to the dataset
         List<String> names = AnnotationReviewWriter.write(db, 0, res, true, true, t -> null);
-        assertEquals(3, names.size());
+        assertEquals(4, names.size());
+        assertEquals(1, db.getSelectionDAO().getOrCreate(AnnotationReviewWriter.selectionName(db, 0, "not detected"), false).count());
         Selection seg = db.getSelectionDAO().getOrCreate(AnnotationReviewWriter.selectionName(db, 0, "segmentation"), false);
         assertEquals(1, seg.count());
         SegmentedObject wrong = seg.getElements(POS).get(0);
@@ -144,6 +146,7 @@ public class AnnotationReviewTest {
     public void crossValidated() throws Exception {
         MasterDAO<?, ?> db = dataset();
         AnnotationReview.Result res = review(db, AnnotationReview.MODE.CROSS_VALIDATED);
+        assertEquals("background object", new TreeSet<>(Collections.singleton(NOT_DETECTED_FRAME + ":2,14")), describe(res.notDetected));
         assertEquals("wrongly curated dim object", new TreeSet<>(Collections.singleton(WRONG_FRAME + ":12,14")), describe(res.segmentation.keySet()));
         assertEquals("missed bright object", new TreeSet<>(Collections.singleton(MISSED_FRAME + ":12,5")), describe(res.missed.keySet()));
         assertEquals(2, res.suspiciousLinks);

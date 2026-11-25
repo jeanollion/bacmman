@@ -10,10 +10,10 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
- * Writes the result of an {@link AnnotationReview} to a dataset: selections of the suspicious curated objects (segmentation, tracking), with their probability as attribute, and objects created for the possibly missed objects (in a distinct selection)
+ * Writes the result of an {@link AnnotationReview} to a dataset: selections of the suspicious curated objects (segmentation, tracking), of the curated objects not detected by the segmenter, with their probability as attribute, and objects created for the possibly missed objects (in a distinct selection)
  */
 public class AnnotationReviewWriter {
-    public static final String SEGMENTATION_ATTRIBUTE = "Review Segmentation Probability", TRACKING_ATTRIBUTE = "Review Tracking Probability", MISSED_ATTRIBUTE = "Review Missed Probability";
+    public static final String SEGMENTATION_ATTRIBUTE = "Review Segmentation Probability", TRACKING_ATTRIBUTE = "Review Tracking Probability", MISSED_ATTRIBUTE = "Review Missed Probability", NOT_DETECTED_ATTRIBUTE = "Review Not Detected";
 
     public static String selectionName(MasterDAO<?, ?> db, int objectClassIdx, String task) {
         return "Review " + db.getExperiment().getStructure(objectClassIdx).getName() + " " + task;
@@ -25,7 +25,12 @@ public class AnnotationReviewWriter {
      */
     public static List<String> write(MasterDAO<?, ?> db, int objectClassIdx, AnnotationReview.Result result, boolean segmentation, boolean tracking, Function<CuratedTracks.Track, Selection> curatedSelection) {
         List<String> names = new ArrayList<>();
-        if (segmentation) names.add(writeSelection(db, selectionName(db, objectClassIdx, "segmentation"), result.segmentation, SEGMENTATION_ATTRIBUTE));
+        if (segmentation) {
+            names.add(writeSelection(db, selectionName(db, objectClassIdx, "segmentation"), result.segmentation, SEGMENTATION_ATTRIBUTE));
+            Map<SegmentedObject, Double> notDetected = new HashMap<>();
+            for (SegmentedObject o : result.notDetected) notDetected.put(o, 0d);
+            names.add(writeSelection(db, selectionName(db, objectClassIdx, "not detected"), notDetected, NOT_DETECTED_ATTRIBUTE));
+        }
         if (tracking) names.add(writeSelection(db, selectionName(db, objectClassIdx, "tracking"), result.tracking, TRACKING_ATTRIBUTE));
         if (!result.missed.isEmpty()) {
             Map<SegmentedObject, Double> created = createMissed(db, objectClassIdx, result, curatedSelection);

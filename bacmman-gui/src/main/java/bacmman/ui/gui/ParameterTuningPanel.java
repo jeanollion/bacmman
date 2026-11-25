@@ -257,7 +257,8 @@ public class ParameterTuningPanel {
         hitlRow.add(nextFramesStatus);
         JPanel reviewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
         review.setToolTipText("<html><b>Review of the curated data</b>: creates selections of curated objects that may be wrongly annotated, using the probabilities given by the processing pipeline (e.g. spot quality probability, link probability):<ul>"
-                + "<li><em>Review &lt;class&gt; segmentation</em>: curated objects whose probability is below the threshold, or that are not detected by the segmentation (curated data used for segmentation)</li>"
+                + "<li><em>Review &lt;class&gt; segmentation</em>: curated objects whose probability is below the threshold (curated data used for segmentation)</li>"
+                + "<li><em>Review &lt;class&gt; not detected</em>: curated objects that the segmenter does not detect, even without minimal quality (often objects too faint for the segmenter rather than annotation errors)</li>"
                 + "<li><em>Review &lt;class&gt; tracking</em>: both ends of curated links whose probability is below the threshold (or that are not candidate links), and of very likely links (probability above 1 - threshold) between curated objects that are not curated (curated data used for tracking)</li>"
                 + "<li><em>Review &lt;class&gt; missed</em> (option <em>missed objects</em>): very likely objects (probability above 1 - threshold) that are not curated are created in the curated object class (and added to curated selections of this class): delete the wrong ones</li></ul>"
                 + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. NestedSpotTracker)</html>");

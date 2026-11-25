@@ -144,7 +144,7 @@ public class AnnotationReview {
     /** suspicious curated objects: object → lowest probability; missed objects: candidate (in a copy of the parent track) → probability */
     public static class Result {
         public final Map<SegmentedObject, Double> segmentation = new HashMap<>(), tracking = new HashMap<>();
-        /** curated objects that match no candidate (included in {@link #segmentation} with probability 0) */
+        /** curated objects that match no candidate (not included in {@link #segmentation}: the segmenter cannot detect them, which is not necessarily an annotation error) */
         public final Set<SegmentedObject> notDetected = new HashSet<>();
         /** curated links that are not candidate links (both ends included in {@link #tracking} with probability 0) */
         public int notCandidateLinks, suspiciousLinks, missingLinks, skippedTracks;
@@ -220,7 +220,6 @@ public class AnnotationReview {
                         }
                         for (SegmentedObject g : gtAll) if (!toCandidate.containsKey(g)) {
                             res.notDetected.add(g);
-                            Result.put(res.segmentation, g, 0);
                         }
                     }
                 }
@@ -286,7 +285,7 @@ public class AnnotationReview {
             ++res.missingLinks;
             for (SegmentedObject o : e.getValue()) Result.put(res.tracking, o, it.p);
         }
-        res.summary = String.format("segmentation: %d suspicious curated objects (%d not detected)%s; tracking: %d suspicious curated links (%d not candidate links), %d possibly missing links (%d objects)",
+        res.summary = String.format("segmentation: %d suspicious curated objects, %d not detected%s; tracking: %d suspicious curated links (%d not candidate links), %d possibly missing links (%d objects)",
                 res.segmentation.size(), res.notDetected.size(), missedObjects ? ", " + res.missed.size() + " possibly missed objects" : "", res.suspiciousLinks, res.notCandidateLinks, res.missingLinks, res.tracking.size());
         if (!reviewSeg) res.summary = res.summary.replaceFirst("segmentation: [^;]*; ", "");
         if (!reviewTrack) res.summary = res.summary.replaceFirst("; tracking: .*", "");
