@@ -707,6 +707,7 @@ public class ProcessingOptimizationBenchmark {
     static void fitProbabilityModel(String name, PluginParameter<ProcessingPipeline> pp, int oc, ProcessingOptimizer opt, List<CuratedTracks.Track> train, List<CuratedTracks.Track> test, ObjectMatcher matcher) {
         Parameter pm = findByName(pp, "Spot Probability Model");
         ((BooleanParameter) (pm instanceof ConditionalParameterAbstract ? ((ConditionalParameterAbstract<?, ?>) pm).getActionableParameter() : pm)).setSelected(true);
+        if (Boolean.getBoolean("ilp.spotNoTemporal")) ((BooleanParameter) findByName(pp, "Temporal Features")).setSelected(false); // -Dilp.spotNoTemporal=true: spot probability model without temporal features
         opt.setQualityFilter(); // clears the cached candidates: with the model, the segmentation keeps all spots
         List<double[]>[] X = new List[]{new ArrayList<>(), new ArrayList<>()};
         List<Boolean>[] y = new List[]{new ArrayList<>(), new ArrayList<>()};
@@ -741,7 +742,7 @@ public class ProcessingOptimizationBenchmark {
         bacmman.processing.optimization.LogisticModel qModel = bacmman.processing.optimization.LogisticModel.fit(new String[]{"segmenter quality"}, Xq[0], y[0], l2);
         log(name, "spot probability model: " + model);
         for (int k = 0; k < 2; ++k) log(name, String.format("spot probability model, %s candidates: %d (true %d): features: log-likelihood %.4f AUC %.4f | segmenter quality alone: log-likelihood %.4f AUC %.4f", k == 0 ? "training" : "test", X[k].size(), y[k].stream().filter(v -> v).count(), model.meanLogLikelihood(X[k], y[k]), model.auc(X[k], y[k]), qModel.meanLogLikelihood(Xq[k], y[k]), qModel.auc(Xq[k], y[k])));
-        { // reference: same model without the temporal features (the last 6: previous / next frames), comparable with a spot classifier without temporal inputs
+        if (!Boolean.getBoolean("ilp.spotNoTemporal")) { // reference: same model without the temporal features (the last 6: previous / next frames), comparable with a spot classifier without temporal inputs
             int nI = names.length - 6;
             List<double[]>[] Xi = new List[]{X[0].stream().map(x -> Arrays.copyOf(x, nI)).collect(java.util.stream.Collectors.toList()), X[1].stream().map(x -> Arrays.copyOf(x, nI)).collect(java.util.stream.Collectors.toList())};
             bacmman.processing.optimization.LogisticModel iModel = bacmman.processing.optimization.LogisticModel.fit(Arrays.copyOf(names, nI), Xi[0], y[0], l2);

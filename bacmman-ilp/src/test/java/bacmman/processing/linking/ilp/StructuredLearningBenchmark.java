@@ -75,8 +75,7 @@ public class StructuredLearningBenchmark {
                 fitProbabilityModel(name, pp, oc, opt, train, test, matcher);
                 if (System.getProperty("ilp.spotModel") != null) { // spot classifier DNN (-Dilp.spotModel=DIR, see ProcessingOptimizationBenchmark#setDNNSpotModel) instead of the logistic spot model: log-odds of the DNN as spot quality and in the link features
                     setDNNSpotModel(name, pp, xp);
-                    opt.setQualityFilter(); // clears the cached candidates
-                    set(pp, "Quality Slope", 1);
+                    opt.setQualityFilter(); // clears the cached candidates (the learned object weight and bias rescale the log-odds)
                 }
                 fitLinkModel(name, pp, oc, opt, train, test, matcher, "DISTANCE_PROBABILITY");
                 long t1 = System.currentTimeMillis();

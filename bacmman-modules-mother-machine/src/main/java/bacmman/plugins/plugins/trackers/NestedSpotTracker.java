@@ -83,7 +83,8 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     BoundedNumberParameter featureLaplacianScale = new BoundedNumberParameter("Feature Laplacian Scale", 1, 2, 1, 10).setHint("Scale (pixels) of the laplacian transform of the intensity features");
     BackgroundEstimation featureBackground = new BackgroundEstimation().setMethod(BackgroundEstimation.METHOD.MODE_FIT);
     ArrayNumberParameter featureScales = new ArrayNumberParameter("Feature Scales", 0, new BoundedNumberParameter("Scale", 2, 2, 0.5, 10)).setSorted(true).setValue(1, 1.5, 2, 2.5, 3).setHint("Scales (pixels) of the gaussian and laplacian transforms whose values at the center of the spot are features of the spot probability model");
-    ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
+    BooleanParameter temporalFeatures = new BooleanParameter("Temporal Features", true).setHint("If true, the spot probability model also uses the spots of the previous and next frames: whether a spot can be linked, the highest median gaussian value of these spots and the distance to the closest one. The model must be fitted with the same choice (the default model uses them)");
+    ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, temporalFeatures, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
     BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (relative to the maximal linking distance between successive frames, gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
     TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model of the selected link features (DISTANCE or DISTANCE_PROBABILITY), fitted on curated spots in bacteria with a maximal frame-to-frame linking distance of 1 µm and no gap distance penalty; distances are relative to the maximal frame-to-frame linking distance, so the default model scales with it");
     public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
@@ -247,11 +248,11 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     static final String[] TEMPORAL_FEATURES = {"has previous", "previous G median", "previous distance", "has next", "next G median", "next distance"};
 
     /**
-     * @return names of the features of the spot probability model: intensity features (see {@link SpotFeatures}) then temporal features. No position feature: the segmenter quality is not a feature either, since the model replaces it
+     * @return names of the features of the spot probability model: intensity features (see {@link SpotFeatures}) then, if <em>Temporal Features</em> is selected, temporal features. No position feature: the segmenter quality is not a feature either, since the model replaces it
      */
     public String[] featureNames() {
         List<String> f = new ArrayList<>(Arrays.asList(SpotFeatures.featureNames(featureScales.getArrayDouble())));
-        f.addAll(Arrays.asList(TEMPORAL_FEATURES));
+        if (temporalFeatures.getSelected()) f.addAll(Arrays.asList(TEMPORAL_FEATURES));
         return f.toArray(new String[0]);
     }
 
@@ -262,7 +263,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
 
     /**
      * Features of the spots of {@param parentTrack} used by the spot probability model (see {@link #featureNames()}): intensity features normalized by the background of the bacterium ({@link SpotFeatures}),
-     * and for the previous (resp. next) frame: whether a spot can be linked (within the maximal linking distance between successive frames, with the distance of this tracker), the highest normalized median gaussian value of these spots and the distance to the closest spot relative to the maximal distance (capped at 3)
+     * and, if <em>Temporal Features</em> is selected, for the previous (resp. next) frame: whether a spot can be linked (within the maximal linking distance between successive frames, with the distance of this tracker), the highest normalized median gaussian value of these spots and the distance to the closest spot relative to the maximal distance (capped at 3)
      */
     public Map<SegmentedObject, double[]> spotFeatures(int structureIdx, List<SegmentedObject> parentTrack) {
         SpotContext ctx = prepare(structureIdx, parentTrack, true);
@@ -276,7 +277,8 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         boolean includeLQ = ctx.distParams.includeLQ;
         ctx.distParams.includeLQ = true;
         double[] scales = featureScales.getArrayDouble();
-        int nI = SpotFeatures.featureNames(scales).length, nF = nI + TEMPORAL_FEATURES.length;
+        boolean temporal = temporalFeatures.getSelected();
+        int nI = SpotFeatures.featureNames(scales).length, nF = nI + (temporal ? TEMPORAL_FEATURES.length : 0);
         for (SegmentedObject p : parentTrack) {
             Stream<SegmentedObject> cs = p.getChildren(structureIdx);
             if (cs == null) continue;
@@ -295,7 +297,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
             }
         }
         double maxD = ctx.maxLinkingDistance;
-        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+        if (temporal) for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
             for (SegmentedObject o : e.getValue()) {
                 double[] f = res.get(o);
                 NestedSpot so = spots.get(o);
@@ -596,7 +598,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         String json = spotModelJSON();
         if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Spot probability model: no model set");
         bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fromJSON(json);
-        if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length + (probabilityModelJSON.getValue().trim().isEmpty() ? " (the default model is fitted with the default feature scales: fit a model for other scales)" : ""));
+        if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length + (probabilityModelJSON.getValue().trim().isEmpty() ? " (the default model is fitted with the default feature scales and the temporal features: fit a model for other settings)" : ""));
         features.forEach((o, f) -> {
             if (o.getAttribute(SEGMENTER_QUALITY) == null) o.setAttribute(SEGMENTER_QUALITY, o.getRegion().getQuality());
             o.getRegion().setQuality(model.logit(f));
