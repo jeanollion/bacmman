@@ -128,8 +128,15 @@ public class ParameterTuningPanel {
     final Map<String, Double> copiedBest = new HashMap<>();
     bacmman.processing.optimization.ProcessingOptimizer.Progress pendingBest;
     final javax.swing.Timer copyTimer = new javax.swing.Timer(2000, e -> copyPendingBest());
-    final javax.swing.Timer restartTimer = new javax.swing.Timer(10000, e -> restartOnCuration());
+    final javax.swing.Timer restartTimer = new javax.swing.Timer(10000, e -> restartHITL());
     boolean restartPending, hitlRunStarted;
+    /** reason of the pending restart of the HITL optimization (logged) */
+    String restartReason = "curated data changed";
+    /** configuration of the running optimization (object class, copy of its processing chain, updated by the HITL copies): changes made by the user during the run are detected by comparison */
+    int runObjectClass = -1;
+    Object runReference;
+    boolean configurationWarned;
+    final javax.swing.Timer configurationTimer = new javax.swing.Timer(2000, e -> checkConfiguration());
     bacmman.data_structure.SelectionTracker.Listener curationListener;
     // library
     final JPanel libraryContainer = new JPanel(new BorderLayout());
@@ -232,7 +239,7 @@ public class ParameterTuningPanel {
         JPanel right = new JPanel(new BorderLayout());
         JPanel runPanel = new JPanel(new BorderLayout());
         JPanel runButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        run.setToolTipText("<html>Starts the optimization in the background (locally or on the selected host).<br>The processing chain is copied at start: the configuration is only changed when a result is applied</html>");
+        run.setToolTipText("<html>Starts the optimization in the background (locally or on the selected host). The processing chain at start is stored in the library (unless already there).<br>The processing chain is copied at start: the configuration is only changed when a result is applied; changes of the processing chain during the run are not used (a warning is shown; in HITL mode the optimization restarts)</html>");
         pause.setToolTipText("Pauses / resumes the optimization after the current evaluation");
         cancel.setToolTipText("Stops the optimization after the current evaluation: the best values evaluated so far are kept and stored in the library");
         plot.setToolTipText("Score of each evaluation (dots) and best score of the current stage (line); lower is better");
@@ -256,7 +263,7 @@ public class ParameterTuningPanel {
         runButtons.add(cancel);
         runButtons.add(status);
         JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain at the start of each run is stored in the library).<br>When the curated selections change (objects added, removed or edited), the optimization restarts from the current configuration on the updated curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
+        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain at the start of each run is stored in the library).<br>When the curated selections change (objects added, removed or edited), or when the processing chain is edited, the optimization restarts from the current configuration on the current curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
         hitl.addActionListener(e -> setHITL(hitl.isSelected()));
         frameAction.setToolTipText("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")");
         windowSize.setToolTipText("Number of frames processed (and written) at once");
@@ -392,6 +399,11 @@ public class ParameterTuningPanel {
         MasterDAO<?, ?> db = db();
         if (db == null || objectClass.getSelectedItem() == null) return -1;
         return db.getExperiment().getStructureIdx((String) objectClass.getSelectedItem());
+    }
+
+    ProcessingChain chainOf(int oc) {
+        MasterDAO<?, ?> db = db();
+        return db == null || oc < 0 || oc >= db.getExperiment().getStructureCount() ? null : db.getExperiment().getStructure(oc).getProcessingPipelineParameter();
     }
 
     ProcessingChain chain() {
@@ -1183,6 +1195,10 @@ public class ParameterTuningPanel {
         String st = (String) stageChoice.getSelectedItem();
         if (STAGE_SEG.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
         else if (STAGE_TRACK.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.TRACKING);
+        runObjectClass = oc;
+        runReference = snapshot(db.getExperiment().getStructure(oc).getProcessingPipelineParameter());
+        configurationWarned = false;
+        configurationTimer.restart();
         job.publishInitialChain(); // processing chain at start in the library (unless already there)
         refreshLibrary();
         String exec = (String) executor.getSelectedItem();
@@ -1260,7 +1276,7 @@ public class ParameterTuningPanel {
                 if (restartPending) {
                     restartPending = false;
                     if (hitl.isSelected()) {
-                        log("HITL: curated data changed: the optimization restarts from the current configuration");
+                        log("HITL: " + restartReason + ": the optimization restarts from the current configuration");
                         startRun();
                     }
                 }
@@ -1638,7 +1654,10 @@ public class ParameterTuningPanel {
                 curationListener = (selection, change, position, objects) -> {
                     if (nextFramesProcessing != null && nextFramesProcessing.isOwnWrite()) return; // written by the background processing
                     if (selection == null || !curatedSelectionNames().contains(selection.getName())) return;
-                    SwingUtilities.invokeLater(restartTimer::restart);
+                    SwingUtilities.invokeLater(() -> {
+                        restartReason = "curated data changed";
+                        restartTimer.restart();
+                    });
                 };
                 bacmman.data_structure.SelectionTracker.addListener(curationListener);
             }
@@ -1646,6 +1665,7 @@ public class ParameterTuningPanel {
         } else {
             copyTimer.stop();
             restartTimer.stop();
+            runReference = running() ? snapshot(chainOf(runObjectClass)) : null; // HITL copies stop: later changes are user changes
             restartPending = false;
             if (curationListener != null) bacmman.data_structure.SelectionTracker.removeListener(curationListener);
             curationListener = null;
@@ -1691,6 +1711,7 @@ public class ParameterTuningPanel {
         Map<List<String>, Object> values = p.pathValues != null ? p.pathValues : valuesByPath(p.values);
         if (values.isEmpty()) return;
         List<List<String>> unresolved = OptimizationRun.setValues(pc, values);
+        if (runReference != null && pc == chainOf(runObjectClass)) runReference = snapshot(pc); // not a change of the user
         if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
         refreshParameters();
         log("HITL: best configuration of the " + p.stage + " stage (score " + format(p.bestScore) + ") copied to the processing chain" + (unresolved.isEmpty() ? "" : "; not set: " + unresolved));
@@ -1709,16 +1730,48 @@ public class ParameterTuningPanel {
         return res;
     }
 
-    void restartOnCuration() {
+    /** restarts the HITL optimization on the current curated data and configuration (after a change of the curated data or of the configuration, see {@link #restartReason}) */
+    void restartHITL() {
         if (!hitl.isSelected() || !hitlRunStarted) return;
         if (running()) {
             if (restartPending) return;
             restartPending = true;
-            log("HITL: curated data changed: the optimization is stopped and will restart on the updated data");
+            log("HITL: " + restartReason + ": the optimization is stopped and will restart");
             cancelRun();
         } else {
-            log("HITL: curated data changed: the optimization restarts from the current configuration");
+            log("HITL: " + restartReason + ": the optimization restarts from the current configuration");
             startRun();
+        }
+    }
+
+    /** JSON of the processing chain (with its optimization settings and library link), compared to detect changes */
+    static Object snapshot(ProcessingChain pc) {
+        return pc == null ? null : pc.toJSONEntry();
+    }
+
+    /**
+     * Compares the processing chain of the running optimization with its configuration at start (or at the last HITL copy). If the user changed it:
+     * a normal run is not affected (it works on a copy): a warning is shown once; in HITL mode the optimization restarts from the new configuration
+     */
+    void checkConfiguration() {
+        MasterDAO<?, ?> db = db();
+        if (!running() || runReference == null || db == null || runObjectClass < 0 || runObjectClass >= db.getExperiment().getStructureCount()) {
+            if (!running()) configurationTimer.stop();
+            return;
+        }
+        ProcessingChain pc = db.getExperiment().getStructure(runObjectClass).getProcessingPipelineParameter();
+        Object current = snapshot(pc);
+        if (current.equals(runReference)) return;
+        runReference = current;
+        if (hitl.isSelected() && hitlRunStarted) {
+            restartReason = "configuration changed";
+            restartTimer.restart(); // edits in a short time: one restart
+        } else if (!configurationWarned) {
+            configurationWarned = true;
+            String msg = "The processing chain of " + db.getExperiment().getStructure(runObjectClass).getName() + " changed during the optimization: the running optimization does not use the change (it works on the configuration at start; applying its result only sets the optimized parameters)";
+            log(msg);
+            status.setText("configuration changed since start");
+            bacmman.utils.Utils.displayTemporaryMessage(msg, 8000);
         }
     }
 
