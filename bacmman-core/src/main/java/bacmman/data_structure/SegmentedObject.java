@@ -1057,13 +1057,14 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
                                 rawImagesC.set(trackHead.rawImagesC.get(channelIdx), channelIdx); // in case of disk backed image
                             } else {
                                 Image im = null;
+                                IOException error = null;
                                 try {
                                     im = getPosition().getImageDAO().openPreProcessedImage(channelIdx, getPosition().singleFrameChannel(channelIdx) ? 0 : timePoint);
                                 } catch (IOException e) {
-
+                                    error = e;
                                 }
                                 rawImagesC.set(im, channelIdx);
-                                if (im==null) logger.error("Could not find preProcessed Image for: {}", this);
+                                if (im==null) logger.error("Could not find preProcessed Image for: {}" + (error == null ? "" : " ({})"), this, error);
                             }
                         }
                     } else { // look in parent

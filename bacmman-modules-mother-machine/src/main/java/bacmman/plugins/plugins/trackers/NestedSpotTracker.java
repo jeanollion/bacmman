@@ -64,7 +64,7 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.AnnotationReviewProvider {
+public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.PluginWithLegacyInitialization, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.AnnotationReviewProvider, bacmman.plugins.Optimizable {
     final static Logger logger = LoggerFactory.getLogger(NestedSpotTracker.class);
     private static final String CONF_HINT = "<br /><br /><b>Checking the configuration</b><br />In test mode, select exactly two spots and choose <em>Display Spot Projection</em> from the right-click menu: the first spot projected into the bacterium of the second spot is shown in orange (and the second spot projected back into the bacterium of the first spot), and the distances are written in the console (projection only, with rotation correction, with gap penalty, and the linking distance compared to the thresholds). <em>Display Spine</em> also opens the spines of the two bacteria.<br />The test image <em>Bacteria Spines</em> (contour, width directions, center line and first pole) shows the spine computed for each bacterium";
     public static String calibrationTT = "<br />Unit: µm if <em>Use calibrated distance</em> is set (check that the image calibration is correct, or set it manually in the parameters of the position: see <a href='https://github.com/jeanollion/bacmman/wiki/Image-Import#Image-calibration'>Image calibration on bacmman's wiki</a>), pixels otherwise";
@@ -85,10 +85,10 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     ArrayNumberParameter featureScales = new ArrayNumberParameter("Feature Scales", 0, new BoundedNumberParameter("Scale", 2, 2, 0.5, 10)).setSorted(true).setValue(1, 1.5, 2, 2.5, 3).setHint("Scales (pixels) of the gaussian and laplacian transforms whose values at the center of the spot are features of the spot probability model");
     BooleanParameter temporalFeatures = new BooleanParameter("Temporal Features", true).setHint("If true, the spot probability model also uses the spots of the previous and next frames: whether a spot can be linked, the highest median gaussian value of these spots and the distance to the closest one. The model must be fitted with the same choice (the default model uses them)");
     ConditionalParameter<Boolean> probabilityModelCond = new ConditionalParameter<>(probabilityModel).setActionParameters(true, probabilityModelJSON, temporalFeatures, featureScales, featureGaussianScale, featureLaplacianScale, featureBackground.getParameter());
-    BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (relative to the maximal linking distance between successive frames, gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
-    TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model of the selected link features (DISTANCE or DISTANCE_PROBABILITY), fitted on curated spots in bacteria with a maximal frame-to-frame linking distance of 1 µm and no gap distance penalty; distances are relative to the maximal frame-to-frame linking distance, so the default model scales with it");
+    BooleanParameter linkModel = new BooleanParameter("Link Probability Model", false).setHint("Gives the linking algorithm a calibrated probability that each candidate link is true, from a logistic model (calibrated on curated data, e.g. by the processing optimization) of the distance (in units of the <em>Distance Scale</em> of the linking algorithm (ILPLinker), or relative to the maximal linking distance between successive frames if it sets none; gap penalty included), the number of missing frames and the qualities of the two spots (segmenter quality). Used by linking algorithms that support it (ILPLinker: <em>Link Probability Weight</em>)");
+    TextParameter linkModelJSON = new TextParameter("Link Model", "", true, true).setHint("Logistic model (JSON: features, mean, sd, coef), set by the processing optimization. Empty: default model of the selected link features (DISTANCE or DISTANCE_PROBABILITY), fitted on curated spots in bacteria with no gap distance penalty; its distances follow the <em>Distance Scale</em> of the linking algorithm (ILPLinker; reference scale " + DEFAULT_MODEL_DISTANCE_SCALE + " µm), or the maximal frame-to-frame linking distance if it sets none (reference 1 µm)");
     public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
-    EnumChoiceParameter<LINK_FEATURE_SET> linkFeatureSet = new EnumChoiceParameter<>("Link Features", LINK_FEATURE_SET.values(), LINK_FEATURE_SET.DISTANCE).setHint("Features of the link model, in addition to the distance (relative to the maximal linking distance between successive frames, gap penalty included), its square and the number of missing frames:<ul>" +
+    EnumChoiceParameter<LINK_FEATURE_SET> linkFeatureSet = new EnumChoiceParameter<>("Link Features", LINK_FEATURE_SET.values(), LINK_FEATURE_SET.DISTANCE).setHint("Features of the link model, in addition to the distance (in units of the <em>Distance Scale</em> of the linking algorithm (ILPLinker), or relative to the maximal linking distance between successive frames if it sets none; gap penalty included), its square and the number of missing frames:<ul>" +
             "<li>DISTANCE: none</li>" +
             "<li>DISTANCE_BRIGHTNESS: normalized median gaussian value of the two spots (see Spot Probability Model) and the lower of the two</li>" +
             "<li>DISTANCE_PROBABILITY: log-odds of the two spots given by the spot probability model, and the lower of the two (requires the spot probability model)</li>" +
@@ -297,6 +297,8 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
             }
         }
         double maxD = ctx.maxLinkingDistance;
+        boolean scaled = !Double.isNaN(ctx.distanceScale);
+        double unit = scaled ? ctx.distanceScale : maxD, cap = scaled ? TEMPORAL_DISTANCE_CAP / DEFAULT_MODEL_DISTANCE_SCALE : TEMPORAL_DISTANCE_CAP;
         if (temporal) for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
             for (SegmentedObject o : e.getValue()) {
                 double[] f = res.get(o);
@@ -318,7 +320,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
                     }
                     f[off] = Double.isNaN(bestQ) ? 0 : 1;
                     f[off + 1] = bestQ; // NaN if none: replaced by the training mean, see has previous / next
-                    f[off + 2] = Double.isFinite(minD) && maxD > 0 ? Math.min(3, minD / maxD) : 3;
+                    f[off + 2] = Double.isFinite(minD) && unit > 0 ? Math.min(cap, minD / unit) : cap;
                 }
             }
         }
@@ -519,6 +521,31 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         }
     }
 
+    /** distance scale (µm) at which the default models are equivalent to the models fitted with a maximal frame-to-frame linking distance of 1 µm (distance features relative to it): median displacement of the true links between successive frames of the curated data */
+    public static final double DEFAULT_MODEL_DISTANCE_SCALE = 0.19; // median 0.187 µm (fluo160428) and 0.190 µm (fluo151127), 90%: 0.37 µm, 99%: 0.60 µm
+    /** cap of the distance to the closest spot of the previous / next frame (temporal spot features), in units of the maximal frame-to-frame distance (no distance scale) or in µm (distance scale, in units of the scale: this value / the default model scale) */
+    static final double TEMPORAL_DISTANCE_CAP = 3;
+    static final Map<String, Integer> DISTANCE_FEATURES = new HashMap<String, Integer>() {{
+        put("distance", 1); put("distance^2", 2); put("previous distance", 1); put("next distance", 1);
+    }};
+
+    /** @return whether the linking algorithm sets a distance scale (see LinkingProblem#setDistanceScale): distance features are then in units of the scale, otherwise in units of the maximal frame-to-frame linking distance */
+    boolean distanceScaled() {
+        bacmman.processing.linking.LinkingProblem<NestedSpot> p = new bacmman.processing.linking.LinkingProblem<NestedSpot>(new bacmman.processing.matching.GraphObjectMapper.GraphObjectMapperImpl<>(), (a, b) -> 0.);
+        linker.instantiatePlugin().configure(p);
+        return p.hasDistanceScale();
+    }
+
+    /** @return the model of {@param json}; a default model ({@param isDefault}) is converted to distances in units of the distance scale when the linking algorithm sets one */
+    bacmman.processing.optimization.LogisticModel parseModel(String json, boolean isDefault) {
+        bacmman.processing.optimization.LogisticModel m = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        return isDefault && distanceScaled() ? m.withFeatureUnit(1 / DEFAULT_MODEL_DISTANCE_SCALE, DISTANCE_FEATURES) : m;
+    }
+
+    boolean isDefault(TextParameter p) {
+        return p.getValue() == null || p.getValue().trim().isEmpty();
+    }
+
     /** @return JSON of the spot probability model: the parameter, or the default model (fitted with the default feature scales) if the parameter is empty */
     String spotModelJSON() {
         String json = probabilityModelJSON.getValue();
@@ -536,7 +563,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         if (!probabilityModel.getSelected()) return null;
         String json = spotModelJSON();
         if (json == null || json.trim().isEmpty()) return null;
-        return bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        return parseModel(json, isDefault(probabilityModelJSON));
     }
 
     boolean linkModelNeedsSpotModel() {
@@ -582,7 +609,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
                     double d2 = spots.get(a).squareDistanceTo(spots.get(b));
                     if (!(d2 <= maxD * maxD)) continue;
                     double[] fa = sf.get(a), fb = sf.get(b);
-                    res.add(new Object[]{a, b, linkFeatures(spots.get(a), spots.get(b), fa, fb, lo.apply(a), lo.apply(b), scores[1].get(a.getRegion()), scores[1].get(b.getRegion()), ctx.maxLinkingDistance, set, vd)});
+                    res.add(new Object[]{a, b, linkFeatures(spots.get(a), spots.get(b), fa, fb, lo.apply(a), lo.apply(b), scores[1].get(a.getRegion()), scores[1].get(b.getRegion()), ctx.featureDistanceUnit(), set, vd)});
                 }
             }
         }
@@ -597,7 +624,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         if (!probabilityModel.getSelected()) return;
         String json = spotModelJSON();
         if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Spot probability model: no model set");
-        bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        bacmman.processing.optimization.LogisticModel model = parseModel(json, isDefault(probabilityModelJSON));
         if (model.numFeatures() != featureNames().length) throw new IllegalArgumentException("Spot probability model: " + model.numFeatures() + " features, expected " + featureNames().length + (probabilityModelJSON.getValue().trim().isEmpty() ? " (the default model is fitted with the default feature scales and the temporal features: fit a model for other settings)" : ""));
         features.forEach((o, f) -> {
             if (o.getAttribute(SEGMENTER_QUALITY) == null) o.setAttribute(SEGMENTER_QUALITY, o.getRegion().getQuality());
@@ -764,7 +791,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
     public bacmman.plugins.AnnotationReviewProvider.Model linkModel() {
         String json = linkModelJSONValue();
         if (json == null || json.trim().isEmpty()) return null;
-        bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+        bacmman.processing.optimization.LogisticModel lm = parseModel(json, isDefault(linkModelJSON));
         if (lm.numFeatures() != linkFeatureNames().length) return null;
         return model(lm);
     }
@@ -806,6 +833,13 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         double distanceUnit;
         int compartmentStructure, maxFrameDiff;
         double spotQualityThreshold, maxLinkingDistance, maxLinkingDistanceGC, gapPenalty;
+        /** distance scale of the linking algorithm, NaN if none (see {@link #distanceScaled}) */
+        double distanceScale = Double.NaN;
+
+        /** @return unit of the distance features of the models: the distance scale, or the maximal frame-to-frame linking distance */
+        double featureDistanceUnit() {
+            return Double.isNaN(distanceScale) ? maxLinkingDistance : distanceScale;
+        }
         DistanceComputationParameters distParams;
         Map<Region, SegmentedObject> mutationMapParentBacteria;
         HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap;
@@ -904,6 +938,7 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         ctx.maxFrameDiff = maxFrameDiff;
         ctx.spotQualityThreshold = spotQualityThreshold;
         ctx.maxLinkingDistance = maxLinkingDistance;
+        ctx.distanceScale = settings.hasDistanceScale() ? settings.getDistanceScale() : Double.NaN;
         ctx.maxLinkingDistanceGC = maxLinkingDistanceGC;
         ctx.gapPenalty = gapPenalty;
         ctx.distParams = distParams;
@@ -974,14 +1009,14 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         if (linkModel.getSelected()) {
             String json = linkModelJSONValue();
             if (json == null || json.trim().isEmpty()) throw new IllegalArgumentException("Link probability model: no model set, and no default model for link features " + linkFeatureSet.getSelectedEnum());
-            bacmman.processing.optimization.LogisticModel lm = bacmman.processing.optimization.LogisticModel.fromJSON(json);
+            bacmman.processing.optimization.LogisticModel lm = parseModel(json, isDefault(linkModelJSON));
             String[] lfn = linkFeatureNames(pred != null ? lastVectorDimension : -1);
             if (lm.numFeatures() != lfn.length) throw new IllegalArgumentException("Link probability model: " + lm.numFeatures() + " features, expected " + lfn.length + " (" + linkFeatureSet.getSelectedEnum() + ")");
             if (linkModelNeedsSpotModel() && spotModel() == null && pred == null) throw new IllegalArgumentException("Link features " + linkFeatureSet.getSelectedEnum() + " require a spot probability model");
             Map<Region, double[]> features = new HashMap<>();
             if (sf != null) sf.forEach((o, f) -> features.put(o.getRegion(), f));
             Map<Region, double[]>[] scores = linkScores(sf, pred);
-            double maxD = ctx.maxLinkingDistance;
+            double maxD = ctx.featureDistanceUnit();
             LINK_FEATURE_SET set = linkFeatureSet.getSelectedEnum();
             VECTOR_DIFFERENCE vd = vectorDifference.getSelectedEnum();
             java.util.function.Function<Region, Double> lo = r -> {double[] l = scores[0].get(r); return l == null ? Double.NaN : l[0];};
@@ -1474,6 +1509,21 @@ public class NestedSpotTracker implements bacmman.plugins.TrackerSegmenterSteps,
         nextP.getChildren(prev.getStructureIdx()).filter(o->prev.equals(o.getPrevious())).forEachOrdered(bucket::add);
     }
     
+    /**
+     * Hints of the parameter optimization (tracking stage): minimal spot quality (log-odds range with a spot probability model), gap distance penalty, secondary spot ratio. Parameters of the linking algorithm have their own hints (e.g. ILPLinker: distance scale and costs)
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        java.util.List<bacmman.processing.optimization.OptimizationHint> res = new java.util.ArrayList<>();
+        bacmman.processing.optimization.OptimizationHint q = bacmman.processing.optimization.OptimizationHint.of(minSpotQuality).stage(bacmman.processing.optimization.OptimizationHint.STAGE.TRACKING);
+        if (probabilityModel.getSelected() || dnnSpotModel.getSelected()) q.range(-8, 3).log(false); // log-odds units
+        res.add(q);
+        double gp = gapPenalty.getDoubleValue();
+        res.add(bacmman.processing.optimization.OptimizationHint.of(gapPenalty).range(0.01, 4).log(true).selectedByDefault(gp > 0)); // 0: links across gaps are scored by the link model
+        if (secondarySpots.getSelected()) res.add(bacmman.processing.optimization.OptimizationHint.of(secondaryRatio).range(0, 2).log(false));
+        return res;
+    }
+
     @Override
     public Parameter[] getParameters() {
         return parameters;

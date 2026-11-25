@@ -105,6 +105,14 @@ public class DefaultSpotLinkModels {
                     }
                 }
                 perDataset.put(name, new int[]{s0, spotX.size(), l0, linkRaw.size()});
+                for (int gap = 0; gap <= 2; ++gap) { // displacement of the true links (µm: distances relative to a maximal frame-to-frame distance of 1 µm)
+                    List<Double> d = new ArrayList<>();
+                    for (int i = l0; i < linkRaw.size(); ++i) if (linkY.get(i) && Math.round(linkRaw.get(i)[0][2]) == gap) d.add(linkRaw.get(i)[0][0]);
+                    Collections.sort(d);
+                    if (d.isEmpty()) continue;
+                    java.util.function.DoubleFunction<Double> q = f -> d.get(Math.min(d.size() - 1, (int) (f * d.size())));
+                    log(name, String.format("true links with %d missing frames: %d, displacement quantiles 10%% %.3f 25%% %.3f 50%% %.3f 75%% %.3f 90%% %.3f 99%% %.3f mean %.3f", gap, d.size(), q.apply(0.1), q.apply(0.25), q.apply(0.5), q.apply(0.75), q.apply(0.9), q.apply(0.99), d.stream().mapToDouble(x -> x).average().orElse(Double.NaN)));
+                }
                 log(name, String.format("default models: %d spot candidates (%d true), %d candidate links (%d true)", spotX.size() - s0, spotY.subList(s0, spotY.size()).stream().filter(v -> v).count(), linkRaw.size() - l0, linkY.subList(l0, linkY.size()).stream().filter(v -> v).count()));
             } finally {
                 db.unlockConfiguration();

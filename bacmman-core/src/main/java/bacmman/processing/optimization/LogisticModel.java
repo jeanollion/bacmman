@@ -23,6 +23,23 @@ public class LogisticModel {
         this.coef = coef;
     }
 
+    /**
+     * @param factor ratio of the old unit to the new unit of the features named {@param names} (e.g. distances in µm given in units of a scale s µm: factor = 1 / s)
+     * @param power power of the unit of each feature (1: distance, 2: squared distance)
+     * @return a copy of this model that expects these features in the new unit, with the same predictions
+     */
+    public LogisticModel withFeatureUnit(double factor, java.util.Map<String, Integer> power) {
+        double[] m = mean.clone(), s = sd.clone();
+        for (int i = 0; i < names.length; ++i) {
+            Integer p = power.get(names[i]);
+            if (p == null) continue;
+            double f = Math.pow(factor, p);
+            m[i] *= f;
+            s[i] *= f;
+        }
+        return new LogisticModel(names, m, s, coef);
+    }
+
     public int numFeatures() {
         return names.length;
     }

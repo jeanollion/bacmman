@@ -91,7 +91,7 @@ public class StructuredCostLearner {
         int[] next = new int[nodes.length];
         Arrays.fill(next, -1);
         double clip = costs.maxLogOdds;
-        double dMax = graph.problem.getMaxDistance();
+        double dMax = graph.problem.getDistanceScale();
         for (int e = 0; e < edges.length; ++e) {
             if (!edges[e]) continue;
             CandidateGraph.Edge ed = graph.edges.get(e);

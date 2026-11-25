@@ -25,6 +25,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     final GraphObjectMapper<S> mapper;
     final ToDoubleBiFunction<S, S> squareDistance;
     double maxDistance = Double.POSITIVE_INFINITY;
+    double distanceScale = Double.NaN;
     double maxDistanceGap = Double.NaN;
     int maxGap = 0;
     boolean allowSplit = false, allowMerge = false;
@@ -329,6 +330,24 @@ public class LinkingProblem<S extends GraphObject<S>> {
 
     public double getMaxDistance() {
         return maxDistance;
+    }
+
+    /**
+     * @param distanceScale typical distance between an object and its next position (e.g. median displacement of true links between successive frames): unit of the distances of the link costs and of the link probability model. NaN or ≤ 0: the maximal distance between successive frames ({@link #getMaxDistance()})
+     */
+    public LinkingProblem<S> setDistanceScale(double distanceScale) {
+        this.distanceScale = distanceScale;
+        return this;
+    }
+
+    /** @return whether a distance scale is set (otherwise the maximal distance is the scale) */
+    public boolean hasDistanceScale() {
+        return !Double.isNaN(distanceScale) && distanceScale > 0;
+    }
+
+    /** @return the distance scale (see {@link #setDistanceScale}) */
+    public double getDistanceScale() {
+        return Double.isNaN(distanceScale) || distanceScale <= 0 ? maxDistance : distanceScale;
     }
 
     public double getMaxDistanceGap() {

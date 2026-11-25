@@ -343,10 +343,34 @@ public class CuratedTracks {
         DuplicateObjectDAO<?, String> dupDAO = mDup.getDao(position);
         dupDAO.setFrameRange(pt.get(0).getFrame(), pt.get(pt.size() - 1).getFrame());
         List<SegmentedObject> ptDup = dupDAO.getDuplicated(pt).sorted().collect(Collectors.toList());
+        if (pt.get(0).getTrackHead() != pt.get(0)) shareRawImages(pt, ptDup);
         // open images sequentially: concurrent first access to the images of a position can fail
         ptDup.get(0).getRawImage(objectClassIdx);
         pt.get(0).getRawImage(objectClassIdx);
         tracks.add(new Track(position, ptDup, gt, scope));
+    }
+
+    /**
+     * Gives the copies {@param dup} of an interval of a parent track that does not start at the track head the raw images of the original objects {@param source}.
+     * When the images of the parent class are stored as track images (no pre-processed image of each frame), they are opened through the track head: the copy of an interval does not have the original track head, so its images would not be found
+     */
+    void shareRawImages(List<SegmentedObject> source, List<SegmentedObject> dup) {
+        int channel = db.getExperiment().getChannelImageIdx(objectClassIdx);
+        SegmentedObjectAccessor accessor = accessor();
+        for (int i = 0; i < source.size(); ++i) {
+            bacmman.image.Image im = source.get(i).getRawImageByChannel(channel);
+            if (im != null) accessor.setRawImage(dup.get(i), channel, im);
+        }
+    }
+
+    static SegmentedObjectAccessor accessor() {
+        try {
+            java.lang.reflect.Constructor<SegmentedObjectAccessor> constructor = SegmentedObjectAccessor.class.getDeclaredConstructor();
+            constructor.setAccessible(true);
+            return constructor.newInstance();
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException("Could not create the object accessor", e);
+        }
     }
 
     /**

@@ -29,6 +29,7 @@ import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.*;
  * Setting of the PKZ benchmark variant: spot probability model and link probability model (DISTANCE_PROBABILITY) fitted on the training half, log-odds link cost, generous fixed distances (1.0 / 1.8 µm, gap distance penalty 0, maximal gap 3).
  * The weights (object log-odds weight and bias, link log-odds weight and bias, gap cost, distance weight, start and end costs) are learned on the training half in one run instead of the compass search.
  * Optionally (-Dilp.slLength=MEAN or curated), an expected track length set as by a user (gaussian, -Dilp.slLengthCV relative standard deviation, default 0.4; cap -Dilp.slLengthCap in units of its cost, default 5): only its weight is learned.
+ * -Dilp.distanceScale: distance scale of ILPLinker (0: the maximal frame-to-frame distance, as in previous versions; default: the default of ILPLinker).
  * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.segmentation.DBNAME=... [-Dilp.slIterations=30 -Dilp.slLambda=1e-3 -Dilp.slStep=1 -Dilp.slLength=curated]
  */
 public class StructuredLearningBenchmark {
@@ -67,6 +68,7 @@ public class StructuredLearningBenchmark {
                 set(pp, "Maximum Linking Distance", 1.8);
                 set(pp, "Maximum Frame Gap", 3);
                 set(pp, "Gap Distance Penalty", 0);
+                if (System.getProperty("ilp.distanceScale") != null) set(pp, "Distance Scale", Double.parseDouble(System.getProperty("ilp.distanceScale"))); // 0: the maximal frame-to-frame distance is the scale (previous behaviour)
                 set(pp, "Min. Spot Quality", -8); // all spots given to the linker: the learned object bias selects them
                 set(pp, "Quality Threshold", 0);
                 ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, train);
