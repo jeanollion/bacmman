@@ -22,6 +22,7 @@ public class ObjectMatcher {
     public enum MODE {OVERLAP, BORDER_TO_BORDER, CENTER_TO_CENTER}
     final MODE mode;
     double minOverlapProportion = 0.5, minAbsoluteOverlap = 0;
+    double minResultOverlapProportion = Double.NaN; // optional (overlap mode): also matched if |g∩p| ≥ minResultOverlapProportion·|p|
     double maxDistance = Double.NaN;
     boolean calibrated = false;
 
@@ -56,6 +57,16 @@ public class ObjectMatcher {
         ObjectMatcher m = new ObjectMatcher(mode);
         m.maxDistance = maxDistance;
         m.calibrated = calibrated;
+        return m;
+    }
+
+    /**
+     * Overlap mode: copy of this matcher where a ground-truth object g is also matched to its most overlapping result object p when |g∩p| ≥ {@param proportion}·|p| (p mostly inside g, e.g. result contours tighter than the ground truth). With a proportion &gt; 0.5, p is mostly inside at most one ground-truth object
+     */
+    public ObjectMatcher withMinResultOverlapProportion(double proportion) {
+        if (!MODE.OVERLAP.equals(mode)) throw new IllegalArgumentException("Only for overlap mode");
+        ObjectMatcher m = overlap(minOverlapProportion, minAbsoluteOverlap);
+        m.minResultOverlapProportion = proportion;
         return m;
     }
 
@@ -98,7 +109,8 @@ public class ObjectMatcher {
                     best = p;
                 }
             }
-            if (best != null && bestOverlap > 0 && bestOverlap >= minOverlap) res.add(new Match<>(g, best, bestOverlap, Double.NaN));
+            if (best == null || bestOverlap <= 0) continue;
+            if (bestOverlap >= minOverlap || (!Double.isNaN(minResultOverlapProportion) && bestOverlap >= Math.max(minAbsoluteOverlap, minResultOverlapProportion * pRegion.apply(best).size()))) res.add(new Match<>(g, best, bestOverlap, Double.NaN));
         }
         return res;
     }

@@ -242,6 +242,29 @@ public class DiSTNet2DLinkingBenchmark {
                 log(String.format("%s test: %s (%ds)", v, sc, (System.currentTimeMillis() - t1) / 1000));
                 continue;
             }
+            if (v.equals("CALIB")) { // calibration of the predicted link multiplicity on the curated objects (all tracks): reliability, ECE, log-loss, temperature
+                ProcessingOptimizer o = new ProcessingOptimizer(pipeline, processedOC, all);
+                List<bacmman.processing.optimization.CuratedSample> samples = o.candidateSamples(all); // restores the segmentation
+                bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pipeline.instantiatePlugin()).getTracker();
+                List<double[]> rows = new ArrayList<>();
+                for (int i = 0; i < all.size(); ++i) rows.addAll(dn.linkMultiplicityCalibrationData(processedOC, all.get(i).parentTrack, samples.get(i).groundTruth));
+                int edge = Integer.parseInt(System.getProperty("dn.edge", "2"));
+                for (int dir = 0; dir <= 1; ++dir) {
+                    final int d = dir;
+                    List<double[]> all_ = rows.stream().filter(r -> r[0] == d && (maxIntensity() <= 0 || r[5] < maxIntensity())).collect(java.util.stream.Collectors.toList());
+                    List<double[]> inner = all_.stream().filter(r -> r[6] > edge).collect(java.util.stream.Collectors.toList());
+                    lmCalibration((dir == 1 ? "FW" : "BW") + " all", all_);
+                    lmCalibration((dir == 1 ? "FW" : "BW") + " not at the border", inner);
+                }
+                continue;
+            }
+            if (v.equals("DIV")) { // curated divisions: segmentation of the mother and daughters, predicted link multiplicity, pointing distances (all tracks)
+                ProcessingOptimizer o = new ProcessingOptimizer(pipeline, processedOC, all);
+                List<bacmman.processing.optimization.CuratedSample> samples = o.candidateSamples(all); // restores the segmentation
+                bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pipeline.instantiatePlugin()).getTracker();
+                for (int i = 0; i < all.size(); ++i) dn.divisionDiagnostic(processedOC, all.get(i).parentTrack, samples.get(i).groundTruth).forEach(DiSTNet2DLinkingBenchmark::log);
+                continue;
+            }
             if (v.equals("MISSED")) { // curated objects matched by no candidate (all frames): distance to the parent border, curated neighbors in contact, cluster of touching curated objects, overlap with candidates; compared with the matched curated objects
                 missed(pipeline, processedOC, all);
                 continue;
@@ -547,6 +570,12 @@ public class DiSTNet2DLinkingBenchmark {
         if (Boolean.parseBoolean(System.getProperty("dn.missed.details", "true"))) details.forEach(DiSTNet2DLinkingBenchmark::log);
         log(String.format("MISSED with an overlapping candidate: n=%d candidate size / curated size: median=%.2f q25=%.2f q75=%.2f; fraction of the candidate inside: median=%.2f; center distance: median=%.1f px; candidates overlapping several curated objects: %d; candidates matched by another curated object: %d",
                 partialRatio.size(), median(partialRatio), quantile(partialRatio, 0.25), quantile(partialRatio, 0.75), median(partialInside), median(partialOffset), partialMultiGT[0], partialMatchedOther[0]));
+        List<Double> allInt = new ArrayList<>(intensities.getOrDefault("matched", Collections.emptyList())); allInt.addAll(intensities.getOrDefault("missed", Collections.emptyList()));
+        StringBuilder hist = new StringBuilder("MISSED intensity histogram of the curated objects (bins of 500):");
+        Map<Integer, Integer> h = new TreeMap<>();
+        for (double v : allInt) h.merge((int) (v / 500), 1, Integer::sum);
+        h.forEach((b, c) -> hist.append(' ').append(b * 500).append(':').append(c));
+        log(hist.toString());
         intensities.forEach((g, l) -> log(String.format("MISSED intensity %s: n=%d mean intensity of the curated objects: q10=%.1f q25=%.1f median=%.1f q75=%.1f", g, l.size(), quantile(l, 0.1), quantile(l, 0.25), median(l), quantile(l, 0.75))));
         for (String g : groups) {
             double[] s = stats.get(g);
@@ -563,6 +592,62 @@ public class DiSTNet2DLinkingBenchmark {
         List<Double> c = new ArrayList<>(l);
         Collections.sort(c);
         return c.get(c.size() / 2);
+    }
+
+    /**
+     * Logs calibration statistics of link multiplicity predictions: rows (direction, p single, p multiple, p null, curated class 0/1/2): class counts, confusion of the most probable class, per class reliability (bins of predicted probability: mean prediction, observed frequency, count) and expected calibration error, log-loss, and the temperature T minimizing the log-loss of softmax(log p / T) with the log-loss after scaling
+     */
+    static void lmCalibration(String name, List<double[]> rows) {
+        String[] cls = {"single", "multiple", "null"};
+        int n = rows.size();
+        if (n == 0) { log("CALIB " + name + ": no data"); return; }
+        int[] count = new int[3];
+        int[][] conf = new int[3][3];
+        for (double[] r : rows) {
+            int t = (int) r[4];
+            count[t]++;
+            int a = r[1] >= r[2] && r[1] >= r[3] ? 0 : (r[2] >= r[3] ? 1 : 2);
+            conf[t][a]++;
+        }
+        log(String.format("CALIB %s: n=%d curated single/multiple/null=%d/%d/%d; most probable class (rows: curated, columns: predicted single/multiple/null): single %s multiple %s null %s",
+                name, n, count[0], count[1], count[2], Arrays.toString(conf[0]), Arrays.toString(conf[1]), Arrays.toString(conf[2])));
+        double[] edges = {0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0000001};
+        for (int k = 0; k < 3; ++k) {
+            double[] sumP = new double[edges.length - 1], sumY = new double[edges.length - 1];
+            int[] cnt = new int[edges.length - 1];
+            for (double[] r : rows) {
+                double p = r[1 + k];
+                int b = 0;
+                while (b < edges.length - 2 && p >= edges[b + 1]) ++b;
+                sumP[b] += p; sumY[b] += r[4] == k ? 1 : 0; cnt[b]++;
+            }
+            StringBuilder sb = new StringBuilder();
+            double ece = 0;
+            for (int b = 0; b < cnt.length; ++b) {
+                if (cnt[b] == 0) continue;
+                ece += Math.abs(sumP[b] - sumY[b]) / n;
+                sb.append(String.format(" [%.2f-%.2f): pred=%.3f obs=%.3f n=%d", edges[b], Math.min(1, edges[b + 1]), sumP[b] / cnt[b], sumY[b] / cnt[b], cnt[b]));
+            }
+            log(String.format("CALIB %s %s: ECE=%.4f reliability:%s", name, cls[k], ece, sb));
+        }
+        java.util.function.DoubleUnaryOperator nll = T -> {
+            double s = 0;
+            for (double[] r : rows) {
+                double[] l = new double[3];
+                double max = Double.NEGATIVE_INFINITY;
+                for (int k = 0; k < 3; ++k) { l[k] = Math.log(Math.max(1e-7, r[1 + k])) / T; max = Math.max(max, l[k]); }
+                double z = 0;
+                for (int k = 0; k < 3; ++k) z += Math.exp(l[k] - max);
+                s -= l[(int) r[4]] - max - Math.log(z);
+            }
+            return s / rows.size();
+        };
+        double bestT = 1, best = nll.applyAsDouble(1);
+        for (double T = 0.2; T <= 5.0001; T += 0.05) {
+            double v = nll.applyAsDouble(T);
+            if (v < best) { best = v; bestT = T; }
+        }
+        log(String.format("CALIB %s: log-loss=%.4f; temperature T=%.2f (softmax(log p / T)): log-loss=%.4f", name, nll.applyAsDouble(1), bestT, best));
     }
 
     static double quantile(List<Double> l, double q) {
@@ -661,6 +746,11 @@ public class DiSTNet2DLinkingBenchmark {
      * Tracks with the current parameters of {@param p} (segmentation restored), then: tracking time, AOGM (CTC weights, unweighted counts), STM (SegmentationAndTrackingMetrics, unweighted), divisions (curated, result, matched with tolerance 0 and 1 frame)
      */
     /** dn.edgeContact: objects whose contact with the image edges, normalized by their Feret diameter, is at least this value are not evaluated by STM (negative: no filter) */
+    static double maxIntensity() {
+        return Double.parseDouble(System.getProperty("dn.maxIntensity", "-1"));
+    }
+
+    /** dn.maxIntensity (>0): with the edge filter, objects whose mean intensity (channel dn.intensityChannel, default 1) is at least this value are not evaluated by STM either (e.g. dead, hyper-fluorescent nuclei) */
     static double edgeContactThreshold() {
         return Double.parseDouble(System.getProperty("dn.edgeContact", "0.25"));
     }
@@ -668,10 +758,17 @@ public class DiSTNet2DLinkingBenchmark {
     /** STM objective; with {@param edgeFilter}: objects touching the image edges over {@link #edgeContactThreshold()} of their Feret diameter excluded (ground truth and result) */
     static bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective stmObjective(boolean edgeFilter) {
         bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective o = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective();
+        List<bacmman.plugins.plugins.post_filters.FeatureFilter> filters = new ArrayList<>();
         if (edgeFilter && edgeContactThreshold() >= 0) {
             bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact ec = new bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact().setNormalization(bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact.NORMALIZATION.FERET_DIAMETER);
-            o.setObjectFilters(new bacmman.plugins.plugins.post_filters.FeatureFilter(ec, edgeContactThreshold(), false, true)); // keep contact / feret < threshold
+            filters.add(new bacmman.plugins.plugins.post_filters.FeatureFilter(ec, edgeContactThreshold(), false, true)); // keep contact / feret < threshold
         }
+        if (maxIntensity() > 0) { // e.g. dead (hyper-fluorescent) nuclei: not evaluated
+            bacmman.plugins.plugins.measurements.objectFeatures.object_feature.Mean mean = new bacmman.plugins.plugins.measurements.objectFeatures.object_feature.Mean();
+            mean.setIntensityChannel(Integer.parseInt(System.getProperty("dn.intensityChannel", "1"))); // channel index (the parameter tree of the objective has no experiment to resolve an object class)
+            filters.add(new bacmman.plugins.plugins.post_filters.FeatureFilter(mean, maxIntensity(), false, true)); // keep mean intensity < threshold
+        }
+        if (!filters.isEmpty()) o.setObjectFilters(filters.toArray(new bacmman.plugins.plugins.post_filters.FeatureFilter[0]));
         return o;
     }
 
@@ -746,8 +843,11 @@ public class DiSTNet2DLinkingBenchmark {
         ObjectiveScore stmEdge = edgeContactThreshold() >= 0 ? stmObjective(true).evaluate(samples) : null;
         bacmman.processing.tracking_evaluation.ObjectMatcher m = ((bacmman.plugins.plugins.optimization.AOGMObjective) opt.getTrackingObjective()).getMatcher();
         int[] div = new int[5];
+        // divisions: a curated object also matches a result object mostly inside it (dn.divOverlap, fraction of the result object; ≤0: AOGM rule only): mothers and daughters around a division are small and tighter contours than the curated ones fail the 0.5 rule
+        double divOverlap = Double.parseDouble(System.getProperty("dn.divOverlap", "0.5"));
+        bacmman.processing.tracking_evaluation.ObjectMatcher mDiv = divOverlap > 0 && bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.OVERLAP.equals(m.getMode()) ? m.withMinResultOverlapProportion(divOverlap) : m;
         for (int tol = 0; tol <= 1; ++tol) {
-            bacmman.processing.tracking_evaluation.TrackGraphComparison comp = new bacmman.processing.tracking_evaluation.TrackGraphComparison(m).setDivisionTolerance(tol);
+            bacmman.processing.tracking_evaluation.TrackGraphComparison comp = new bacmman.processing.tracking_evaluation.TrackGraphComparison(mDiv).setDivisionTolerance(tol);
             for (bacmman.processing.optimization.CuratedSample s : samples) {
                 bacmman.processing.tracking_evaluation.TrackGraphComparison.Result<bacmman.data_structure.SegmentedObject, bacmman.data_structure.SegmentedObject> r = comp.compare(s.groundTruthView(true), s.resultView(true));
                 if (tol == 0) {
@@ -758,6 +858,6 @@ public class DiSTNet2DLinkingBenchmark {
             }
         }
         int[] sm = splitMergeCorrections(segmented, samples);
-        return String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret: %s |", edgeContactThreshold(), stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3]);
+        return String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3]);
     }
 }

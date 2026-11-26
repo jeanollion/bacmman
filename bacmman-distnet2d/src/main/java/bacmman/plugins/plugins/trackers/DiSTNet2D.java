@@ -417,6 +417,121 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
+     * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the Prediction Cache (required)
+     * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border
+     */
+    public List<double[]> linkMultiplicityCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        List<double[]> res = new ArrayList<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            int f = e.getKey();
+            List<SegmentedObject> gt = groundTruth.get(f);
+            if (gt == null) continue;
+            for (SegmentedObject o : e.getValue()) {
+                SegmentedObject b = null;
+                double bo = 0.5 * o.getRegion().size();
+                for (SegmentedObject g : gt) {
+                    double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                    if (ov > bo) { bo = ov; b = g; }
+                }
+                if (b == null) continue;
+                double intensity = BasicMeasurements.getMeanValue(b.getRegion(), b.getParent().getRawImage(objectClassIdx));
+                BoundingBox bb = b.getBounds(), pb = b.getParent().getBounds();
+                if (!b.getRegion().isAbsoluteLandMark()) bb = new SimpleBoundingBox(bb).translate(pb);
+                int border = Math.min(Math.min(bb.xMin() - pb.xMin(), pb.xMax() - bb.xMax()), Math.min(bb.yMin() - pb.yMin(), pb.yMax() - bb.yMax()));
+                for (int dir = 0; dir <= 1; ++dir) {
+                    if (groundTruth.get(dir == 1 ? f + 1 : f - 1) == null) continue;
+                    double[] p = linking.linkMultiplicity(o, dir == 1);
+                    if (p == null) continue;
+                    long n = dir == 1 ? SegmentedObjectEditor.getNext(b).count() : SegmentedObjectEditor.getPrevious(b).count();
+                    res.add(new double[]{dir, p[0], p[1], p[2], n == 1 ? 0 : (n == 0 ? 2 : 1), intensity, border});
+                }
+            }
+        }
+        return res;
+    }
+
+    /**
+     * Diagnostic of the curated divisions (curated objects with at least 2 next curated objects) with the current objects of {@param parentTrack}: current objects that mostly overlap the mother and each daughter (an object matches a curated object if more than half of it is inside), predicted link multiplicity [single, multiple, null] of the mother (forward) and of the daughters (backward), pointing distances (forward: mother to daughter, backward: daughter to mother; see {@link DiSTNet2DLinking#pointingDistances}), and the object of the mother frame that each daughter points to backward. Predictions are read from the Prediction Cache (required)
+     * @return one line per curated division
+     */
+    public List<String> divisionDiagnostic(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
+        linking.maxDistance = 100;
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        Map<SegmentedObject, List<SegmentedObject>> gtToObjects = new HashMap<>(); // curated object -> current objects mostly inside it
+        Map<SegmentedObject, SegmentedObject> objectToGT = new HashMap<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            List<SegmentedObject> gt = groundTruth.get(e.getKey());
+            if (gt == null) continue;
+            for (SegmentedObject o : e.getValue()) {
+                SegmentedObject b = null;
+                double bo = 0.5 * o.getRegion().size();
+                for (SegmentedObject g : gt) {
+                    double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                    if (ov > bo) { bo = ov; b = g; }
+                }
+                if (b != null) {
+                    gtToObjects.computeIfAbsent(b, k -> new ArrayList<>()).add(o);
+                    objectToGT.put(o, b);
+                }
+            }
+        }
+        java.util.function.Function<double[], String> fmt = a -> a == null ? "NA" : String.format("[%.2f %.2f %.2f]", a[0], a[1], a[2]);
+        java.util.function.Function<SegmentedObject, String> c = o -> { Point p = o.getRegion().getGeomCenter(false); return String.format("(%.0f,%.0f)", p.get(0), p.get(1)); };
+        List<String> res = new ArrayList<>();
+        for (List<SegmentedObject> gtF : groundTruth.values()) for (SegmentedObject gm : gtF) {
+            List<SegmentedObject> gd = SegmentedObjectEditor.getNext(gm).collect(Collectors.toList());
+            if (gd.size() < 2) continue;
+            StringBuilder sb = new StringBuilder();
+            sb.append(String.format("DIV %s f=%d mother=%s", gm.getPositionName(), gm.getFrame(), c.apply(gm)));
+            List<SegmentedObject> mObj = gtToObjects.getOrDefault(gm, Collections.emptyList());
+            sb.append(" | mother objects=").append(mObj.size());
+            SegmentedObject m = mObj.stream().max(Comparator.comparingDouble(o -> o.getRegion().size())).orElse(null);
+            sb.append(String.format(" curated size=%.0f intensity=%.0f", (double) gm.getRegion().size(), BasicMeasurements.getMeanValue(gm.getRegion(), gm.getParent().getRawImage(objectClassIdx))));
+            if (m != null) sb.append(String.format(" object size=%.0f", (double) m.getRegion().size())).append(" LM FW=").append(fmt.apply(linking.linkMultiplicity(m, true)));
+            for (SegmentedObject g : gd) {
+                List<SegmentedObject> dObj = gtToObjects.getOrDefault(g, Collections.emptyList());
+                sb.append(" | daughter ").append(c.apply(g)).append(" objects=").append(dObj.size());
+                SegmentedObject d = dObj.stream().max(Comparator.comparingDouble(o -> o.getRegion().size())).orElse(null);
+                if (d == null) {
+                    // current object containing most of the daughter (e.g. both daughters in one object: under-segmentation)
+                    SegmentedObject best = null; double bo = 0;
+                    for (SegmentedObject o : byFrame.getOrDefault(g.getFrame(), Collections.emptyList())) {
+                        double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                        if (ov > bo) { bo = ov; best = o; }
+                    }
+                    if (best != null) sb.append(String.format(" (inside object of size %.0f covering %.2f, matched to curated %s)", (double) best.getRegion().size(), bo / g.getRegion().size(), objectToGT.containsKey(best) ? c.apply(objectToGT.get(best)) : "none"));
+                    continue;
+                }
+                sb.append(" LM BW=").append(fmt.apply(linking.linkMultiplicity(d, false)));
+                if (m != null) {
+                    double[] pd = linking.pointingDistances(m, d);
+                    sb.append(String.format(" dFW=%.1f dBW=%.1f", pd[0], pd[1]));
+                }
+                // object of the mother frame that the daughter points to backward
+                SegmentedObject target = null; double bd = Double.POSITIVE_INFINITY;
+                for (SegmentedObject o : byFrame.getOrDefault(gm.getFrame(), Collections.emptyList())) {
+                    double dd = linking.pointingDistances(o, d)[1];
+                    if (dd < bd) { bd = dd; target = o; }
+                }
+                if (target != null && target != m) sb.append(String.format(" BW points to %s (d=%.1f, curated %s)", c.apply(target), bd, objectToGT.containsKey(target) ? c.apply(objectToGT.get(target)) : "none"));
+            }
+            res.add(sb.toString());
+        }
+        return res;
+    }
+
+    /**
      * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the Prediction Cache (required)
      * @param objects current objects by frame (e.g. the segmentation of the parent track)
      * @param groundTruth curated objects by frame
