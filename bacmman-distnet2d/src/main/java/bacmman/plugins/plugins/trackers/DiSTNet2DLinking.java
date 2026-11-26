@@ -153,6 +153,127 @@ class DiSTNet2DLinking {
     }
 
     /**
+     * @return pointing distances of a link between successive frames from {@param source} to {@param target}: forward (center of the source translated by its forward displacement, to the target) and backward (center of the target translated by its backward displacement, to the source), see {@link #pointingDistance}; NaN when not predicted
+     */
+    double[] pointingDistances(SegmentedObject source, SegmentedObject target) {
+        double[] ds = displacement(source), dt = displacement(target);
+        Offset transFW = target.getParent().getBounds().duplicate().translate(source.getParent().getBounds().duplicate().reverseOffset());
+        Offset transBW = source.getParent().getBounds().duplicate().translate(target.getParent().getBounds().duplicate().reverseOffset());
+        Point cFW = DiSTNet2D.getTranslatedCenter(source, ds[3], ds[4], ds[5], transFW);
+        Point cBW = DiSTNet2D.getTranslatedCenter(target, dt[0], dt[1], dt[2], transBW);
+        return new double[]{pointingDistance(cFW, target), pointingDistance(cBW, source)};
+    }
+
+    /**
+     * @return whether the backward displacement of {@param o} splits it into several parts (pixels pointing into several objects of the previous frame, see {@link #displacementSplit}): o may be under-segmented
+     */
+    boolean isDisplacementSplit(SegmentedObject o, List<SegmentedObject> previousFrame, double minSize) {
+        if (previousFrame == null || previousFrame.size() < 2) return false;
+        BoundingBox ob = o.getBounds();
+        int margin = (int) Math.ceil(maxDisplacement(o)) + 2;
+        List<SegmentedObject> near = new ArrayList<>();
+        for (SegmentedObject q : previousFrame) if (BoundingBox.intersect2D(ob, q.getBounds(), margin)) near.add(q);
+        return near.size() >= 2 && displacementSplit(o, near, minSize).size() >= 2;
+    }
+
+    /**
+     * Consistent links of a first (greedy) linking: links between successive frames on which the predictions agree in both directions, to be pinned (exclusive) so that the linking algorithm only decides the ambiguous part.
+     * <ul>
+     *     <li>continuation a → b (a has no other next, b no other previous): predicted multiplicity single forward for a and single backward for b, each at least {@param minProbability}; both pointing distances (forward a → b, backward b → a) within {@param tolerance}</li>
+     *     <li>division a → b1, b2 ({@param allowSplit}): several forward links for a; single backward link for each daughter, whose backward pointing distance to a is within the tolerance (the forward displacement of a mother points between its daughters)</li>
+     *     <li>merge a1, a2 → b ({@param allowMerge}): symmetric</li>
+     * </ul>
+     * and no other object points to these objects (forward pointing distance of another object of the earlier frame to a later object, or backward pointing distance of another object of the later frame to an earlier object, within the tolerance), and no object of the link is split by its backward displacement (possible under-segmentation). Links across gaps are not consistent (left to the linking algorithm)
+     * @param greedyLinks links of the first linking (earlier object, later object)
+     * @param byFrame all objects, by frame
+     * @param minSize minimal size of a part of a displacement split
+     * @return consistent links (earlier object, later object)
+     */
+    List<bacmman.utils.UnaryPair<SegmentedObject>> consistentLinks(Collection<bacmman.utils.UnaryPair<SegmentedObject>> greedyLinks, Map<Integer, List<SegmentedObject>> byFrame, double tolerance, double minProbability, boolean allowSplit, boolean allowMerge, double minSize) {
+        Map<SegmentedObject, List<SegmentedObject>> next = new HashMap<>(), prev = new HashMap<>();
+        Set<SegmentedObject> gapLinked = new HashSet<>(); // objects with a link across a gap: side ambiguous for the solver
+        for (bacmman.utils.UnaryPair<SegmentedObject> l : greedyLinks) {
+            SegmentedObject a = l.key.getFrame() < l.value.getFrame() ? l.key : l.value, b = a == l.key ? l.value : l.key;
+            if (b.getFrame() - a.getFrame() != 1) {
+                gapLinked.add(a);
+                gapLinked.add(b);
+                continue;
+            }
+            List<SegmentedObject> n = next.computeIfAbsent(a, k -> new ArrayList<>());
+            if (!n.contains(b)) n.add(b);
+            List<SegmentedObject> p = prev.computeIfAbsent(b, k -> new ArrayList<>());
+            if (!p.contains(a)) p.add(a);
+        }
+        Map<SegmentedObject, Boolean> split = new HashMap<>();
+        java.util.function.Predicate<SegmentedObject> isSplit = o -> split.computeIfAbsent(o, k -> isDisplacementSplit(k, byFrame.get(k.getFrame() - 1), minSize));
+        Map<UnaryKey, double[]> pointing = new HashMap<>();
+        java.util.function.BiFunction<SegmentedObject, SegmentedObject, double[]> pd = (a, b) -> pointing.computeIfAbsent(new UnaryKey(a, b), k -> pointingDistances(a, b));
+        java.util.function.BiPredicate<Double, Double> within = (d, t) -> d != null && !Double.isNaN(d) && d <= t;
+        // other objects pointing to a later object (forward) / to an earlier object (backward)
+        java.util.function.BiPredicate<SegmentedObject, Collection<SegmentedObject>> pointedForwardByOthers = (b, partners) -> {
+            List<SegmentedObject> l = byFrame.get(b.getFrame() - 1);
+            if (l != null) for (SegmentedObject x : l) if (!partners.contains(x) && within.test(pd.apply(x, b)[0], tolerance)) return true;
+            return false;
+        };
+        java.util.function.BiPredicate<SegmentedObject, Collection<SegmentedObject>> pointedBackwardByOthers = (a, partners) -> {
+            List<SegmentedObject> l = byFrame.get(a.getFrame() + 1);
+            if (l != null) for (SegmentedObject y : l) if (!partners.contains(y) && within.test(pd.apply(a, y)[1], tolerance)) return true;
+            return false;
+        };
+        List<bacmman.utils.UnaryPair<SegmentedObject>> res = new ArrayList<>();
+        for (Map.Entry<SegmentedObject, List<SegmentedObject>> e : next.entrySet()) {
+            SegmentedObject a = e.getKey();
+            List<SegmentedObject> nexts = e.getValue();
+            if (gapLinked.contains(a) || isSplit.test(a)) continue;
+            double[] pa = linkMultiplicity(a, true);
+            if (pa == null) continue;
+            if (nexts.size() == 1) {
+                SegmentedObject b = nexts.get(0);
+                List<SegmentedObject> prevs = prev.get(b);
+                if (prevs.size() == 1) { // continuation
+                    double[] pb = linkMultiplicity(b, false);
+                    if (pb == null || gapLinked.contains(b) || pa[0] < minProbability || pb[0] < minProbability) continue;
+                    double[] d = pd.apply(a, b);
+                    if (!within.test(d[0], tolerance) || !within.test(d[1], tolerance)) continue;
+                    if (pointedForwardByOthers.test(b, prevs) || pointedBackwardByOthers.test(a, nexts) || isSplit.test(b)) continue;
+                    res.add(new bacmman.utils.UnaryPair<>(a, b));
+                } else if (prevs.size() == 2 && allowMerge) { // merge: decided from the merged object
+                    if (gapLinked.contains(b) || isSplit.test(b)) continue;
+                    double[] pb = linkMultiplicity(b, false);
+                    if (pb == null || pb[1] < minProbability) continue;
+                    boolean ok = true;
+                    for (SegmentedObject ai : prevs) {
+                        List<SegmentedObject> ni = next.get(ai);
+                        double[] pai = linkMultiplicity(ai, true);
+                        if (ni.size() != 1 || gapLinked.contains(ai) || pai == null || pai[0] < minProbability || !within.test(pd.apply(ai, b)[0], tolerance) || isSplit.test(ai) || pointedBackwardByOthers.test(ai, ni)) {ok = false; break;}
+                    }
+                    if (!ok || pointedForwardByOthers.test(b, prevs) || a != prevs.get(0)) continue; // added once, from the first source
+                    for (SegmentedObject ai : prevs) res.add(new bacmman.utils.UnaryPair<>(ai, b));
+                }
+            } else if (nexts.size() == 2 && allowSplit) { // division
+                if (pa[1] < minProbability || pointedBackwardByOthers.test(a, nexts)) continue;
+                boolean ok = true;
+                for (SegmentedObject bi : nexts) {
+                    List<SegmentedObject> pi = prev.get(bi);
+                    double[] pbi = linkMultiplicity(bi, false);
+                    if (pi.size() != 1 || gapLinked.contains(bi) || pbi == null || pbi[0] < minProbability || !within.test(pd.apply(a, bi)[1], tolerance) || isSplit.test(bi) || pointedForwardByOthers.test(bi, pi)) {ok = false; break;}
+                }
+                if (!ok) continue;
+                for (SegmentedObject bi : nexts) res.add(new bacmman.utils.UnaryPair<>(a, bi));
+            }
+        }
+        return res;
+    }
+
+    /** ordered pair of objects compared by identity (cache key) */
+    static final class UnaryKey {
+        final SegmentedObject a, b;
+        UnaryKey(SegmentedObject a, SegmentedObject b) {this.a = a; this.b = b;}
+        @Override public boolean equals(Object o) {return o instanceof UnaryKey && ((UnaryKey) o).a == a && ((UnaryKey) o).b == b;}
+        @Override public int hashCode() {return 31 * System.identityHashCode(a) + System.identityHashCode(b);}
+    }
+
+    /**
      * @return largest norm of the predicted backward displacement (gap 0) over the pixels of {@param o}
      */
     double maxDisplacement(SegmentedObject o) {
