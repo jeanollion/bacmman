@@ -418,7 +418,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
 
     /**
      * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the Prediction Cache (required)
-     * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border
+     * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border, forward and backward pointing distances of the curated link when it is single and the partner is segmented (NaN otherwise)
      */
     public List<double[]> linkMultiplicityCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
@@ -426,11 +426,11 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
         PredictionResults prediction = cache.load(parentTrack, null);
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
+        linking.maxDistance = 100;
         Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
-        List<double[]> res = new ArrayList<>();
+        Map<SegmentedObject, SegmentedObject> objectToGT = new LinkedHashMap<>(), gtToObject = new HashMap<>(); // gtToObject: largest object mostly inside the curated object
         for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
-            int f = e.getKey();
-            List<SegmentedObject> gt = groundTruth.get(f);
+            List<SegmentedObject> gt = groundTruth.get(e.getKey());
             if (gt == null) continue;
             for (SegmentedObject o : e.getValue()) {
                 SegmentedObject b = null;
@@ -440,17 +440,34 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
                     if (ov > bo) { bo = ov; b = g; }
                 }
                 if (b == null) continue;
-                double intensity = BasicMeasurements.getMeanValue(b.getRegion(), b.getParent().getRawImage(objectClassIdx));
-                BoundingBox bb = b.getBounds(), pb = b.getParent().getBounds();
-                if (!b.getRegion().isAbsoluteLandMark()) bb = new SimpleBoundingBox(bb).translate(pb);
-                int border = Math.min(Math.min(bb.xMin() - pb.xMin(), pb.xMax() - bb.xMax()), Math.min(bb.yMin() - pb.yMin(), pb.yMax() - bb.yMax()));
-                for (int dir = 0; dir <= 1; ++dir) {
-                    if (groundTruth.get(dir == 1 ? f + 1 : f - 1) == null) continue;
-                    double[] p = linking.linkMultiplicity(o, dir == 1);
-                    if (p == null) continue;
-                    long n = dir == 1 ? SegmentedObjectEditor.getNext(b).count() : SegmentedObjectEditor.getPrevious(b).count();
-                    res.add(new double[]{dir, p[0], p[1], p[2], n == 1 ? 0 : (n == 0 ? 2 : 1), intensity, border});
+                objectToGT.put(o, b);
+                SegmentedObject cur = gtToObject.get(b);
+                if (cur == null || cur.getRegion().size() < o.getRegion().size()) gtToObject.put(b, o);
+            }
+        }
+        List<double[]> res = new ArrayList<>();
+        for (Map.Entry<SegmentedObject, SegmentedObject> e : objectToGT.entrySet()) {
+            SegmentedObject o = e.getKey(), b = e.getValue();
+            int f = o.getFrame();
+            double intensity = BasicMeasurements.getMeanValue(b.getRegion(), b.getParent().getRawImage(objectClassIdx));
+            BoundingBox bb = b.getBounds(), pb = b.getParent().getBounds();
+            if (!b.getRegion().isAbsoluteLandMark()) bb = new SimpleBoundingBox(bb).translate(pb);
+            int border = Math.min(Math.min(bb.xMin() - pb.xMin(), pb.xMax() - bb.xMax()), Math.min(bb.yMin() - pb.yMin(), pb.yMax() - bb.yMax()));
+            for (int dir = 0; dir <= 1; ++dir) {
+                if (groundTruth.get(dir == 1 ? f + 1 : f - 1) == null) continue;
+                double[] p = linking.linkMultiplicity(o, dir == 1);
+                if (p == null) continue;
+                List<SegmentedObject> partners = (dir == 1 ? SegmentedObjectEditor.getNext(b) : SegmentedObjectEditor.getPrevious(b)).collect(Collectors.toList());
+                int n = partners.size();
+                double dFW = Double.NaN, dBW = Double.NaN; // pointing distances of the curated link (single links), NaN if the partner is not segmented
+                if (n == 1) {
+                    SegmentedObject o2 = gtToObject.get(partners.get(0));
+                    if (o2 != null) {
+                        double[] pd = dir == 1 ? linking.pointingDistances(o, o2) : linking.pointingDistances(o2, o);
+                        dFW = pd[0]; dBW = pd[1];
+                    }
                 }
+                res.add(new double[]{dir, p[0], p[1], p[2], n == 1 ? 0 : (n == 0 ? 2 : 1), intensity, border, dFW, dBW});
             }
         }
         return res;

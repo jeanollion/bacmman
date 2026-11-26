@@ -684,6 +684,9 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         SimpleTrackGraph<DefaultEdge> predGraph = SimpleTrackGraph.createUnweightedGraph()
             .populateGraph(matchGraph.prediction.get(frame - 1).stream(), false, true)
             .populateGraph(matchGraph.prediction.get(frame).stream(), true, false);
+        // links across gaps (other object outside frames frame-1 / frame) are not evaluated by the frame-to-frame link errors: their other object is not in the match graph
+        gtGraph.vertexSet().stream().filter(o -> o.getFrame() != frame - 1 && o.getFrame() != frame).collect(Collectors.toList()).forEach(gtGraph::removeVertex);
+        predGraph.vertexSet().stream().filter(o -> o.getFrame() != frame - 1 && o.getFrame() != frame).collect(Collectors.toList()).forEach(predGraph::removeVertex);
         ObjectGraph correctedMatchGraph = matchGraph.duplicate(frame-1, frame);
         ToDoubleBiFunction<SegmentedObject, SegmentedObject> getOverlap;
         switch (matchingMode.getSelectedEnum()) {

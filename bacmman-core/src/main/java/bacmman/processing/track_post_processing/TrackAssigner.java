@@ -146,8 +146,13 @@ public interface TrackAssigner {
         if (!ok) return null;
         Predicate<SegmentedObject> hasNoNext = so -> tmi.getAllNexts(tmi.graphObjectMapper.getGraphObject(so.getRegion())).isEmpty();
         Predicate<SegmentedObject> hasNoPrev = so -> tmi.getAllPrevious(tmi.graphObjectMapper.getGraphObject(so.getRegion())).isEmpty();
+        int iter = 0;
         while(map.get(prevFrame).stream().anyMatch(hasNoNext) || map.get(nextFrame).stream().anyMatch(hasNoPrev)) {
-            tmi.processSegments(dMax, 0, true, true);
+            // stop when segment linking fails (e.g. duplicate assignment) or does not converge: it would not change at the next iteration either (infinite loop otherwise); partial assignment
+            if (!tmi.processSegments(dMax, 0, true, true) || ++iter >= 10) {
+                logger.warn("assign: segment linking {} after {} iteration(s): partial assignment of {} -> {}", iter >= 10 ? "did not converge" : "failed", iter, map.get(prevFrame), map.get(nextFrame));
+                break;
+            }
             //logger.debug("assign SEG: {} -> {}", map.get(nextFrame), map.get(nextFrame).stream().map(o->tmi.getAllPrevious(tmi.graphObjectMapper.getGraphObject(o.getRegion())).stream().map(oo -> tmi.getSegmentedObject(map.get(prevFrame), oo)).collect(Collectors.toList())).collect(Collectors.toList()));
         }
         return tmi;

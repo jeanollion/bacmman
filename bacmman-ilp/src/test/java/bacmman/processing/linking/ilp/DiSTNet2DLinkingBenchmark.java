@@ -648,6 +648,19 @@ public class DiSTNet2DLinkingBenchmark {
             if (v < best) { best = v; bestT = T; }
         }
         log(String.format("CALIB %s: log-loss=%.4f; temperature T=%.2f (softmax(log p / T)): log-loss=%.4f", name, nll.applyAsDouble(1), bestT, best));
+        // curated single links predicted as no link: do the displacements agree with the curated link? (pointing distances, min of forward / backward)
+        List<Double> dMin = new ArrayList<>(), dFw = new ArrayList<>(), dBw = new ArrayList<>();
+        int notSeg = 0, tot = 0;
+        for (double[] r : rows) {
+            if (r[4] != 0 || !(r[3] > r[1] && r[3] > r[2])) continue;
+            ++tot;
+            if (r.length < 9 || Double.isNaN(r[7])) { ++notSeg; continue; }
+            dFw.add(r[7]); dBw.add(r[8]); dMin.add(Math.min(r[7], r[8]));
+        }
+        if (tot > 0) {
+            double tol = Double.parseDouble(System.getProperty("dn.lmTol", "10"));
+            log(String.format("CALIB %s: curated single links predicted null: %d (partner not segmented: %d); pointing distance of the curated link min(FW,BW): median=%.1f, <=%.0f px: %d, =0: %d; FW median=%.1f BW median=%.1f", name, tot, notSeg, median(dMin), tol, dMin.stream().filter(d -> d <= tol).count(), dMin.stream().filter(d -> d == 0).count(), median(dFw), median(dBw)));
+        }
     }
 
     static double quantile(List<Double> l, double q) {
@@ -824,8 +837,104 @@ public class DiSTNet2DLinkingBenchmark {
         return res;
     }
 
+    /** synthetic occlusion: a removed candidate and the curated objects before / at / after it */
+    static final class Occlusion {
+        final bacmman.data_structure.SegmentedObject gPrev, g, gNext;
+        Occlusion(bacmman.data_structure.SegmentedObject gPrev, bacmman.data_structure.SegmentedObject g, bacmman.data_structure.SegmentedObject gNext) { this.gPrev = gPrev; this.g = g; this.gNext = gNext; }
+    }
+
+    /** dn.occlusion: fraction of the eligible candidates removed before tracking (synthetic one-frame occlusions, see {@link #occluder}); 0: none */
+    static double occlusionFraction() {
+        return Double.parseDouble(System.getProperty("dn.occlusion", "0"));
+    }
+
+    static long mix(long h) { h ^= h >>> 33; h *= 0xff51afd7ed558ccdL; h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L; h ^= h >>> 33; return h; }
+
+    /**
+     * Candidate transform removing a deterministic pseudo-random subset of candidates (fraction {@link #occlusionFraction}, seed dn.occlusionSeed): eligible candidates mostly cover a curated object (more than half of the curated object or of the candidate) that has a single curated previous and a single curated next object, at more than dn.occlusionBorder (20) pixels from the parent border, not at the first or last frame, and whose curated previous / next objects are not removed: one-frame gaps that the linking must bridge. The removed objects are recorded in {@param record}
+     */
+    static java.util.function.Consumer<CuratedTracks.Track> occluder(int oc, double fraction, Map<CuratedTracks.Track, List<Occlusion>> record) {
+        long seed = Long.parseLong(System.getProperty("dn.occlusionSeed", "1"));
+        int borderMin = Integer.parseInt(System.getProperty("dn.occlusionBorder", "20"));
+        return t -> {
+            bacmman.processing.optimization.CuratedSample cs = t.sample(oc);
+            List<Occlusion> occ = new ArrayList<>();
+            Set<bacmman.data_structure.SegmentedObject> removedGT = new HashSet<>(), removedCand = Collections.newSetFromMap(new IdentityHashMap<>());
+            List<Integer> frames = new ArrayList<>(cs.groundTruth.keySet());
+            Collections.sort(frames);
+            for (int f : frames) {
+                List<bacmman.data_structure.SegmentedObject> cand = cs.result.getOrDefault(f, Collections.emptyList());
+                for (bacmman.data_structure.SegmentedObject g : cs.groundTruth.get(f)) {
+                    List<bacmman.data_structure.SegmentedObject> prev = bacmman.data_structure.SegmentedObjectEditor.getPrevious(g).collect(java.util.stream.Collectors.toList());
+                    List<bacmman.data_structure.SegmentedObject> next = bacmman.data_structure.SegmentedObjectEditor.getNext(g).collect(java.util.stream.Collectors.toList());
+                    if (prev.size() != 1 || next.size() != 1) continue;
+                    if (prev.get(0).getFrame() != f - 1 || next.get(0).getFrame() != f + 1) continue;
+                    if (removedGT.contains(prev.get(0))) continue;
+                    if (bacmman.data_structure.SegmentedObjectEditor.getNext(prev.get(0)).count() != 1 || bacmman.data_structure.SegmentedObjectEditor.getPrevious(next.get(0)).count() != 1) continue;
+                    bacmman.image.BoundingBox b = g.getBounds(), pb = g.getParent().getBounds();
+                    if (!g.getRegion().isAbsoluteLandMark()) b = new bacmman.image.SimpleBoundingBox(b).translate(pb);
+                    int border = Math.min(Math.min(b.xMin() - pb.xMin(), pb.xMax() - b.xMax()), Math.min(b.yMin() - pb.yMin(), pb.yMax() - b.yMax()));
+                    if (border <= borderMin) continue;
+                    bacmman.utils.geom.Point gc = g.getRegion().getGeomCenter(false);
+                    long h = mix(seed * 1000003L + t.position.hashCode() * 7919L + f * 104729L + (long) Math.round(gc.get(0)) * 31L + Math.round(gc.get(1)));
+                    if ((h >>> 11) / (double) (1L << 53) >= fraction) continue;
+                    bacmman.data_structure.SegmentedObject best = null;
+                    double bo = 0;
+                    for (bacmman.data_structure.SegmentedObject o : cand) {
+                        double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                        if (ov > bo) { bo = ov; best = o; }
+                    }
+                    if (best == null || (bo < 0.5 * g.getRegion().size() && bo < 0.5 * best.getRegion().size()) || removedCand.contains(best)) continue;
+                    removedCand.add(best);
+                    removedGT.add(g);
+                    occ.add(new Occlusion(prev.get(0), g, next.get(0)));
+                }
+            }
+            Map<bacmman.data_structure.SegmentedObject, List<bacmman.data_structure.Region>> snap = new HashMap<>();
+            for (bacmman.data_structure.SegmentedObject parent : t.parentTrack) snap.put(parent, parent.getChildren(oc).filter(o -> !removedCand.contains(o)).map(bacmman.data_structure.SegmentedObject::getRegion).collect(java.util.stream.Collectors.toList()));
+            bacmman.data_structure.ProcessingSteps.restore(snap, oc);
+            synchronized (record) { record.put(t, occ); }
+        };
+    }
+
+    /** result object mostly overlapping (more than half of it or of the curated object) the curated object {@param g}, null if none */
+    static bacmman.data_structure.SegmentedObject resultOf(bacmman.data_structure.SegmentedObject g, Map<Integer, List<bacmman.data_structure.SegmentedObject>> result) {
+        bacmman.data_structure.SegmentedObject best = null;
+        double bo = 0;
+        for (bacmman.data_structure.SegmentedObject o : result.getOrDefault(g.getFrame(), Collections.emptyList())) {
+            double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+            if (ov > bo) { bo = ov; best = o; }
+        }
+        if (best == null || (bo < 0.5 * g.getRegion().size() && bo < 0.5 * best.getRegion().size())) return null;
+        return best;
+    }
+
+    /** @return occlusions: total, both neighbors segmented, bridged (link from the object of the curated previous to the object of the curated next), previous object linked to another object instead, next object linked from another object instead */
+    static int[] occlusionStats(Map<CuratedTracks.Track, List<Occlusion>> record, int oc) {
+        int[] res = new int[5];
+        record.forEach((t, occ) -> {
+            Map<Integer, List<bacmman.data_structure.SegmentedObject>> result = t.result(oc);
+            for (Occlusion o : occ) {
+                res[0]++;
+                bacmman.data_structure.SegmentedObject rp = resultOf(o.gPrev, result), rn = resultOf(o.gNext, result);
+                if (rp == null || rn == null) continue;
+                res[1]++;
+                List<bacmman.data_structure.SegmentedObject> nexts = bacmman.data_structure.SegmentedObjectEditor.getNext(rp).collect(java.util.stream.Collectors.toList());
+                List<bacmman.data_structure.SegmentedObject> prevs = bacmman.data_structure.SegmentedObjectEditor.getPrevious(rn).collect(java.util.stream.Collectors.toList());
+                if (nexts.contains(rn) || prevs.contains(rp)) res[2]++;
+                else {
+                    if (!nexts.isEmpty()) res[3]++;
+                    if (!prevs.isEmpty()) res[4]++;
+                }
+            }
+        });
+        return res;
+    }
+
     static String evaluate(PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> tracks) {
         ProcessingOptimizer opt = new ProcessingOptimizer(p, oc, tracks);
+        Map<CuratedTracks.Track, List<Occlusion>> occlusions = new HashMap<>();
+        if (occlusionFraction() > 0) opt.setCandidateTransform(occluder(oc, occlusionFraction(), occlusions));
         // segmentation before tracking (regions copied: tracking may modify the objects)
         List<Map<Integer, List<bacmman.data_structure.Region>>> segmented = new ArrayList<>();
         for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
@@ -858,6 +967,12 @@ public class DiSTNet2DLinkingBenchmark {
             }
         }
         int[] sm = splitMergeCorrections(segmented, samples);
-        return String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3]);
+        String occ = "";
+        if (occlusionFraction() > 0) {
+            int[] os = occlusionStats(occlusions, oc);
+            occ = String.format(" | occlusions: %d, neighbors segmented: %d, bridged: %d, previous linked elsewhere: %d, next linked from elsewhere: %d", os[0], os[1], os[2], os[3], os[4]);
+        }
+        return occ.isEmpty() ? String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3])
+            : String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)%s",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3], occ);
     }
 }

@@ -382,6 +382,10 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject next : nexts) {
                 Track nextT = tracks.get(next.getTrackHead());
                 if (nextT != null) {
+                    if (nextT.getFirstFrame() <= t.getLastFrame()) { // e.g. link (across a gap) to an object in the middle of another track: cannot be represented, ignored
+                        logger.warn("Next track ignored: {} (last frame {}) -> {} of track {} (first frame {})", t.tail(), t.getLastFrame(), next, nextT.head(), nextT.getFirstFrame());
+                        continue;
+                    }
                     t.addNext(nextT);
                     nextT.addPrevious(t);
                 } else logger.debug("Next Track not found: {} -> {} ({})", t, next, next.getTrackHead());
@@ -391,6 +395,10 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject prev : prevs) {
                 Track prevT = tracks.get(prev.getTrackHead());
                 if (prevT != null) {
+                    if (prevT.getLastFrame() >= t.getFirstFrame()) { // e.g. link (across a gap) from an object in the middle of another track: cannot be represented, ignored
+                        logger.warn("Previous track ignored: {} of track {} (last frame {}) -> {} (first frame {})", prev, prevT.head(), prevT.getLastFrame(), t.head(), t.getFirstFrame());
+                        continue;
+                    }
                     t.addPrevious(prevT);
                     prevT.addNext(t);
                 } else logger.debug("Prev Track not found: {} -> {} ({})", t, prev, prev.getTrackHead());
