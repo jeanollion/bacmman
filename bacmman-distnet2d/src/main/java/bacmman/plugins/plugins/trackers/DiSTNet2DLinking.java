@@ -190,6 +190,17 @@ class DiSTNet2DLinking {
      * @return consistent links (earlier object, later object)
      */
     List<bacmman.utils.UnaryPair<SegmentedObject>> consistentLinks(Collection<bacmman.utils.UnaryPair<SegmentedObject>> greedyLinks, Map<Integer, List<SegmentedObject>> byFrame, double tolerance, double minProbability, boolean allowSplit, boolean allowMerge, double minSize) {
+        return consistentLinks(greedyLinks, byFrame, tolerance, minProbability, allowSplit, allowMerge, minSize, null);
+    }
+
+    /** reasons why a greedy link (by its earlier object) is not consistent, counted by {@link #consistentLinks} */
+    static final String[] INCONSISTENCY = {"gap", "split earlier", "no multiplicity", "multiplicity", "pointing", "pointed by others", "split later", "structure"};
+
+    /**
+     * @param rejected receives the number of earlier objects of greedy links rejected for each reason of {@link #INCONSISTENCY} (null: not counted)
+     */
+    List<bacmman.utils.UnaryPair<SegmentedObject>> consistentLinks(Collection<bacmman.utils.UnaryPair<SegmentedObject>> greedyLinks, Map<Integer, List<SegmentedObject>> byFrame, double tolerance, double minProbability, boolean allowSplit, boolean allowMerge, double minSize, int[] rejected) {
+        int[] rej = rejected != null ? rejected : new int[INCONSISTENCY.length];
         Map<SegmentedObject, List<SegmentedObject>> next = new HashMap<>(), prev = new HashMap<>();
         Set<SegmentedObject> gapLinked = new HashSet<>(); // objects with a link across a gap: side ambiguous for the solver
         for (bacmman.utils.UnaryPair<SegmentedObject> l : greedyLinks) {
@@ -224,18 +235,22 @@ class DiSTNet2DLinking {
         for (Map.Entry<SegmentedObject, List<SegmentedObject>> e : next.entrySet()) {
             SegmentedObject a = e.getKey();
             List<SegmentedObject> nexts = e.getValue();
-            if (gapLinked.contains(a) || isSplit.test(a)) continue;
+            if (gapLinked.contains(a)) {rej[0]++; continue;}
+            if (isSplit.test(a)) {rej[1]++; continue;}
             double[] pa = linkMultiplicity(a, true);
-            if (pa == null) continue;
+            if (pa == null) {rej[2]++; continue;}
             if (nexts.size() == 1) {
                 SegmentedObject b = nexts.get(0);
                 List<SegmentedObject> prevs = prev.get(b);
                 if (prevs.size() == 1) { // continuation
                     double[] pb = linkMultiplicity(b, false);
-                    if (pb == null || gapLinked.contains(b) || pa[0] < minProbability || pb[0] < minProbability) continue;
+                    if (pb == null) {rej[2]++; continue;}
+                    if (gapLinked.contains(b)) {rej[0]++; continue;}
+                    if (pa[0] < minProbability || pb[0] < minProbability) {rej[3]++; continue;}
                     double[] d = pd.apply(a, b);
-                    if (!within.test(d[0], tolerance) || !within.test(d[1], tolerance)) continue;
-                    if (pointedForwardByOthers.test(b, prevs) || pointedBackwardByOthers.test(a, nexts) || isSplit.test(b)) continue;
+                    if (!within.test(d[0], tolerance) || !within.test(d[1], tolerance)) {rej[4]++; continue;}
+                    if (pointedForwardByOthers.test(b, prevs) || pointedBackwardByOthers.test(a, nexts)) {rej[5]++; continue;}
+                    if (isSplit.test(b)) {rej[6]++; continue;}
                     res.add(new bacmman.utils.UnaryPair<>(a, b));
                 } else if (prevs.size() == 2 && allowMerge) { // merge: decided from the merged object
                     if (gapLinked.contains(b) || isSplit.test(b)) continue;
@@ -258,7 +273,7 @@ class DiSTNet2DLinking {
                     double[] pbi = linkMultiplicity(bi, false);
                     if (pi.size() != 1 || gapLinked.contains(bi) || pbi == null || pbi[0] < minProbability || !within.test(pd.apply(a, bi)[1], tolerance) || isSplit.test(bi) || pointedForwardByOthers.test(bi, pi)) {ok = false; break;}
                 }
-                if (!ok) continue;
+                if (!ok) {rej[7]++; continue;}
                 for (SegmentedObject bi : nexts) res.add(new bacmman.utils.UnaryPair<>(a, bi));
             }
         }

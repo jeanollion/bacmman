@@ -615,12 +615,15 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         List<UnaryPair<SegmentedObject>> pinned = Collections.emptyList();
         Set<SegmentedObject> pinnedObjects = new HashSet<>();
         if (greedyLinks != null) {
-            pinned = linking.consistentLinks(greedyLinks, SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx), linkDistanceTolerance.getIntValue(), consistencyProbability.getDoubleValue(), problem.allowSplit(), problem.allowMerge(), Math.max(minObjectSize.getDoubleValue(), 1));
+            int[] rejected = new int[DiSTNet2DLinking.INCONSISTENCY.length];
+            pinned = linking.consistentLinks(greedyLinks, SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx), linkDistanceTolerance.getIntValue(), consistencyProbability.getDoubleValue(), problem.allowSplit(), problem.allowMerge(), Math.max(minObjectSize.getDoubleValue(), 1), rejected);
             for (UnaryPair<SegmentedObject> l : pinned) {
                 pinnedObjects.add(l.key);
                 pinnedObjects.add(l.value);
             }
-            logger.info("DiSTNet2D greedy consistent links: {} pinned / {} greedy links", pinned.size(), greedyLinks.size());
+            StringBuilder why = new StringBuilder();
+            for (int i = 0; i < rejected.length; ++i) if (rejected[i] > 0) why.append(" ").append(DiSTNet2DLinking.INCONSISTENCY[i]).append("=").append(rejected[i]);
+            logger.info("DiSTNet2D greedy consistent links: {} pinned / {} greedy links; rejected (earlier objects):{}", pinned.size(), greedyLinks.size(), why);
         }
         for (UnaryPair<SegmentedObject> l : pinned) problem.addPinnedLink(l.key, l.value, true);
         Linker.LinkingResult<SegmentedObject> res = linker.link(problem);

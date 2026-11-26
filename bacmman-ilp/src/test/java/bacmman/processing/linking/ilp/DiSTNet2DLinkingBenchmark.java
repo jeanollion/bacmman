@@ -360,7 +360,10 @@ public class DiSTNet2DLinkingBenchmark {
             PluginParameter<ProcessingPipeline> pp = tunedBase != null ? tunedPipelines.get(tunedBase).duplicate() : (ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate());
             if (tunedBase == null) {
                 if (noSelection) setChoice(pp, "Object Selection", "NONE");
-                if (ilp && flags.contains("K")) setBool(pp, "Greedy Consistent Links", true); // consistent greedy links pinned, the ILP decides the rest
+                if (ilp && flags.contains("K")) { // consistent greedy links pinned, the ILP decides the rest
+                    setBool(pp, "Greedy Consistent Links", true);
+                    if (System.getProperty("dn.consistency") != null) set(pp, "Consistency Probability", Double.parseDouble(System.getProperty("dn.consistency")));
+                }
                 if (alternatives) {
                     setBool(pp, "Segmentation Alternatives", true);
                     applyOverrides(pp, System.getProperty("dn.alt.set", ""));
@@ -562,7 +565,10 @@ public class DiSTNet2DLinkingBenchmark {
         if (withPP) flags = flags.substring(0, flags.length() - 2);
         PluginParameter<ProcessingPipeline> pp = ilp ? withILP(pipeline.duplicate()) : pipeline.duplicate();
         if (ilp && flags.contains("N")) setChoice(pp, "Object Selection", "NONE");
-        if (ilp && flags.contains("K")) setBool(pp, "Greedy Consistent Links", true);
+        if (ilp && flags.contains("K")) {
+            setBool(pp, "Greedy Consistent Links", true);
+            if (System.getProperty("dn.consistency") != null) set(pp, "Consistency Probability", Double.parseDouble(System.getProperty("dn.consistency")));
+        }
         if (ilp && flags.contains("A")) {
             setBool(pp, "Segmentation Alternatives", true);
             applyOverrides(pp, System.getProperty("dn.alt.set", ""));
