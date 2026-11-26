@@ -451,6 +451,9 @@ public class DiSTNet2DLinkingBenchmark {
         Map<String, double[]> stats = new LinkedHashMap<>();
         for (String g : groups) stats.put(g, new double[13]);
         List<Double> sizeMatched = new ArrayList<>(), sizeMissed = new ArrayList<>();
+        List<Double> partialRatio = new ArrayList<>(), partialInside = new ArrayList<>(), partialOffset = new ArrayList<>(); // missed with an overlapping candidate: candidate size / curated size, fraction of the candidate inside, center distance
+        int[] partialMultiGT = new int[1], partialMatchedOther = new int[1];
+        Map<String, List<Double>> intensities = new TreeMap<>(); // mean intensity of the curated objects (channel of the object class) per group
         List<String> details = new ArrayList<>();
         for (bacmman.processing.optimization.CuratedSample cs : opt.candidateSamples(tracks)) {
             for (Map.Entry<Integer, List<bacmman.data_structure.SegmentedObject>> e : cs.groundTruth.entrySet()) {
@@ -469,7 +472,12 @@ public class DiSTNet2DLinkingBenchmark {
                     gtVox.add(vs);
                     for (bacmman.data_structure.Voxel v : vs) gtLabel.put(key(v.x, v.y), i);
                 }
-                for (int i = 0; i < res.size(); ++i) for (bacmman.data_structure.Voxel v : absoluteVoxels(res.get(i), false)) resLabel.put(key(v.x, v.y), i);
+                List<Set<bacmman.data_structure.Voxel>> resVox = new ArrayList<>();
+                for (int i = 0; i < res.size(); ++i) {
+                    Set<bacmman.data_structure.Voxel> vs = absoluteVoxels(res.get(i), false);
+                    resVox.add(vs);
+                    for (bacmman.data_structure.Voxel v : vs) resLabel.put(key(v.x, v.y), i);
+                }
                 // contacts between curated objects, clusters (union-find)
                 int[] uf = new int[gt.size()];
                 for (int i = 0; i < uf.length; ++i) uf[i] = i;
@@ -502,6 +510,8 @@ public class DiSTNet2DLinkingBenchmark {
                     int cl = clusterSize.get(find.applyAsInt(i));
                     s[6 + (cl == 1 ? 0 : cl == 2 ? 1 : cl <= 4 ? 2 : 3)]++;
                     (miss ? sizeMissed : sizeMatched).add((double) gtVox.get(i).size());
+                    double intensity = bacmman.measurement.BasicMeasurements.getMeanValue(g.getRegion(), g.getParent().getRawImage(g.getStructureIdx()));
+                    intensities.computeIfAbsent(miss ? "missed" : "matched", k -> new ArrayList<>()).add(intensity);
                     if (!miss) continue;
                     Map<Integer, Integer> ov = new HashMap<>();
                     for (bacmman.data_structure.Voxel v : gtVox.get(i)) {
@@ -515,11 +525,29 @@ public class DiSTNet2DLinkingBenchmark {
                     if (frac < 0.1) { s[10]++; state = "none"; }
                     else if (frac >= 0.5 && rMatches.getOrDefault(res.get(best), 0) > 0) { s[12]++; state = "absorbed"; }
                     else { s[11]++; state = "partial"; }
-                    details.add(String.format("MISSED %s f=%d center=%s size=%d border=%d contacts=%d cluster=%d overlap=%.2f %s", g.getPositionName(), g.getFrame(), g.getRegion().getGeomCenter(false), gtVox.get(i).size(), border, nc, cl, frac, state));
+                    intensities.computeIfAbsent("missed " + state, k -> new ArrayList<>()).add(intensity);
+                    String cand = "";
+                    if (best >= 0) { // best overlapping candidate: size, fraction inside the curated object, number of curated objects it overlaps (>=10% of its pixels), center offset (candidate - curated)
+                        Set<bacmman.data_structure.Voxel> rv = resVox.get(best);
+                        Map<Integer, Integer> rov = new HashMap<>();
+                        for (bacmman.data_structure.Voxel v : rv) { Integer j = gtLabel.get(key(v.x, v.y)); if (j != null) rov.merge(j, 1, Integer::sum); }
+                        long nOv = rov.values().stream().filter(c -> c >= 0.1 * rv.size()).count();
+                        double[] cg = centroid(gtVox.get(i)), cr = centroid(rv);
+                        partialRatio.add(rv.size() / (double) gtVox.get(i).size());
+                        partialInside.add(bestOv / (double) rv.size());
+                        partialOffset.add(Math.hypot(cr[0] - cg[0], cr[1] - cg[1]));
+                        if (nOv > 1) partialMultiGT[0]++;
+                        if (rMatches.getOrDefault(res.get(best), 0) > 0) partialMatchedOther[0]++;
+                        cand = String.format(" cand: size=%d inside=%.2f curatedOverlapped=%d offset=(%.1f,%.1f) matchedOther=%b", rv.size(), bestOv / (double) rv.size(), nOv, cr[0] - cg[0], cr[1] - cg[1], rMatches.getOrDefault(res.get(best), 0) > 0);
+                    }
+                    details.add(String.format("MISSED %s f=%d center=%s size=%d border=%d contacts=%d cluster=%d overlap=%.2f %s%s", g.getPositionName(), g.getFrame(), g.getRegion().getGeomCenter(false), gtVox.get(i).size(), border, nc, cl, frac, state, cand));
                 }
             }
         }
         if (Boolean.parseBoolean(System.getProperty("dn.missed.details", "true"))) details.forEach(DiSTNet2DLinkingBenchmark::log);
+        log(String.format("MISSED with an overlapping candidate: n=%d candidate size / curated size: median=%.2f q25=%.2f q75=%.2f; fraction of the candidate inside: median=%.2f; center distance: median=%.1f px; candidates overlapping several curated objects: %d; candidates matched by another curated object: %d",
+                partialRatio.size(), median(partialRatio), quantile(partialRatio, 0.25), quantile(partialRatio, 0.75), median(partialInside), median(partialOffset), partialMultiGT[0], partialMatchedOther[0]));
+        intensities.forEach((g, l) -> log(String.format("MISSED intensity %s: n=%d mean intensity of the curated objects: q10=%.1f q25=%.1f median=%.1f q75=%.1f", g, l.size(), quantile(l, 0.1), quantile(l, 0.25), median(l), quantile(l, 0.75))));
         for (String g : groups) {
             double[] s = stats.get(g);
             double n = Math.max(1, s[0]);
@@ -535,6 +563,19 @@ public class DiSTNet2DLinkingBenchmark {
         List<Double> c = new ArrayList<>(l);
         Collections.sort(c);
         return c.get(c.size() / 2);
+    }
+
+    static double quantile(List<Double> l, double q) {
+        if (l.isEmpty()) return Double.NaN;
+        List<Double> c = new ArrayList<>(l);
+        Collections.sort(c);
+        return c.get(Math.min(c.size() - 1, (int) (q * c.size())));
+    }
+
+    static double[] centroid(Collection<bacmman.data_structure.Voxel> vox) {
+        double x = 0, y = 0;
+        for (bacmman.data_structure.Voxel v : vox) { x += v.x; y += v.y; }
+        return new double[]{x / Math.max(1, vox.size()), y / Math.max(1, vox.size())};
     }
 
     static void calibrateLinks(String v,ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
