@@ -31,7 +31,7 @@ import java.util.*;
 public class ProcessingOptimizationBenchmark {
 
     static Parameter findByName(Parameter root, String name) {
-        if (root.getName().equals(name)) return root;
+        if (name.equals(root.getName())) return root; // some list children have no name
         if (root instanceof ContainerParameter) {
             for (Object c : ((ContainerParameter<?, ?>) root).getChildren()) {
                 Parameter r = findByName((Parameter) c, name);

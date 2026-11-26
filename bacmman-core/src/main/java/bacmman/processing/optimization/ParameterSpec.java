@@ -142,7 +142,7 @@ public class ParameterSpec {
      * @return first numerical parameter of the tree named {@param name} (depth-first), or null
      */
     public static NumberParameter<?> find(Parameter root, String name) {
-        if (root instanceof NumberParameter && root.getName().equals(name)) return (NumberParameter<?>) root;
+        if (root instanceof NumberParameter && name.equals(root.getName())) return (NumberParameter<?>) root;
         if (root instanceof bacmman.configuration.parameters.ContainerParameter) {
             for (Object c : ((bacmman.configuration.parameters.ContainerParameter<?, ?>) root).getChildren()) {
                 NumberParameter<?> r = find((Parameter) c, name);

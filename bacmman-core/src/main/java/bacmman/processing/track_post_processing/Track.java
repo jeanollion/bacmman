@@ -304,6 +304,20 @@ public class Track implements Comparable<Track> {
         return new ArrayList<>(res);
     }
 
+    /**
+     * Whether the link {@param prev} -> {@param next} can be represented by tracks (otherwise it is ignored with a warning), e.g. links across gaps: next must start after prev ends, the next tracks of prev must start at the same frame and the previous tracks of next must end at the same frame
+     */
+    static boolean canLink(Track prev, Track next) {
+        if (prev.getNext().contains(next)) return true;
+        String reason = null;
+        if (next.getFirstFrame() <= prev.getLastFrame()) reason = "next track does not start after the previous track"; // e.g. link (across a gap) to an object in the middle of another track
+        else if (!prev.getNext().isEmpty() && prev.getNext().get(0).getFirstFrame() != next.getFirstFrame()) reason = "next tracks start at different frames"; // e.g. division with a daughter across a gap
+        else if (!next.getPrevious().isEmpty() && next.getPrevious().get(0).getLastFrame() != prev.getLastFrame()) reason = "previous tracks end at different frames"; // e.g. merge across a gap
+        if (reason == null) return true;
+        logger.warn("Track link ignored ({}): {} (frames [{}; {}]) -> {} (frames [{}; {}])", reason, prev.head(), prev.getFirstFrame(), prev.getLastFrame(), next.head(), next.getFirstFrame(), next.getLastFrame());
+        return false;
+    }
+
     public static Map<SegmentedObject, Track> getTracks(List<SegmentedObject> parent, int segmentedObjectClass, Collection<UnaryPair<SegmentedObject>> additionalLinks, boolean allowTrackheadsOutsideParentTrack) {
         Map<SegmentedObject, List<UnaryPair<SegmentedObject>>> additionalNexts = additionalLinks.stream().collect(Collectors.groupingBy(p->p.key));
         Map<SegmentedObject, List<UnaryPair<SegmentedObject>>> additionalPrevs = additionalLinks.stream().collect(Collectors.groupingBy(p->p.value));
@@ -382,10 +396,7 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject next : nexts) {
                 Track nextT = tracks.get(next.getTrackHead());
                 if (nextT != null) {
-                    if (nextT.getFirstFrame() <= t.getLastFrame()) { // e.g. link (across a gap) to an object in the middle of another track: cannot be represented, ignored
-                        logger.warn("Next track ignored: {} (last frame {}) -> {} of track {} (first frame {})", t.tail(), t.getLastFrame(), next, nextT.head(), nextT.getFirstFrame());
-                        continue;
-                    }
+                    if (!canLink(t, nextT)) continue;
                     t.addNext(nextT);
                     nextT.addPrevious(t);
                 } else logger.debug("Next Track not found: {} -> {} ({})", t, next, next.getTrackHead());
@@ -395,10 +406,7 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject prev : prevs) {
                 Track prevT = tracks.get(prev.getTrackHead());
                 if (prevT != null) {
-                    if (prevT.getLastFrame() >= t.getFirstFrame()) { // e.g. link (across a gap) from an object in the middle of another track: cannot be represented, ignored
-                        logger.warn("Previous track ignored: {} of track {} (last frame {}) -> {} (first frame {})", prev, prevT.head(), prevT.getLastFrame(), t.head(), t.getFirstFrame());
-                        continue;
-                    }
+                    if (!canLink(prevT, t)) continue;
                     t.addPrevious(prevT);
                     prevT.addNext(t);
                 } else logger.debug("Prev Track not found: {} -> {} ({})", t, prev, prev.getTrackHead());
@@ -543,7 +551,7 @@ public class Track implements Comparable<Track> {
                     SegmentedObject fragment = fragmentT.getObject(f);
                     Map<Region, Integer> contactSize = new HashMapGetCreate.HashMapGetCreateRedirectedSync<>(r -> fragment.getRegion().contactSurface(r));
                     Track mostInContact = currentTracks.stream().filter(t -> !fragments.contains(t))
-                            .filter(t -> t.getFirstFrame()<=f && t.getLastFrame()>=f)
+                            .filter(t -> t.getFirstFrame()<=f && t.getLastFrame()>=f && t.getObject(f) != null) // no object at f if the track has a gap there
                             .sorted(Comparator.comparingInt(t -> -contactSize.get(t.getObject(f).getRegion()))).findFirst().orElse(null);
                     if (mostInContact != null && contactSize.get(mostInContact.getObject(f).getRegion())>0) {
                         SegmentedObject o1 = mostInContact.getObject(f);
