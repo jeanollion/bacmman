@@ -85,7 +85,7 @@ public class DiSTNet2DLinkingBenchmark {
         double scale = Math.max(1, tol);
         set(pp, "Distance Scale", scale);
         set(pp, "Max. Distance", tol / scale);
-        set(pp, "Maximum Frame Gap", 0);
+        set(pp, "Maximum Frame Gap", ParameterSpec.find(pp, "Gap Closing").getDoubleValue()); // gaps predicted by DiSTNet2D
         set(pp, "Max. Gap Distance", tol / scale);
         set(pp, "Distance Cost", 1);
         setChoice(pp, "Object Selection", "QUALITY"); // N flag: NONE
