@@ -1950,7 +1950,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
                     if (s2 == null) { // if normal linking fails, use tolerance linking
                         s2 = getTarget(tCenter, sourceSingle.stream(), linkDistTolerance, contour).filter(s::equals).findFirst().orElse(null);
                     }
-                    if (s2!=null) return t2;
+                    if (s.equals(s2)) return t2; // t2 points back to s (a candidate that points into another source object is not linked to s)
                 }
             }
             return null;
