@@ -421,6 +421,57 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
      * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the Prediction Cache (required)
      * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border, forward and backward pointing distances of the curated link when it is single and the partner is segmented (NaN otherwise)
      */
+    /**
+     * Curated single links (a -> b at successive frames, a has a single next and b a single previous) whose objects are segmented (largest current object mostly inside each curated object) and for which the predicted link multiplicity is inconsistent: "no link" is the most probable class forward for a or backward for b. Predictions are read from the Prediction Cache (required)
+     * @return rows: curated a, curated b, Boolean null forward, Boolean null backward, Double forward pointing distance, Double backward pointing distance, Integer distance of a to the parent border
+     */
+    public List<Object[]> nullPredictedCuratedLinks(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
+        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
+        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        PredictionResults prediction = cache.load(parentTrack, null);
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
+        linking.maxDistance = 100;
+        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
+        Map<SegmentedObject, SegmentedObject> gtToObject = new HashMap<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
+            List<SegmentedObject> gt = groundTruth.get(e.getKey());
+            if (gt == null) continue;
+            for (SegmentedObject o : e.getValue()) {
+                SegmentedObject b = null;
+                double bo = 0.5 * o.getRegion().size();
+                for (SegmentedObject g : gt) {
+                    double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                    if (ov > bo) { bo = ov; b = g; }
+                }
+                if (b == null) continue;
+                SegmentedObject cur = gtToObject.get(b);
+                if (cur == null || cur.getRegion().size() < o.getRegion().size()) gtToObject.put(b, o);
+            }
+        }
+        java.util.function.Predicate<double[]> isNull = p -> p != null && p[2] > p[0] && p[2] > p[1];
+        List<Object[]> res = new ArrayList<>();
+        for (Map.Entry<Integer, List<SegmentedObject>> e : groundTruth.entrySet()) {
+            if (groundTruth.get(e.getKey() + 1) == null) continue;
+            for (SegmentedObject a : e.getValue()) {
+                List<SegmentedObject> next = SegmentedObjectEditor.getNext(a).collect(Collectors.toList());
+                if (next.size() != 1 || next.get(0).getFrame() != a.getFrame() + 1) continue;
+                SegmentedObject b = next.get(0);
+                if (SegmentedObjectEditor.getPrevious(b).count() != 1) continue;
+                SegmentedObject oa = gtToObject.get(a), ob = gtToObject.get(b);
+                if (oa == null || ob == null) continue;
+                boolean nFW = isNull.test(linking.linkMultiplicity(oa, true)), nBW = isNull.test(linking.linkMultiplicity(ob, false));
+                if (!nFW && !nBW) continue;
+                double[] pd = linking.pointingDistances(oa, ob);
+                BoundingBox bb = a.getBounds(), pb = a.getParent().getBounds();
+                if (!a.getRegion().isAbsoluteLandMark()) bb = new SimpleBoundingBox(bb).translate(pb);
+                int border = Math.min(Math.min(bb.xMin() - pb.xMin(), pb.xMax() - bb.xMax()), Math.min(bb.yMin() - pb.yMin(), pb.yMax() - bb.yMax()));
+                res.add(new Object[]{a, b, nFW, nBW, pd[0], pd[1], border});
+            }
+        }
+        return res;
+    }
+
     public List<double[]> linkMultiplicityCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);

@@ -240,6 +240,15 @@ public class DiSTNet2DLinkingBenchmark {
         log(String.format("predictions + segmentation of all tracks: %ds", (System.currentTimeMillis() - t0) / 1000));
         if (occlusionFraction() > 0 && Boolean.getBoolean("dn.occlusionImage")) log("image occlusions: frames modified by the pre-filter: " + bacmman.plugins.plugins.track_pre_filters.SyntheticOcclusion.APPLIED.get());
 
+        // curated links whose predicted link multiplicity says "no link" (forward or backward) while both objects are segmented (dn.nullLinks)
+        if (Boolean.getBoolean("dn.nullLinks")) {
+            NULL_LINKS.clear();
+            ProcessingOptimizer o = new ProcessingOptimizer(pipeline, processedOC, all);
+            List<bacmman.processing.optimization.CuratedSample> samples = o.candidateSamples(all);
+            bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pipeline.instantiatePlugin()).getTracker();
+            for (int i = 0; i < all.size(); ++i) NULL_LINKS.addAll(dn.nullPredictedCuratedLinks(processedOC, all.get(i).parentTrack, samples.get(i).groundTruth));
+            log("curated links predicted as no link (both objects segmented): " + NULL_LINKS.size());
+        }
         Map<String, String> summary = new LinkedHashMap<>();
         Map<String, PluginParameter<ProcessingPipeline>> tunedPipelines = new HashMap<>();
         for (String v : variants) {
@@ -867,6 +876,35 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     static final List<Occlusion> IMAGE_OCCLUSIONS = Collections.synchronizedList(new ArrayList<>());
+    static final List<Object[]> NULL_LINKS = Collections.synchronizedList(new ArrayList<>()); // see DiSTNet2D#nullPredictedCuratedLinks
+
+    /**
+     * @return curated links predicted as no link (see {@link #NULL_LINKS}) of {@param tracks} whose objects are in the result: [all, linked], [displacements consistent (both pointing distances within dn.lmTol, default 10), linked], [near the edge (<= 20 px), linked], [away from the edge, linked]
+     */
+    static int[][] nullLinkStats(List<CuratedTracks.Track> tracks, int oc) {
+        double tol = Double.parseDouble(System.getProperty("dn.lmTol", "10"));
+        int[][] res = new int[4][2];
+        for (CuratedTracks.Track t : tracks) {
+            Map<Integer, List<bacmman.data_structure.SegmentedObject>> gt = t.sample(oc).groundTruth, result = t.result(oc);
+            synchronized (NULL_LINKS) {
+                for (Object[] r : NULL_LINKS) {
+                    bacmman.data_structure.SegmentedObject a = (bacmman.data_structure.SegmentedObject) r[0], b = (bacmman.data_structure.SegmentedObject) r[1];
+                    if (gt.get(a.getFrame()) == null || !gt.get(a.getFrame()).contains(a) || gt.get(b.getFrame()) == null || !gt.get(b.getFrame()).contains(b)) continue;
+                    bacmman.data_structure.SegmentedObject ra = resultOf(a, result), rb = resultOf(b, result);
+                    if (ra == null || rb == null) continue;
+                    boolean linked = bacmman.data_structure.SegmentedObjectEditor.getNext(ra).anyMatch(rb::equals) || bacmman.data_structure.SegmentedObjectEditor.getPrevious(rb).anyMatch(ra::equals);
+                    double dFW = (Double) r[4], dBW = (Double) r[5];
+                    boolean consistent = !Double.isNaN(dFW) && !Double.isNaN(dBW) && dFW <= tol && dBW <= tol;
+                    boolean edge = (Integer) r[6] <= 20;
+                    int l = linked ? 1 : 0;
+                    res[0][0]++; res[0][1] += l;
+                    if (consistent) { res[1][0]++; res[1][1] += l; }
+                    if (edge) { res[2][0]++; res[2][1] += l; } else { res[3][0]++; res[3][1] += l; }
+                }
+            }
+        }
+        return res;
+    }
 
     /** curated objects with a single curated previous and next object at adjacent frames (whose previous / next have no other link), at more than dn.occlusionBorder pixels from the parent border, selected with a deterministic pseudo-random hash (fraction {@param fraction}, seed dn.occlusionSeed), not adjacent to another selected object */
     static List<Occlusion> selectOcclusions(String position, Map<Integer, List<bacmman.data_structure.SegmentedObject>> groundTruth, double fraction) {
@@ -1031,9 +1069,13 @@ public class DiSTNet2DLinkingBenchmark {
         }
         int[] sm = splitMergeCorrections(segmented, samples);
         String occ = "";
+        if (!NULL_LINKS.isEmpty()) {
+            int[][] ns = nullLinkStats(tracks, oc);
+            occ += String.format(" | curated links predicted as no link: linked %d/%d (displacements consistent: %d/%d, near the edge: %d/%d, away from the edge: %d/%d)", ns[0][1], ns[0][0], ns[1][1], ns[1][0], ns[2][1], ns[2][0], ns[3][1], ns[3][0]);
+        }
         if (occlusionFraction() > 0) {
             int[] os = occlusionStats(occlusions, oc);
-            occ = String.format(" | occlusions: %d (still segmented: %d), neighbors segmented: %d, bridged: %d, previous linked elsewhere: %d, next linked from elsewhere: %d", os[0], os[5], os[1], os[2], os[3], os[4]);
+            occ += String.format(" | occlusions: %d (still segmented: %d), neighbors segmented: %d, bridged: %d, previous linked elsewhere: %d, next linked from elsewhere: %d", os[0], os[5], os[1], os[2], os[3], os[4]);
         }
         return occ.isEmpty() ? String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3])
             : String.format("tracking time %.1fs | AOGM: %s | STM: %s |%s merges by tracking: %d correct / %d (over-segmented curated nuclei: %d) splits by tracking: %d correct / %d (under-segmented objects: %d) | divisions: curated %d, result %d, matched %d (±1 frame: %d)%s",time / 1000., aogm, stm, stmEdge == null ? "" : String.format(" STM edge contact < %s feret%s: %s |", edgeContactThreshold(), maxIntensity() > 0 ? ", mean intensity < " + maxIntensity() : "", stmEdge), sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], div[0], div[1], div[2], div[3], occ);
