@@ -1,5 +1,7 @@
 # DiSTNet2D: greedy vs ILP, gap closing (night of 2026-11-26/27)
 
+**Correction (2026-11-27):** in the benchmark of that night, variant flags were parsed letter by letter and `L` meant *Calibrated Link Evidence*: the variants named ILPNML, ILPANML and ILPANMLK had it enabled (and "ILPANMLL" was the same variant as ILPANML). So the differences attributed below to merges (`M`: ILPN vs ILPNML, ILPANK vs ILPANMLK) are differences of merges + calibrated link evidence, and the comparison "calibrated link evidence: no gain" compared a variant with itself. Re-run without calibrated link evidence (new parameters): merges change almost nothing (STM without edges 16 vs 15); the calibrated link evidence is what links the curated links predicted as no link (44 / 44 vs 38 / 44), with the same STM.
+
 Dataset `CuratedNuclei_ILP` (positions #1 and #2, train/test split by frames), model `dn_nuc_spy650_lmp05f0_nonorm_lm-relu32_initw` (re-exported with gaps 0..3), config saved with Coverage Factor 3, EDM Threshold 0, Min Max EDM Threshold 1, Min Object Size 20. All numbers are on the test half; dead (hyper-fluorescent, mean intensity >= 5000) nuclei are excluded from the evaluation. "edges excluded": STM without objects whose edge contact is >= 25 % of their Feret diameter. Run noise is about ±4 STM errors.
 
 Variant names: G greedy (+ post-processing), G0 greedy without post-processing, ILP… global linking with: N no object selection, A segmentation alternatives, M merges allowed, K greedy-first (consistent greedy links pinned).
@@ -20,9 +22,9 @@ Tests: TrackPostProcessingTest, TrackGraphComparisonTest, ILPLinkerTest, Distanc
 
 `-Ddn.occlusion=0.03 -Ddn.occlusionImage=true`: 3 % of the eligible curated nuclei (single previous and next at adjacent frames, > 20 px from the edges, not adjacent to another occluded nucleus) are erased from the input images (painted with the 20 % quantile of the image, test-only track pre-filter `SyntheticOcclusion`) before prediction: the network does not see them, as in a real occlusion. 141 occlusions in the test half, none segmented. "Bridged": the object of the curated previous nucleus is linked to the object of the curated next nucleus. (Without `occlusionImage`, only the segmented object is removed and the network still sees the nucleus: greedy 134/140, ILP 139/140 at gap 1.)
 
-## Option: Gap Closing Before Inconsistent Links (greedy, default off)
+## Option: Gap Closing Before Inconsistent Links (greedy; removed afterwards, see docs/distnet2d-tracking.md)
 
-Consistent links between successive frames, then gap closing, then the remaining links among the objects that are still unlinked. On occlusions it bridges a few more gaps (105 → 111 with the tolerance fix) with fewer false links, but on the real data it misses more links between successive frames (gap 3, edges excluded: 19 → 22). Kept off by default.
+Consistent links between successive frames, then gap closing, then the remaining links among the objects that are still unlinked. On occlusions it bridges a few more gaps (105 → 111 with the tolerance fix) with fewer false links, but on the real data it misses more links between successive frames (gap 3, edges excluded: 19 → 22). Removed.
 
 ## ILP gap parameters (occlusions, gap 3)
 

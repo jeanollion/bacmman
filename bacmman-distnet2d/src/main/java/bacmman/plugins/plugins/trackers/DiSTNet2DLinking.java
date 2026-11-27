@@ -353,45 +353,6 @@ class DiSTNet2DLinking {
         return res;
     }
 
-    /** calibrated link evidence (see {@link #linkFeatures}): coefficients then intercept; null: not used */
-    double[] linkCoefficients;
-    double linkWeight = 1;
-
-    static double logit(double p) {
-        if (Double.isNaN(p)) return 0;
-        p = Math.min(1 - 1e-3, Math.max(1e-3, p));
-        return Math.log(p / (1 - p));
-    }
-
-    /**
-     * Features of a candidate link from {@param source} to a later {@param target}: smallest pointing distance (forward / backward, pixels, see {@link #pointingDistance}), logit of the predicted probability of a single forward link of the source and of a single backward link of the target (at the frame difference of the link)
-     */
-    double[] linkFeatures(SegmentedObject source, SegmentedObject target) {
-        int gap = target.getFrame() - source.getFrame() - 1;
-        double[] ds = displacement(source), dt = displacement(target);
-        Offset transFW = target.getParent().getBounds().duplicate().translate(source.getParent().getBounds().duplicate().reverseOffset());
-        Offset transBW = source.getParent().getBounds().duplicate().translate(target.getParent().getBounds().duplicate().reverseOffset());
-        Point cFW = DiSTNet2D.getTranslatedCenter(source, ds[6 * gap + 3], ds[6 * gap + 4], ds[6 * gap + 5], transFW);
-        Point cBW = DiSTNet2D.getTranslatedCenter(target, dt[6 * gap], dt[6 * gap + 1], dt[6 * gap + 2], transBW);
-        double dFW = pointingDistance(cFW, target), dBW = pointingDistance(cBW, source);
-        double d = Double.isNaN(dFW) ? dBW : (Double.isNaN(dBW) ? dFW : Math.min(dFW, dBW));
-        if (!Double.isFinite(d)) d = Double.isFinite(maxDistance) ? maxDistance : 100;
-        double[] ps = probabilities(source), pt = probabilities(target);
-        return new double[]{d, logit(ps[6 * gap + 3]), logit(pt[6 * gap])};
-    }
-
-    /**
-     * @return additional cost of a link with the calibrated link evidence: - weight × log(P(true link)) (≥ 0: a link is never a reward, otherwise the solver would add links to collect rewards; P is clipped to 1e-4), 0 if not calibrated
-     */
-    double linkCost(SegmentedObject source, SegmentedObject target) {
-        if (linkCoefficients == null) return 0;
-        double[] f = linkFeatures(source, target);
-        double l = linkCoefficients[f.length];
-        for (int i = 0; i < f.length; ++i) l += linkCoefficients[i] * f[i];
-        double p = 1 / (1 + Math.exp(-l));
-        return -linkWeight * Math.log(Math.max(1e-4, p));
-    }
-
     EventProbabilityProvider<SegmentedObject> eventProbabilities() {
         return new EventProbabilityProvider<SegmentedObject>() {
             @Override
@@ -403,7 +364,6 @@ class DiSTNet2DLinking {
                     case MULTIPLE: return p[off + 1];
                     case SINGLE:
                     default:
-                        if (linkCoefficients != null) return Double.NaN; // included in the calibrated link evidence
                         int gap = frameDiff - 1;
                         if (gap < 0 || gap > nGaps) return Double.NaN;
                         return p[6 * gap + off];
@@ -445,7 +405,6 @@ class DiSTNet2DLinking {
         if (problem.getMaxGap() > nGaps) problem.setGaps(nGaps, problem.getMaxDistanceGap());
         maxDistance = Math.max(problem.getMaxDistance(), Math.max(problem.getMaxDistanceGap(), problem.getSplitMergeDistance()));
         problem.setEventProbabilities(eventProbabilities());
-        if (linkCoefficients != null) problem.setLinkCostOffset(this::linkCost);
         problem.setQuality(this::quality, Double.NEGATIVE_INFINITY, problem.getQualityThreshold());
         return problem;
     }

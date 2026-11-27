@@ -1,5 +1,7 @@
 # ILP Linker — design
 
+DiSTNet2D usage (Linking Method GLOBAL, parameters set by DiSTNet2D): see `docs/distnet2d-tracking.md`.
+
 Status: implemented (compact model with exact LP presolve, column generation, optional tiling). Branch: `dev-ILPLinker` (from `dev`).
 The former `dev-ILPTracking` branch is abandoned (its model is infeasible: see "Lessons from dev-ILPTracking").
 

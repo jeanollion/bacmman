@@ -150,9 +150,8 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         // ConditionalParameterAbstract
         @Override
         public TrackPostProcessing duplicate() {
-            TrackPostProcessing res = new TrackPostProcessing();
+            TrackPostProcessing res = new TrackPostProcessing(); // own parameters, referenced by its fields (which are used by the post-processing): they must not be replaced by copies
             res.getActionableParameter().setContentFrom(getActionableParameter());
-            res.parameters.forEach((v, p) -> res.setActionParameters(v, p.stream().map(Parameter::duplicate).toArray(Parameter[]::new)));
             res.setContentFrom(this);
             transferStateArguments(this, res);
             return res;
@@ -163,18 +162,15 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     enum TRACK_POST_PROCESSING_WINDOW_MODE {WHOLE, INCREMENTAL, PER_SEGMENT}
     EnumChoiceParameter<TRACK_POST_PROCESSING_WINDOW_MODE> trackPPRange = new EnumChoiceParameter<>("Post-processing Range", TRACK_POST_PROCESSING_WINDOW_MODE.values(), TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE).setEmphasized(true).setHint("WHOLE: post-processing is performed on the whole video (more precise, more time consuming). <br/>INCREMENTAL: post-processing is performed after each frame segment is processed, from the first processed frame to the last processed frame. <br/>PER_SEGMENT: post-processing is performed per window (less time consuming but less precise at segment edges)");
     IntegerParameter nGaps = new IntegerParameter("Gap Closing", 0).setLowerBound(0)
-            .setHint("Maximal Gap size (in frame number) allowed in tracks. Must be lower than <em>Input Window</em>.<br>Model must be exported with gap number greater or equal than this value")
+            .setHint("Maximal Gap size (in frame number) allowed in tracks, e.g. for objects that are not segmented at some frames (occlusion). Must be lower than <em>Input Window</em>.<br>Model must be exported with gap number greater or equal than this value. GREEDY: after the matching between successive frames, objects that are still not linked are matched across 1, 2, ... frames. GLOBAL: links across gaps are candidate links of the global linking (with an additional cost per missing frame). Leave 0 if no gaps are expected: gap closing can create a few wrong links")
             .addValidationFunction( g -> inputWindow.getIntValue() > g.getIntValue());
-    BooleanParameter gapClosingFirst = new BooleanParameter("Gap Closing Before Inconsistent Links", false).setHint("Only used by the greedy matching when <em>Gap Closing</em> is greater than 0. If set, in each frame window, links between successive frames are first created only when the predictions are consistent (objects pointing to each other, divisions and merges), then gaps are closed, then the remaining (inconsistent) links between successive frames are created among the objects that are still not linked. This prevents an object whose next object is missing (e.g. occlusion) from being linked to a neighboring object before gap closing. If not set: links between successive frames are all created before gap closing");
 
     // misc
     BoundedNumberParameter manualCurationMargin = new BoundedNumberParameter("Margin for manual curation", 0, 50, 0,  null).setHint("Semi-automatic Segmentation / Split requires prediction of EDM, which is performed in a minimal area. This parameter allows to add the margin (in pixel) around the minimal area in other to avoid side effects at prediction.");
     FileChooser predictionCache = new FileChooser("Prediction Cache", FileChooser.FileChooserOption.DIRECTORIES_ONLY, true).setHint("Optional directory where the predicted maps are stored (one folder per parent object), and re-opened instead of running the network again when the prediction parameters (this group and <em>Gap Closing</em>) are unchanged: useful to test or optimize segmentation and tracking parameters. Track pre-filters are not checked: empty the directory when they change.");
     GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode, predictionCache).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
     GroupParameter segmentation = new GroupParameter("Segmentation", edmThreshold, minMaxEDM, objectThickness, minObjectSize, centerParameters, mergeCriterion, useGDCMGradientCriterionCond, manualCurationMargin).setEmphasized(true).setHint("Segmentation parameters");
-    PluginParameter<Linker> linker = new PluginParameter<>("Linking Algorithm", Linker.class, true).setEmphasized(true).setHint("Optional global linking algorithm (e.g. ILPLinker) used instead of the greedy frame-by-frame matching. The links of the whole parent track are chosen at once, using the predictions: <ul><li>link distance: the distance of the greedy matching (0 when the center of an object translated by its predicted displacement falls into the other object, otherwise the distance to its contour), forward and backward combined according to <em>Link Distance</em> (default MIN: a link is possible when one of the objects points to the other, as in the greedy matching; the forward displacement of a dividing cell does not point into both daughters). Distances of the linking algorithm are in pixels: the maximal linking distance plays the role of <em>Link Distance Tolerance</em></li><li>event probabilities: predicted link multiplicity (no link: track start / end; one link; several links: division / merge)</li><li>object quality: maximal predicted EDM value of the object</li></ul>Splits (cell divisions) and merges are allowed as set in the linking algorithm. The maximal gap is limited by <em>Gap Closing</em>. Post-processing is then applied on the whole parent track.<br/>No selection: greedy matching");
-    EnumChoiceParameter<DiSTNet2DLinking.DISTANCE> linkDistance = new EnumChoiceParameter<>("Link Distance", DiSTNet2DLinking.DISTANCE.values(), DiSTNet2DLinking.DISTANCE.MIN).setHint("Only used with a <em>Linking Algorithm</em>: combination of the forward distance (center of the previous object translated by its forward displacement, to the next object) and the backward distance (center of the next object translated by its backward displacement, to the previous object) of a link. When only one is predicted (first / last frame) it is used");
-    BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", false).setHint("Only used with a <em>Linking Algorithm</em> that supports them (ILPLinker, compact method): each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, the segmenter (EDM) is asked for split / merge hypotheses around the objects involved in a split, a merge, a track start or a track end: the split of the object, its merges with the connected objects at the same frame; it tells whether they are possible and gives their interface value, whose calibrated log-odds give their cost. Then the linking is solved again with all hypotheses, each region being covered by at most one object");
+    BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", true).setHint("Each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, the segmenter (EDM) is asked for split / merge hypotheses around the objects involved in a split, a merge, a track start or a track end: the split of the object, its merges with the connected objects at the same frame; it tells whether they are possible and gives their interface value, whose calibrated log-odds give their cost. Then the linking is solved again with all hypotheses, each region being covered by at most one object");
     BoundedNumberParameter alternativeCost = new BoundedNumberParameter("Alternative Cost", 3, 0, null, null).setHint("Constant cost of changing the segmentation of an object (a merge, or a split shared by its parts), in the cost units of the linking algorithm (cost of a link at the maximal distance), added to the calibrated segmenter cost. The higher, the more the initial segmentation is preferred");
     BoundedNumberParameter segmenterCostWeight = new BoundedNumberParameter("Segmenter Cost Weight", 3, 1, 0, null).setHint("Weight of the segmenter cost of a hypothesis: - log-odds that the split / merge is correct, given the interface value of the segmenter (median EDM at the interface / median EDM of the local maxima: close to 1 inside a cell, close to 0 between cells). The log-odds are logistic in the interface value (see <em>Merge / Split Calibration</em>, estimable on curated data)");
     BoundedNumberParameter mergeQ50 = new BoundedNumberParameter("Merge Interface Value at P=0.5", 4, 0.8, null, null).setHint("Interface value at which a merge of two objects is as likely correct as not (calibration, estimable on curated data)");
@@ -186,17 +182,29 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     GroupParameter alternativeCalibration = new GroupParameter("Calibration", mergeQ50, mergeSlope, splitQ50, splitSlope, dispSplitQ50, dispSplitSlope).setHint("Probability that a split / merge proposed by the segmenter is correct, logistic in its interface value");
     BoundedNumberParameter alternativeRounds = new BoundedNumberParameter("Rounds", 0, 2, 1, 10).setHint("Number of rounds of hypothesis generation and linking (each round starts from the segmentation chosen by the previous one)");
     ConditionalParameter<Boolean> segAlternativesCond = new ConditionalParameter<>(segAlternatives).setActionParameters(true, alternativeCost, segmenterCostWeight, alternativeCalibration, alternativeRounds);
-    BooleanParameter linkCalibration = new BooleanParameter("Calibrated Link Evidence", false).setHint("Only used with a <em>Linking Algorithm</em>: each candidate link costs - <em>Link Evidence Weight</em> × log(probability that it is a true link), logistic in: the smallest pointing distance (forward / backward), the logit of the predicted probability of a single forward link of the source and of a single backward link of the target. It replaces the single-link probabilities of the event costs and weighs the displacement against the link multiplicity when they disagree. The coefficients can be estimated on curated data (logistic regression on candidate links)");
-    BoundedNumberParameter linkEvidenceWeight = new BoundedNumberParameter("Link Evidence Weight", 3, 1, 0, null).setHint("Weight of - log(calibrated probability) of a link, in the cost units of the linking algorithm");
-    BoundedNumberParameter linkCoefDistance = new BoundedNumberParameter("Pointing Distance Coefficient", 4, -1, null, null).setHint("Log-odds per pixel of pointing distance (calibration)");
-    BoundedNumberParameter linkCoefFW = new BoundedNumberParameter("Forward Single-Link Coefficient", 4, 0.5, null, null).setHint("Log-odds per unit of logit of the predicted probability of a single forward link of the source (calibration)");
-    BoundedNumberParameter linkCoefBW = new BoundedNumberParameter("Backward Single-Link Coefficient", 4, 0.5, null, null).setHint("Log-odds per unit of logit of the predicted probability of a single backward link of the target (calibration)");
-    BoundedNumberParameter linkIntercept = new BoundedNumberParameter("Link Intercept", 4, 2, null, null).setHint("Log-odds of a link at pointing distance 0 with even single-link probabilities (calibration)");
-    ConditionalParameter<Boolean> linkCalibrationCond = new ConditionalParameter<>(linkCalibration).setActionParameters(true, linkEvidenceWeight, linkCoefDistance, linkCoefFW, linkCoefBW, linkIntercept);
-    BooleanParameter greedyConsistent = new BooleanParameter("Greedy Consistent Links", false).setHint("Only used with a <em>Linking Algorithm</em> (ILPLinker): the greedy matching is done first, and its consistent links are kept as they are (pinned); the linking algorithm only decides the ambiguous part (and replaces the post-processing of the greedy matching), which makes the problem much smaller. A greedy link is consistent when the predictions agree with it in both directions:<ul><li>continuation (successive frames): the center of each object translated by its predicted displacement falls into the other object (within <em>Link Distance Tolerance</em>), the predicted link multiplicity is a single link forward for the earlier object and backward for the later one</li><li>division into two objects (if the linking algorithm allows splits): the predicted multiplicity is several forward links for the mother and a single backward link for each daughter, whose translated center falls into the mother</li><li>merge of two objects (if the linking algorithm allows merges): symmetric</li></ul>and no other object points to these objects. Links across gaps, objects that the backward displacement splits into several parts, and links whose predicted multiplicity is below <em>Consistency Probability</em> are left to the linking algorithm");
-    BoundedNumberParameter consistencyProbability = new BoundedNumberParameter("Consistency Probability", 3, 0.9, 0, 1).setHint("Minimal predicted probability of the link multiplicity (single link, or several links for a division / merge) on each side of a greedy link for it to be consistent");
-    ConditionalParameter<Boolean> greedyConsistentCond = new ConditionalParameter<>(greedyConsistent).setActionParameters(true, consistencyProbability);
-    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, gapClosingFirst, contactCriterionCond, trackPostProcessingList, trackPPRange, growthRateRange, linker, linkDistance, segAlternativesCond, linkCalibrationCond, greedyConsistentCond).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
+    BoundedNumberParameter consistencyProbability = new BoundedNumberParameter("Consistency Probability", 3, 0.9, 0, 1).setHint("The greedy matching is done first and its consistent links are kept as they are (pinned): the global linking only decides the ambiguous part, which makes the problem much smaller. A greedy link is consistent when the predictions agree with it in both directions: continuation (the centers of both objects translated by their predicted displacements fall into the other object, within <em>Link Distance Tolerance</em>; predicted single link forward for the earlier object and backward for the later one), division into two objects (several links predicted forward for the mother, single link backward for each daughter, whose translated centers fall into the mother), merge of two objects (symmetric, if merges are allowed); and no other object points to these objects. Links across gaps, objects split by their backward displacement and links whose predicted link multiplicity is below this probability are left to the global linking. 1: no link is pinned (slower)");
+    // linking method
+    public enum LINKING_METHOD {GREEDY, GLOBAL}
+    EnumChoiceParameter<LINKING_METHOD> linkingMethod = new EnumChoiceParameter<>("Linking Method", LINKING_METHOD.values(), LINKING_METHOD.GREEDY).setEmphasized(true).setHint("<ul><li>GREEDY: frame-by-frame matching (objects pointing to each other according to the predicted displacements and link multiplicity), followed by post-processing that corrects the inconsistencies (split / merge events)</li><li>GLOBAL: the greedy matching is done first and its consistent links are kept; the remaining (ambiguous) links of the whole parent track are chosen at once by integer linear programming (ILPLinker, module bacmman-ilp), using the predicted displacements (pointing distance, in pixels: links up to <em>Link Distance Tolerance</em>), link multiplicity (track start / end, single link, division / merge) and segmentation quality (maximal EDM value). It can also correct the segmentation (see <em>Segmentation Alternatives</em>) and replaces the post-processing. Gaps up to <em>Gap Closing</em> frames</li></ul>");
+    BooleanParameter allowMerge = new BooleanParameter("Allow Merges", true).setHint("Whether two objects can be linked to the same next object (merge), e.g. an object that is under-segmented at the next frame. Divisions are always allowed");
+    // legacy: before the Linking Method parameter, post-processing parameters and the linking algorithm were in the Tracking group
+    final SimpleListParameter<TrackPostProcessing> legacyPostProcessing = new SimpleListParameter<>("Post-processing", new TrackPostProcessing());
+    final EnumChoiceParameter<TRACK_POST_PROCESSING_WINDOW_MODE> legacyPPRange = new EnumChoiceParameter<>("Post-processing Range", TRACK_POST_PROCESSING_WINDOW_MODE.values(), TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE);
+    final PluginParameter<Linker> legacyLinker = new PluginParameter<>("Linking Algorithm", Linker.class, true);
+    final BooleanParameter legacySegAlternatives = new BooleanParameter("Segmentation Alternatives", false);
+    final ConditionalParameter<Boolean> legacySegAlternativesCond = new ConditionalParameter<>(legacySegAlternatives);
+    ConditionalParameter<LINKING_METHOD> linkingMethodCond = new ConditionalParameter<>(linkingMethod).setEmphasized(true)
+            .setActionParameters(LINKING_METHOD.GREEDY, trackPostProcessingList, trackPPRange)
+            .setActionParameters(LINKING_METHOD.GLOBAL, allowMerge, segAlternativesCond, consistencyProbability)
+            .setLegacyParameter((p, c) -> { // configurations saved before the Linking Method parameter
+                trackPostProcessingList.initFromJSONEntry(legacyPostProcessing.toJSONEntry()); // (setContentFrom does not transfer the parameters of the elements)
+                trackPPRange.setSelectedEnum(legacyPPRange.getSelectedEnum());
+                if (legacyLinker.isOnePluginSet()) {
+                    linkingMethod.setSelectedEnum(LINKING_METHOD.GLOBAL);
+                    segAlternatives.setSelected(legacySegAlternatives.getSelected());
+                } else linkingMethod.setSelectedEnum(LINKING_METHOD.GREEDY);
+            }, legacyPostProcessing, legacyPPRange, legacyLinker, legacySegAlternativesCond);
+    GroupParameter tracking = new GroupParameter("Tracking", linkDistanceTolerance, nGaps, contactCriterionCond, growthRateRange, linkingMethodCond).setEmphasized(true).setHint("Link assignment parameters. Post-processing section allows to correct inconsistencies that can arise between displacement/link multiplicity/segmentation. The method SOLVE_SPLIT_MERGE only works if there are few errors, and can take a very long time otherwise. To reduce it's processing time, set the post-processing range to PER_SEGMENT");
     Parameter[] parameters = new Parameter[]{prediction, segmentation, tracking};
 
     // for test display
@@ -235,9 +243,48 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         segmentTrack(objectClassIdx, parentTrack, null, null, factory, editor, false, true);
     }
 
-    public DiSTNet2D setLinker(Linker linker) {
-        this.linker.setPlugin(linker);
+    public DiSTNet2D setLinkingMethod(LINKING_METHOD method) {
+        this.linkingMethod.setSelectedEnum(method);
         return this;
+    }
+
+    /**
+     * Global linking algorithm (ILPLinker, module bacmman-ilp, instantiated by name), configured from the parameters of DiSTNet2D: distances in pixels (distance scale = <em>Link Distance Tolerance</em>, links up to one scale, also across gaps), maximal gap = <em>Gap Closing</em>, divisions allowed, merges as set by <em>Allow Merges</em>, all objects kept (no object selection: segmentation errors are handled by the segmentation alternatives)
+     */
+    protected Linker createGlobalLinker() {
+        PluginParameter<Linker> pp = new PluginParameter<>("Global Linker", Linker.class, false);
+        pp.setPlugin("ILPLinker");
+        if (!pp.isOnePluginSet()) throw new RuntimeException("DiSTNet2D: GLOBAL linking requires the ILPLinker plugin (module bacmman-ilp)");
+        double tol = linkDistanceTolerance.getDoubleValue(), scale = Math.max(1, tol);
+        setLinkerParameter(pp, "Distance Scale", scale);
+        setLinkerParameter(pp, "Max. Distance", tol / scale);
+        setLinkerParameter(pp, "Maximum Frame Gap", nGaps.getIntValue());
+        setLinkerParameter(pp, "Max. Gap Distance", tol / scale);
+        setLinkerParameter(pp, "Distance Cost", 1);
+        setLinkerParameter(pp, "Allow splitting", true);
+        setLinkerParameter(pp, "Allow merging", allowMerge.getSelected());
+        setLinkerParameter(pp, "Object Selection", "NONE");
+        setLinkerParameter(pp, "Time Limit", 30);
+        return pp.instantiatePlugin();
+    }
+
+    static void setLinkerParameter(Parameter root, String name, Object value) {
+        Parameter p = findParameter(root, name);
+        if (p == null) throw new IllegalArgumentException("DiSTNet2D: parameter not found in the global linker: " + name);
+        if (p instanceof ConditionalParameterAbstract) p = ((ConditionalParameterAbstract<?, ?>) p).getActionableParameter();
+        if (p instanceof NumberParameter) ((NumberParameter<?>) p).setValue(((Number) value).doubleValue());
+        else if (p instanceof BooleanParameter) ((BooleanParameter) p).setSelected((Boolean) value);
+        else if (p instanceof AbstractChoiceParameter) ((AbstractChoiceParameter<?, ?>) p).setSelectedItem((String) value);
+        else throw new IllegalArgumentException("DiSTNet2D: unsupported parameter type: " + name);
+    }
+
+    static Parameter findParameter(Parameter root, String name) {
+        if (name.equals(root.getName())) return root;
+        if (root instanceof ContainerParameter) for (Object c : ((ContainerParameter<?, ?>) root).getChildren()) {
+            Parameter r = findParameter((Parameter) c, name);
+            if (r != null) return r;
+        }
+        return null;
     }
 
     DiSTNet2DPredictionCache getPredictionCache(List<SegmentedObject> parentTrack, DiskBackedImageManager dbim) {
@@ -362,65 +409,6 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         return this;
     }
 
-    public DiSTNet2D setLinkCalibration(double[] coefficients) {
-        linkCoefDistance.setValue(coefficients[0]);
-        linkCoefFW.setValue(coefficients[1]);
-        linkCoefBW.setValue(coefficients[2]);
-        linkIntercept.setValue(coefficients[3]);
-        return this;
-    }
-
-    /**
-     * Calibration data of the link evidence on curated objects: candidate links between successive frames (smallest pointing distance at most {@param maxDistance}) between the current objects, with their features (see {@link DiSTNet2DLinking#linkFeatures}) and whether they are curated links (the objects mostly overlap curated objects linked to each other). Predictions are read from the Prediction Cache (required)
-     * @return features then label (1: true link) of each candidate
-     */
-    public List<double[]> linkCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth, double maxDistance) throws IOException {
-        DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
-        DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
-        PredictionResults prediction = cache.load(parentTrack, null);
-        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
-        linking.maxDistance = maxDistance;
-        Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
-        Map<SegmentedObject, SegmentedObject> match = new HashMap<>();
-        for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
-            List<SegmentedObject> gt = groundTruth.get(e.getKey());
-            if (gt == null) continue;
-            for (SegmentedObject o : e.getValue()) {
-                SegmentedObject b = null;
-                double bo = 0.5 * o.getRegion().size();
-                for (SegmentedObject g : gt) {
-                    double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
-                    if (ov > bo) {
-                        bo = ov;
-                        b = g;
-                    }
-                }
-                if (b != null) match.put(o, b);
-            }
-        }
-        List<double[]> res = new ArrayList<>();
-        for (int f : byFrame.keySet()) {
-            List<SegmentedObject> prev = byFrame.get(f - 1), cur = byFrame.get(f);
-            if (prev == null || groundTruth.get(f) == null || groundTruth.get(f - 1) == null) continue;
-            for (SegmentedObject t : cur) for (SegmentedObject s : prev) {
-                if (!BoundingBox.intersect2D(s.getBounds(), t.getBounds(), (int) Math.ceil(maxDistance + linking.maxDisplacement(t)))) continue;
-                double[] feat = linking.linkFeatures(s, t);
-                if (feat[0] > maxDistance) continue;
-                SegmentedObject gs = match.get(s), gt = match.get(t);
-                boolean label = gs != null && gt != null && SegmentedObjectEditor.getPrevious(gt).anyMatch(gs::equals);
-                double[] r = Arrays.copyOf(feat, feat.length + 1);
-                r[feat.length] = label ? 1 : 0;
-                res.add(r);
-            }
-        }
-        return res;
-    }
-
-    /**
-     * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the Prediction Cache (required)
-     * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border, forward and backward pointing distances of the curated link when it is single and the partner is segmented (NaN otherwise)
-     */
     /**
      * Curated single links (a -> b at successive frames, a has a single next and b a single previous) whose objects are segmented (largest current object mostly inside each curated object) and for which the predicted link multiplicity is inconsistent: "no link" is the most probable class forward for a or backward for b. Predictions are read from the Prediction Cache (required)
      * @return rows: curated a, curated b, Boolean null forward, Boolean null backward, Double forward pointing distance, Double backward pointing distance, Integer distance of a to the parent border
@@ -614,7 +602,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         EDMCellSegmenter seg = alternativeSegmenter();
         ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);
         List<double[]> merge = new ArrayList<>(), split = new ArrayList<>(), dispSplit = new ArrayList<>();
-        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         double minSize = Math.max(minObjectSize.getDoubleValue(), 1);
         Map<Integer, List<SegmentedObject>> byFrame = SegmentedObjectUtils.getChildrenByFrame(parentTrack, objectClassIdx);
         BiFunction<Region, List<SegmentedObject>, SegmentedObject> best = (r, gt) -> {
@@ -790,11 +778,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
      */
     protected Set<UnaryPair<SegmentedObject>> linkGlobally(int objectClassIdx, List<SegmentedObject> parentTrack, PredictionResults prediction, Linker linker, SegmentedObjectFactory factory, TrackLinkEditor editor, Map<SegmentedObject, LinkMultiplicity>[] linkMultiplicityMapContainer, Collection<UnaryPair<SegmentedObject>> greedyLinks) {
         long t0 = System.currentTimeMillis();
-        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), linkDistance.getSelectedEnum());
-        if (linkCalibration.getSelected()) {
-            linking.linkCoefficients = new double[]{linkCoefDistance.getDoubleValue(), linkCoefFW.getDoubleValue(), linkCoefBW.getDoubleValue(), linkIntercept.getDoubleValue()};
-            linking.linkWeight = linkEvidenceWeight.getDoubleValue();
-        }
+        DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         bacmman.processing.linking.LinkingProblem<SegmentedObject> problem = linking.problem(linker, objectClassIdx, parentTrack);
         List<UnaryPair<SegmentedObject>> pinned = Collections.emptyList();
         Set<SegmentedObject> pinnedObjects = new HashSet<>();
@@ -1018,8 +1002,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         if (testMode) dlResizeAndScale.setScaleLogger( Core::userLog );
         boolean segment = doSegment && factory != null;
         if (factory==null) factory = getFactory(objectClassIdx); // in case called from track only method -> for post-processing
-        Linker globalLinker = doTrack && linker.isOnePluginSet() ? linker.instantiatePlugin() : null;
-        boolean greedyFirst = globalLinker != null && greedyConsistent.getSelected(); // greedy matching first, its consistent links are pinned in the global linking
+        Linker globalLinker = doTrack && LINKING_METHOD.GLOBAL.equals(linkingMethod.getSelectedEnum()) ? createGlobalLinker() : null; // the greedy matching is done first, its consistent links are pinned in the global linking
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, imageManager);
         PredictionResults predictions = null;
         TRACK_POST_PROCESSING_WINDOW_MODE ppMode = trackPPRange.getSelectedEnum();
@@ -1081,10 +1064,9 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             progress.setMessage("DiSTNet2D: tracking " + windowFrames);
             int nGaps = this.nGaps.getIntValue();
             if (i>0) subParentTrack = parentTrack.subList(i-1, maxIdx); // add last frame of previous window for tracking (in order to have overlap)
-            if (doTrack && (globalLinker == null || greedyFirst)) { // greedy matching per window. Global linking is done on the whole parent track after the loop
+            if (doTrack) { // greedy matching per window. Global linking is done on the whole parent track after the loop
                 logger.debug("Tracking window: [{}; {}]", subParentTrack.get(0).getFrame(), subParentTrack.get(subParentTrack.size() - 1).getFrame());
-                boolean gapFirst = nGaps > 0 && gapClosingFirst.getSelected(); // consistent links, then gaps, then inconsistent links
-                Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null, gapFirst ? 1 : 0);
+                Set<UnaryPair<SegmentedObject>> additionalLinks = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, null);
                 if (lwFW == null) lwFW = linkMultiplicityMapContainer[0];
                 else lwFW.putAll(linkMultiplicityMapContainer[0]);
                 if (lmBW == null) lmBW = linkMultiplicityMapContainer[1];
@@ -1093,11 +1075,6 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
                 allAdditionalLinks.addAll(additionalLinks);
                 for (int gap = 1; gap <= nGaps; ++gap) {
                     track(objectClassIdx, subParentTrack, predictions, gap, editor, linkMultiplicityMapContainer, additionalLinks);
-                }
-                if (gapFirst) { // remaining links between successive frames, among objects that are not linked
-                    Set<UnaryPair<SegmentedObject>> residual = track(objectClassIdx, subParentTrack, predictions, 0, editor, linkMultiplicityMapContainer, additionalLinks, 2);
-                    additionalLinks.addAll(residual);
-                    allAdditionalLinks.addAll(residual);
                 }
             }
             progress.increment(windowSize);
@@ -1148,16 +1125,15 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         if (globalLinker != null && predictions != null) {
             progress.setMessage("DiSTNet2D: global linking");
             List<UnaryPair<SegmentedObject>> greedyLinks = null;
-            if (greedyFirst) { // links of the greedy matching (merge links are additional links); replaced by the global linking
-                greedyLinks = new ArrayList<>(allAdditionalLinks);
-                for (SegmentedObject o : SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), objectClassIdx).collect(Collectors.toList())) if (o.getPrevious() != null) greedyLinks.add(new UnaryPair<>(o.getPrevious(), o));
-                allAdditionalLinks.clear();
-            }
+            // links of the greedy matching (merge links are additional links); replaced by the global linking
+            greedyLinks = new ArrayList<>(allAdditionalLinks);
+            for (SegmentedObject o : SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), objectClassIdx).collect(Collectors.toList())) if (o.getPrevious() != null) greedyLinks.add(new UnaryPair<>(o.getPrevious(), o));
+            allAdditionalLinks.clear();
             allAdditionalLinks.addAll(linkGlobally(objectClassIdx, parentTrack, predictions, globalLinker, factory, editor, linkMultiplicityMapContainer, greedyLinks));
             lwFW = linkMultiplicityMapContainer[0];
             lmBW = linkMultiplicityMapContainer[1];
         }
-        if (doTrack && (globalLinker != null || TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode))) {
+        if (doTrack && globalLinker == null && TRACK_POST_PROCESSING_WINDOW_MODE.WHOLE.equals(ppMode)) { // the global linking replaces the post-processing
             progress.setMessage("DiSTNet2D: post-processing tracks");
             postFilterTracking(objectClassIdx, parentTrack, true, allAdditionalLinks, predictions, lwFW, lmBW, assigner, editor, factory);
             progress.increment(nFrames);
@@ -1686,14 +1662,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         }
     }
     protected Set<UnaryPair<SegmentedObject>> track(int objectClassIdx, List<SegmentedObject> parentTrack, PredictionResults prediction, int gap, TrackLinkEditor editor, Map<SegmentedObject, LinkMultiplicity>[] linkMultiplicityMapContainer, Set<UnaryPair<SegmentedObject>> previousAdditionalLinks) {
-        return track(objectClassIdx, parentTrack, prediction, gap, editor, linkMultiplicityMapContainer, previousAdditionalLinks, 0);
-    }
-
-    /**
-     * @param pass (gap 0 only) 0: all links between successive frames; 1: only consistent links (see {@link #assignV2}); 2: remaining links among objects that are not linked, existing links kept
-     */
-    protected Set<UnaryPair<SegmentedObject>> track(int objectClassIdx, List<SegmentedObject> parentTrack, PredictionResults prediction, int gap, TrackLinkEditor editor, Map<SegmentedObject, LinkMultiplicity>[] linkMultiplicityMapContainer, Set<UnaryPair<SegmentedObject>> previousAdditionalLinks, int pass) {
-        if (gap == 0 && pass != 2) {
+        if (gap == 0) {
             logger.debug("tracking : test mode: {}", stores != null);
             if (prediction != null && stores != null && this.stores.get(parentTrack.get(0)).isExpertMode())
                 parentTrack.forEach(o -> stores.get(o).addIntermediateImage("dy bw", prediction.dyBW[gap].get(o)));
@@ -1830,7 +1799,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             List<SegmentedObject> prev= objectsF.get(prevF);
             List<SegmentedObject> cur = objectsF.get(f);
             if (prev == null || cur == null) continue;
-            if (gap > 0 || pass == 2) { // remove objects that are already linked
+            if (gap > 0) { // remove objects that are already linked
                 prev = new ArrayList<>(prev);
                 cur = new ArrayList<>(cur);
                 prev.removeIf( p -> p.getNext() != null);
@@ -1842,11 +1811,11 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
                     if (p.value.getFrame() == f) cur.remove(p.value);
                 }
             }
-            assignV2(prev, cur, gap==0 ? null : new ArrayList<>(objectsF.get(prevF)), gap==0 ? null : new ArrayList<>(objectsF.get(f)), graph, dxFWMap::get, dxBWMap::get, dyFWMap::get, dyBWMap::get, dzFWMap != null ? dzFWMap::get : null, dzBWMap != null ? dzBWMap::get : null, linkDistanceTolerance.getIntValue(), o->lmFW.get(o).lm, o->lmBW.get(o).lm, contour, growthRateRange.getValuesAsDouble(), gap>0, pass == 1, verbose);
+            assignV2(prev, cur, gap==0 ? null : new ArrayList<>(objectsF.get(prevF)), gap==0 ? null : new ArrayList<>(objectsF.get(f)), graph, dxFWMap::get, dxBWMap::get, dyFWMap::get, dyBWMap::get, dzFWMap != null ? dzFWMap::get : null, dzBWMap != null ? dzBWMap::get : null, linkDistanceTolerance.getIntValue(), o->lmFW.get(o).lm, o->lmBW.get(o).lm, contour, growthRateRange.getValuesAsDouble(), gap>0, verbose);
             prev.forEach(contour::remove); // save memory
         }
         logger.debug("After linking {}: edges: {} (total number of objects: {})", gap==0?"":"(gap=={"+gap+"})", graph.edgeCount(), graph.graphObjectMapper.graphObjects().size());
-        Set<UnaryPair<SegmentedObject>> addLinks = graph.setTrackLinks(objectsF, editor, true, true, gap==0 && pass != 2);
+        Set<UnaryPair<SegmentedObject>> addLinks = graph.setTrackLinks(objectsF, editor, true, true, gap==0);
         if (stores!=null) {
             parentTrack.forEach(p -> {
                 stores.get(p).addMisc("Display Previous Contours", sel -> {
@@ -1971,13 +1940,6 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     static void assignV2(Collection<SegmentedObject> prev, Collection<SegmentedObject> next, Collection<SegmentedObject> allPrevs, Collection<SegmentedObject> allNexts, ObjectGraph<SegmentedObject> graph, ToDoubleFunction<SegmentedObject> dxFW, ToDoubleFunction<SegmentedObject> dxBW, ToDoubleFunction<SegmentedObject> dyFW, ToDoubleFunction<SegmentedObject> dyBW, ToDoubleFunction<SegmentedObject> dzFW, ToDoubleFunction<SegmentedObject> dzBW, int linkDistTolerance, Function<SegmentedObject, LINK_MULTIPLICITY> lmFW, Function<SegmentedObject, LINK_MULTIPLICITY> lmBW, Map<SegmentedObject, Set<Voxel>> contour, double[] growthRateRange, boolean gap, boolean verbose) {
-        assignV2(prev, next, allPrevs, allNexts, graph, dxFW, dxBW, dyFW, dyBW, dzFW, dzBW, linkDistTolerance, lmFW, lmBW, contour, growthRateRange, gap, false, verbose);
-    }
-
-    /**
-     * @param consistentOnly (no gap) only consistent links: objects predicted with a single link pointing to each other, and divisions / merges (multiple links) pointed to by single-link objects; the links that involve an inconsistency between the forward and backward predictions, or between the link multiplicity and the displacement, are not created
-     */
-    static void assignV2(Collection<SegmentedObject> prev, Collection<SegmentedObject> next, Collection<SegmentedObject> allPrevs, Collection<SegmentedObject> allNexts, ObjectGraph<SegmentedObject> graph, ToDoubleFunction<SegmentedObject> dxFW, ToDoubleFunction<SegmentedObject> dxBW, ToDoubleFunction<SegmentedObject> dyFW, ToDoubleFunction<SegmentedObject> dyBW, ToDoubleFunction<SegmentedObject> dzFW, ToDoubleFunction<SegmentedObject> dzBW, int linkDistTolerance, Function<SegmentedObject, LINK_MULTIPLICITY> lmFW, Function<SegmentedObject, LINK_MULTIPLICITY> lmBW, Map<SegmentedObject, Set<Voxel>> contour, double[] growthRateRange, boolean gap, boolean consistentOnly, boolean verbose) {
         if (next==null || next.isEmpty() || prev==null || prev.isEmpty()) return;
         boolean is3D = dzFW != null;
         Offset transFW = next.iterator().next().getParent().getBounds().duplicate().translate(prev.iterator().next().getParent().getBounds().duplicate().reverseOffset());
@@ -2103,7 +2065,6 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
             if (prevByLM.get(SINGLE).isEmpty()) prevByLM.remove(SINGLE);
         }
 
-        if (consistentOnly) return;
         // following links include inconsistencies: either between FW and BW or between link multiplicity and displacement.
         // link source SINGLE objects: a target object points to a source object predicted with no link
         if (prevByLM.containsKey(SINGLE) && nextByLM.containsKey(SINGLE)) {
