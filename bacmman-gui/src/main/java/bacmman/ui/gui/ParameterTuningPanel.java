@@ -153,16 +153,13 @@ public class ParameterTuningPanel {
         // left: settings + parameters + curated sets
         JPanel left = new JPanel(new BorderLayout());
         left.setPreferredSize(new Dimension(640, 600));
-        settingsScroll.setPreferredSize(new Dimension(380, 170));
+        settingsScroll.setMinimumSize(new Dimension(200, 60));
         JPanel selectors = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
         selectors.add(new JLabel("Object class:"));
         selectors.add(objectClass);
         selectors.add(new JLabel("Optimize:"));
         selectors.add(stageChoice);
-        JPanel leftTop = new JPanel(new BorderLayout());
-        leftTop.add(selectors, BorderLayout.NORTH);
-        leftTop.add(titled(settingsScroll, "Settings"), BorderLayout.CENTER);
-        left.add(leftTop, BorderLayout.NORTH);
+        left.add(selectors, BorderLayout.NORTH);
         JPanel params = new JPanel(new BorderLayout());
         parameterTable.setAutoCreateRowSorter(false);
         parameterTable.getTableHeader().setToolTipText("<html><em>Opt.</em>: optimized. <em>Value</em>: current value in the processing chain (editable). <em>Min / Max / Log</em>: range of the search.<br><em>Choices</em>: choices tried for a choice parameter (double-click to edit). Hover a row for the help of the parameter</html>");
@@ -171,14 +168,19 @@ public class ParameterTuningPanel {
         parameterTable.getColumnModel().getColumn(2).setPreferredWidth(90);
         for (int c = 3; c <= 5; ++c) parameterTable.getColumnModel().getColumn(c).setPreferredWidth(60);
         parameterTable.getColumnModel().getColumn(6).setMaxWidth(40);
-        params.add(new JScrollPane(parameterTable), BorderLayout.CENTER);
+        JScrollPane parameterScroll = new JScrollPane(parameterTable);
+        parameterScroll.setMinimumSize(new Dimension(200, 90));
         fitTable.getColumnModel().getColumn(0).setMaxWidth(40);
         fitTable.getColumnModel().getColumn(1).setPreferredWidth(300);
         fitTable.getColumnModel().getColumn(2).setPreferredWidth(200);
         fitTable.getTableHeader().setToolTipText("<html>Models stored in the processing chain that are <b>fitted</b> on the curated data (not tuned): selected models are fitted first, before the parameters are optimized,<br>then they are used by the optimization of the parameters. The object model is fitted before the link model (link features may use the object model).<br>A run with only models selected fits them and ends. By default, a model is selected if it is not fitted for the current settings</html>");
         JScrollPane fitScroll = new JScrollPane(fitTable);
-        fitScroll.setPreferredSize(new Dimension(380, 62));
-        params.add(titled(fitScroll, "Fitted models (fitted first)"), BorderLayout.NORTH);
+        fitScroll.setPreferredSize(new Dimension(380, 80));
+        fitScroll.setMinimumSize(new Dimension(200, 70));
+        JSplitPane fitParams = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(fitScroll, "Fitted models (fitted first)"), parameterScroll);
+        fitParams.setResizeWeight(0.2);
+        fitParams.setContinuousLayout(true);
+        params.add(fitParams, BorderLayout.CENTER);
         JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton prune = new JButton("Prune stale entries");
         prune.setToolTipText("<html>Removes the optimization settings of parameters that do not exist anymore in the processing chain<br>(e.g. after a change of plugin), and of plugins whose optimization parameters are not used anymore</html>");
@@ -202,7 +204,9 @@ public class ParameterTuningPanel {
         paramButtons.add(staleLabel);
         params.add(paramButtons, BorderLayout.SOUTH);
         JPanel sets = new JPanel(new BorderLayout());
-        sets.add(new JScrollPane(setTable), BorderLayout.CENTER);
+        JScrollPane setScroll = new JScrollPane(setTable);
+        setScroll.setMinimumSize(new Dimension(200, 60));
+        sets.add(setScroll, BorderLayout.CENTER);
         JPanel setButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton addSel = new JButton("Selection…"), addPos = new JButton("Positions…"), addOther = new JButton("Other dataset…"), removeSet = new JButton("Remove");
         addSel.setToolTipText("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>");
@@ -224,9 +228,12 @@ public class ParameterTuningPanel {
         setButtons.add(addOther);
         setButtons.add(removeSet);
         sets.add(setButtons, BorderLayout.SOUTH);
-        JSplitPane paramSets = new JSplitPane(JSplitPane.VERTICAL_SPLIT, titled(params, "Parameters (hints of the plugins; edits are stored in the processing chain)"), titled(sets, "Curated data"));
-        paramSets.setResizeWeight(0.65);
-        left.add(paramSets, BorderLayout.CENTER);
+        JPanel settingsPanel = new JPanel(new BorderLayout());
+        settingsPanel.add(settingsScroll, BorderLayout.CENTER);
+        CollapsiblePanel settingsFold = new CollapsiblePanel("Settings", settingsPanel, true);
+        CollapsiblePanel setsFold = new CollapsiblePanel("Curated data", sets, true);
+        JPanel leftStack = stack(new JComponent[]{settingsFold, titled(params, "Parameters (hints of the plugins; edits are stored in the processing chain)"), setsFold}, new double[]{0.25, 0.5, 0.25});
+        left.add(scrollable(leftStack), BorderLayout.CENTER);
         parameterTable.addMouseListener(new java.awt.event.MouseAdapter() {
             @Override
             public void mouseClicked(java.awt.event.MouseEvent e) {
@@ -308,10 +315,8 @@ public class ParameterTuningPanel {
         JPanel reviewPanel = new JPanel(new GridLayout(0, 1));
         reviewPanel.add(reviewRow);
         reviewPanel.add(reviewStatusRow);
-        JPanel setsAndReview = new JPanel(new BorderLayout());
-        setsAndReview.add(titled(sets, "Curated data"), BorderLayout.CENTER);
-        setsAndReview.add(new CollapsiblePanel("Review annotations", reviewPanel), BorderLayout.SOUTH);
-        paramSets.setBottomComponent(setsAndReview);
+        CollapsiblePanel reviewFold = new CollapsiblePanel("Review annotations", reviewPanel, true);
+        reviewFold.setCollapsed(true);
         copyTimer.setRepeats(false);
         restartTimer.setRepeats(false);
         JPanel controls = new JPanel(new GridLayout(0, 1));
@@ -329,7 +334,7 @@ public class ParameterTuningPanel {
         CollapsiblePanel runFold = new CollapsiblePanel("Run", runPanel, true);
         CollapsiblePanel libFold = new CollapsiblePanel("Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)", lib, true);
         libFold.setCollapsed(true);
-        right.add(stack(runFold, libFold), BorderLayout.CENTER);
+        right.add(scrollable(stack(new JComponent[]{runFold, reviewFold, libFold}, new double[]{1, 0, 1})), BorderLayout.CENTER);
 
         JSplitPane main = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, left, right);
         main.setResizeWeight(0.5);
@@ -344,24 +349,30 @@ public class ParameterTuningPanel {
         updateButtons();
     }
 
-    /** vertical stack of foldable panels: unfolded panels share the height, folded panels take their header height */
-    static JPanel stack(CollapsiblePanel... panels) {
+    /**
+     * Vertical stack of panels: a panel of weight > 0 shares the height in proportion to its weight (whatever its content), a panel of weight 0 keeps its preferred height;
+     * a folded {@link CollapsiblePanel} takes the height of its header
+     */
+    static JPanel stack(JComponent[] panels, double[] weights) {
         JPanel p = new JPanel(new GridBagLayout());
         JPanel filler = new JPanel();
         Runnable layout = () -> {
             p.removeAll();
-            boolean anyOpen = Arrays.stream(panels).anyMatch(c -> !c.isCollapsed());
             GridBagConstraints g = new GridBagConstraints();
             g.gridx = 0;
             g.fill = GridBagConstraints.BOTH;
             g.weightx = 1;
+            double total = 0;
             for (int i = 0; i < panels.length; ++i) {
+                boolean folded = panels[i] instanceof CollapsiblePanel && ((CollapsiblePanel) panels[i]).isCollapsed();
+                double w = folded ? 0 : weights[i];
+                total += w;
                 g.gridy = i;
-                g.weighty = panels[i].isCollapsed() ? 0 : 1;
-                panels[i].setPreferredSize(panels[i].isCollapsed() ? null : new Dimension(100, 100)); // unfolded panels share the height evenly, whatever their content
+                g.weighty = w;
+                panels[i].setPreferredSize(w > 0 ? new Dimension(100, (int) Math.round(100 * w)) : null);
                 p.add(panels[i], g);
             }
-            if (!anyOpen) {
+            if (total == 0) {
                 g.gridy = panels.length;
                 g.weighty = 1;
                 p.add(filler, g);
@@ -369,9 +380,34 @@ public class ParameterTuningPanel {
             p.revalidate();
             p.repaint();
         };
-        for (CollapsiblePanel c : panels) c.addToggleListener(layout);
+        for (JComponent c : panels) if (c instanceof CollapsiblePanel) ((CollapsiblePanel) c).addToggleListener(layout);
         layout.run();
         return p;
+    }
+
+    /** scroll pane of {@param content}: it fills the viewport, and scrolls vertically when the viewport is smaller than its minimum height */
+    static JScrollPane scrollable(JPanel content) {
+        class Tracking extends JPanel implements Scrollable {
+            Tracking() {
+                super(new BorderLayout());
+                add(content, BorderLayout.CENTER);
+            }
+            @Override
+            public Dimension getPreferredSize() { // at least the minimum height: scrolled below it
+                Dimension d = super.getPreferredSize();
+                return new Dimension(d.width, Math.max(d.height, content.getMinimumSize().height));
+            }
+            public Dimension getPreferredScrollableViewportSize() { return getPreferredSize(); }
+            public int getScrollableUnitIncrement(Rectangle r, int o, int d) { return 16; }
+            public int getScrollableBlockIncrement(Rectangle r, int o, int d) { return Math.max(16, r.height - 16); }
+            public boolean getScrollableTracksViewportWidth() { return true; }
+            public boolean getScrollableTracksViewportHeight() {
+                return getParent() instanceof JViewport && getParent().getHeight() >= content.getMinimumSize().height;
+            }
+        }
+        JScrollPane sp = new JScrollPane(new Tracking(), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+        sp.setBorder(BorderFactory.createEmptyBorder());
+        return sp;
     }
 
     static JComponent titled(JComponent c, String title) {
