@@ -274,10 +274,10 @@ public class PythonGateway {
             }
         } else dbDir = workingDir;
         Path dbPath = Paths.get(dbDir);
-        if (dbName != null) { // dbName may be a relative path
-            if (dbDir.endsWith(dbName)) return dbPath;
-            if (ExperimentSearchUtils.isConfigDir(dbPath)) return dbPath; // directory has a configuration file
-            return ExperimentSearchUtils.searchConfigDir(dbPath, dbName, 2);
+        if (dbName != null) dbName = dbName.replaceFirst("^[/\\\\]+", ""); // relative path: leading separators are not significant
+        if (dbName != null && !dbName.isEmpty()) { // dbName may be a relative path
+            if (ExperimentSearchUtils.isConfigDir(dbPath)) return dbPath; // directory has a configuration file (config.json or legacy name_config.json)
+            return ExperimentSearchUtils.searchLocalDirForDB(dbPath, dbName); // dbName can be a simple name or a relative path
         } else return dbPath;
     }
 }

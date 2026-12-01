@@ -27,7 +27,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -81,7 +80,8 @@ public class ExperimentSearchUtils {
     public static Path searchLocalDirForDB(Path dir, String dbName) {
         Pair<Path, String> relpathAndName = convertRelPathToFilename(dir, dbName);
         dbName = relpathAndName.value;
-        Path configDir = searchConfigDir(dir, dbName, 2);
+        Path searchDir = relpathAndName.key == null ? dir : relpathAndName.key; // parent folder of the relative path, so that a dataset of same name located in another folder is not returned
+        Path configDir = searchConfigDir(searchDir, dbName, 2);
         if (configDir!=null) return configDir;
         else if (relpathAndName.key == null) return searchConfigDir(dir.getParent(), dbName, 2);
         else return null;
@@ -174,10 +174,31 @@ public class ExperimentSearchUtils {
         return split;
     }
 
+    /**
+     * Searches for a dataset by name. The name of a dataset is always the name of its folder, whatever the name of its configuration file (config.json or legacy: name_config.json)
+     * @param path directory to search in
+     * @param dirName name of the dataset
+     * @param recLevels number of sub-directory levels to search in
+     * @return the dataset folder or null if none was found
+     */
     public static Path searchConfigDir(Path path, String dirName, int recLevels) {
-        if (path==null || Files.exists(path)) return null;
-        if (Files.isDirectory(path)) return searchConfigDir(new ArrayList<Path>(1){{add(path);}}, dirName, recLevels, 0);
-        else return null;
+        if (path==null || !Files.isDirectory(path)) return null;
+        List<Path> candidates = Collections.singletonList(path);
+        for (int level = 0; level<=recLevels && !candidates.isEmpty(); ++level) {
+            List<Path> content = new ArrayList<>();
+            for (Path cand : candidates) {
+                try (Stream<Path> files = Files.list(cand)) {
+                    files.forEach(content::add);
+                } catch (IOException | UncheckedIOException e) {
+                    // directory is not readable
+                }
+            }
+            for (Path f : content) {
+                if (f.getFileName().toString().equals(dirName) && isConfigDir(f)) return f;
+            }
+            if (level<recLevels) candidates = content.stream().filter(Files::isDirectory).collect(Collectors.toList());
+        }
+        return null;
     }
 
     public static boolean isConfigDir(Path p) {
@@ -187,34 +208,6 @@ public class ExperimentSearchUtils {
         } catch (IOException | UncheckedIOException e) {
             return false;
         }
-    }
-
-    private static Predicate<Path> isConfigDir(String name) {
-        return p -> {
-            if (!p.getFileName().toString().equals(name)) return false;
-            return isConfigDir(p);
-        };
-    }
-
-    private static Path searchConfigDir(List<Path> pathCandidates, String dirName, int recLevels, int currentLevel) {
-        for (Path cand : pathCandidates) {
-            try {
-                Path dir = Files.list(cand).filter(isConfigDir(dirName)).findFirst().orElse(null);
-                if (dir != null) return dir;
-            } catch (IOException e) {
-
-            }
-        }
-        if (currentLevel==recLevels) return null;
-        // list next candidates
-        pathCandidates = pathCandidates.stream().flatMap(cand -> {
-            try {
-                return Files.list(cand).filter(Files::isDirectory);
-            } catch (IOException e) {
-                return Stream.empty();
-            }
-        }).collect(Collectors.toList());
-        return searchConfigDir(pathCandidates, dirName, recLevels, currentLevel+1);
     }
 
 }
