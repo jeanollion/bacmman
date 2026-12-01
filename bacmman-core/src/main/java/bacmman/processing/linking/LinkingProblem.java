@@ -30,7 +30,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     double maxDistanceGap = Double.NaN;
     int maxGap = 0;
     boolean allowSplit = false, allowMerge = false;
-    double splitMergeDistance = Double.NaN;
+    double splitDistance = Double.NaN, mergeDistance = Double.NaN;
     ToDoubleFunction<S> quality;
     double minQuality = Double.NEGATIVE_INFINITY;
     double qualityThreshold = Double.NEGATIVE_INFINITY;
@@ -38,6 +38,7 @@ public class LinkingProblem<S extends GraphObject<S>> {
     ToDoubleBiFunction<S, S> linkProbability;
     EventProbabilityProvider<S> eventProbabilities;
     BorderInfo<S> borderInfo, trackLengthBorderInfo;
+    java.util.function.Function<S, bacmman.data_structure.SegmentedObject> segmentedObjects;
     final Set<UnaryPair<S>> pinnedLinks = new HashSet<>();
     /** pinned links that exclude the other links of their objects (subset of {@link #pinnedLinks}) */
     final Set<UnaryPair<S>> exclusivePinnedLinks = new HashSet<>();
@@ -95,19 +96,47 @@ public class LinkingProblem<S extends GraphObject<S>> {
     }
 
     /**
-     * @param distance maximal distance of split / merge links (successive frames), e.g. between a mother cell and its daughters, which can be larger than the motion between successive frames. Pairs whose distance is between {@link #getMaxDistance()} and this value can only be used as split or merge links. NaN: same as the maximal distance
+     * @param distance maximal distance of split and merge links (see {@link #setSplitDistance}, {@link #setMergeDistance})
      */
     public LinkingProblem<S> setSplitMergeDistance(double distance) {
-        this.splitMergeDistance = distance;
+        this.splitDistance = distance;
+        this.mergeDistance = distance;
         return this;
     }
 
-    public double getSplitMergeDistance() {
-        return Double.isNaN(splitMergeDistance) ? maxDistance : Math.max(maxDistance, splitMergeDistance);
+    /**
+     * @param distance maximal distance of split links (successive frames), e.g. between a mother cell and its daughters, which can be larger than the motion between successive frames. Pairs whose distance is between {@link #getMaxDistance()} and this value can only be used as split links. NaN: same as the maximal distance
+     */
+    public LinkingProblem<S> setSplitDistance(double distance) {
+        this.splitDistance = distance;
+        return this;
     }
 
     /**
-     * @return square distance if the two objects (successive frames) can only be linked by a split or merge link (distance between the maximal distance and the split / merge distance), +∞ otherwise
+     * @param distance maximal distance of merge links (successive frames). Pairs whose distance is between {@link #getMaxDistance()} and this value can only be used as merge links. NaN: same as the maximal distance
+     */
+    public LinkingProblem<S> setMergeDistance(double distance) {
+        this.mergeDistance = distance;
+        return this;
+    }
+
+    /** @return maximal distance of split links (at least the maximal distance) */
+    public double getSplitDistance() {
+        return Double.isNaN(splitDistance) ? maxDistance : Math.max(maxDistance, splitDistance);
+    }
+
+    /** @return maximal distance of merge links (at least the maximal distance) */
+    public double getMergeDistance() {
+        return Double.isNaN(mergeDistance) ? maxDistance : Math.max(maxDistance, mergeDistance);
+    }
+
+    /** @return maximal distance of the split links (if splits are allowed) and of the merge links (if merges are allowed), at least the maximal distance */
+    public double getSplitMergeDistance() {
+        return Math.max(allowSplit ? getSplitDistance() : maxDistance, allowMerge ? getMergeDistance() : maxDistance);
+    }
+
+    /**
+     * @return square distance if the two objects (successive frames) can only be linked by a split or merge link (distance between the maximal distance and the split or merge distance), +∞ otherwise. See {@link #canBeSplitLink}, {@link #canBeMergeLink}
      */
     public double eventOnlyLinkSquareDistance(S source, S target) {
         if (source.getFrame() > target.getFrame()) return eventOnlyLinkSquareDistance(target, source);
@@ -116,6 +145,18 @@ public class LinkingProblem<S extends GraphObject<S>> {
         if (sd <= maxDistance) return Double.POSITIVE_INFINITY;
         double d2 = squareDistance(source, target);
         return d2 > maxDistance * maxDistance && d2 <= sd * sd ? d2 : Double.POSITIVE_INFINITY;
+    }
+
+    /** @return whether a link of square distance {@param squareDistance} between successive frames can be a link of a split */
+    public boolean canBeSplitLink(double squareDistance) {
+        double d = getSplitDistance();
+        return allowSplit && squareDistance <= d * d;
+    }
+
+    /** @return whether a link of square distance {@param squareDistance} between successive frames can be a link of a merge */
+    public boolean canBeMergeLink(double squareDistance) {
+        double d = getMergeDistance();
+        return allowMerge && squareDistance <= d * d;
     }
 
     /**
@@ -205,6 +246,17 @@ public class LinkingProblem<S extends GraphObject<S>> {
     /**
      * @param borderInfo borders used by track-length constraints and costs (a track that starts at a start border, or ends at an end border, is only penalized for being too long). null: same as {@link #getBorderInfo()}
      */
+    public LinkingProblem<S> setSegmentedObjects(java.util.function.Function<S, bacmman.data_structure.SegmentedObject> segmentedObjects) {
+        this.segmentedObjects = segmentedObjects;
+        return this;
+    }
+
+    /** @return the segmented object of each object of the problem (used e.g. by borders defined by an object class), null if unknown. Default: the object itself if it is a segmented object */
+    public java.util.function.Function<S, bacmman.data_structure.SegmentedObject> getSegmentedObjects() {
+        if (segmentedObjects != null) return segmentedObjects;
+        return s -> s instanceof bacmman.data_structure.SegmentedObject ? (bacmman.data_structure.SegmentedObject) s : null;
+    }
+
     public LinkingProblem<S> setTrackLengthBorderInfo(BorderInfo<S> borderInfo) {
         this.trackLengthBorderInfo = borderInfo;
         return this;

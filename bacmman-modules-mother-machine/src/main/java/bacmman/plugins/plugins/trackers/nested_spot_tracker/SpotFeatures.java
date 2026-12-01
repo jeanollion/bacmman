@@ -19,15 +19,16 @@ import java.util.function.Function;
 /**
  * Intensity features of spots (order: see {@link #featureNames}), normalized by the background intensity distribution of the bacterium that contains each spot (MEAN and SD, see {@link BackgroundEstimation}, e.g. MODE_FIT). No position feature. The transforms (gaussian, laplacian, hessian shape index) and the values (center and / or median over the spot) are set by a {@link Config}:
  * <ul>
- *     <li>reference values: median of the gaussian over the spot and maximal gaussian value at the smoothing scale (gaussian transform), median of the laplacian at the laplacian scale (laplacian transform)</li>
+ *     <li>reference values: median of the gaussian over the spot ("G median s") and maximal gaussian value ("G max s") at the smoothing scale s (gaussian transform), median of the laplacian at the laplacian scale s ("L median s", laplacian transform). The scale is part of the name: a reference value is the same feature as the median value at the same scale</li>
  *     <li>logarithm of the size of the spot</li>
- *     <li>blob scale: scale s at which the scale-normalized laplacian s² × L(s) at the center is maximal (laplacian transform)</li>
+ *     <li>blob scale: scale s at which the scale-normalized laplacian s² × L(s) at the center is maximal (laplacian transform), among the feature scales (part of the name, e.g. "blob scale 1,1.5,2")</li>
  *     <li>for each scale s: value of the transforms at the center ("G s", "L s", "SI s") and / or median over the spot ("G median s", "L median s", "SI median s"). SI: shape index of the hessian at scale s, 2/π atan((k2+k1)/(k2-k1)) with k1 &le; k2 its eigenvalues: -1 for a round bright spot, -0.5 for a bright ridge (elongated structure, e.g. border of a cell); independent of the intensity (not normalized)</li>
  * </ul>
- * Gaussian values are centered and scaled: (G - MEAN) / SD; laplacian values are scaled: L / SD. The default configuration (both transforms, center values) gives the features of the default spot model
+ * Gaussian values are centered and scaled: (G - MEAN) / SD; laplacian values are scaled: L / SD. The default configuration (both transforms, center values) gives the features of the default spot model.
+ * All the settings that change the value of a feature are in its name, except the background estimation (see LogisticSpotModel#featureSettings): a feature with the same name has the same value whatever the other settings
  */
 public class SpotFeatures {
-    public static final String G_MEDIAN = "G median", L_MEDIAN = "L median", G_MAX = "G max", LOG_SIZE = "log size", BLOB_SCALE = "blob scale";
+    public static final String LOG_SIZE = "log size";
 
     /**
      * Which features are computed
@@ -39,17 +40,54 @@ public class SpotFeatures {
         public BackgroundEstimation background = new BackgroundEstimation().setMethod(BackgroundEstimation.METHOD.MODE_FIT);
     }
 
-    static String fmt(double s) {
+    public static String fmt(double s) {
         return s == Math.rint(s) ? Integer.toString((int) s) : Double.toString(s);
     }
 
+    /** @return name of the median of the gaussian transform over the spot at scale {@param s} */
+    public static String gMedian(double s) {
+        return "G median " + fmt(s);
+    }
+
+    public static String lMedian(double s) {
+        return "L median " + fmt(s);
+    }
+
+    /** @return name of the maximal value of the gaussian transform over the spot at scale {@param s} */
+    public static String gMax(double s) {
+        return "G max " + fmt(s);
+    }
+
+    /** @return name of the blob scale among the scales {@param scales} */
+    public static String blobScale(double[] scales) {
+        StringBuilder sb = new StringBuilder("blob scale ");
+        for (int i = 0; i < scales.length; ++i) sb.append(i == 0 ? "" : ",").append(fmt(scales[i]));
+        return sb.toString();
+    }
+
+    /** @return scales of a blob scale feature {@param name} (see {@link #blobScale}), null if it is not a blob scale feature */
+    public static double[] blobScales(String name) {
+        if (!name.startsWith("blob scale ")) return null;
+        try {
+            return java.util.Arrays.stream(name.substring("blob scale ".length()).split(",")).mapToDouble(Double::parseDouble).toArray();
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** @return name of the brightness reference of the spots: median gaussian value (or median laplacian value without gaussian transform) */
+    public static String brightness(Config c) {
+        return c.gaussian ? gMedian(c.gaussianScale) : lMedian(c.laplacianScale);
+    }
+
+    /** @return names of the features, without duplicates (e.g. a reference value and the median value at the same scale) */
     public static String[] featureNames(Config c) {
-        List<String> res = new ArrayList<>();
-        if (c.gaussian) res.add(G_MEDIAN);
-        if (c.laplacian) res.add(L_MEDIAN);
-        if (c.gaussian) res.add(G_MAX);
+        java.util.LinkedHashSet<String> res = new java.util.LinkedHashSet<>();
+        if (c.gaussian) res.add(gMedian(c.gaussianScale));
+        if (c.laplacian) res.add(lMedian(c.laplacianScale));
+        if (c.gaussian) res.add(gMax(c.gaussianScale));
         res.add(LOG_SIZE);
-        if (c.laplacian) res.add(BLOB_SCALE);
+        if (c.laplacian) res.add(blobScale(c.scales));
         for (double s : c.scales) {
             if (c.center) {
                 if (c.gaussian) res.add("G " + fmt(s));
@@ -57,8 +95,8 @@ public class SpotFeatures {
                 if (c.hessian) res.add("SI " + fmt(s));
             }
             if (c.median) {
-                if (c.gaussian) res.add("G median " + fmt(s));
-                if (c.laplacian) res.add("L median " + fmt(s));
+                if (c.gaussian) res.add(gMedian(s));
+                if (c.laplacian) res.add(lMedian(s));
                 if (c.hessian) res.add("SI median " + fmt(s));
             }
         }
@@ -72,8 +110,8 @@ public class SpotFeatures {
      * @return features of each region, see {@link #featureNames}
      */
     public static double[][] intensityFeatures(Image source, List<Region> regions, Function<Region, SegmentedObject> bacterium, SegmentedObject defaultObject, Config c) {
-        int n = featureNames(c).length;
-        double[][] res = new double[regions.size()][n];
+        String[] names = featureNames(c);
+        double[][] res = new double[regions.size()][names.length];
         if (regions.isEmpty()) return res;
         Map<Double, Image> gauss = new HashMap<>(), lap = new HashMap<>();
         Function<Double, Image> G = s -> gauss.computeIfAbsent(s, ss -> {
@@ -109,34 +147,34 @@ public class SpotFeatures {
             p.translateRev(source);
             p.ensureWithinBounds(source.getBoundingBox().resetOffset());
             double z = p.numDimensions() > 2 ? p.get(2) : 0;
-            int o = 0;
+            Map<String, Double> v = new HashMap<>();
             if (c.gaussian) {
                 double[] gq = BasicMeasurements.getQuantileValue(r, G.apply(c.gaussianScale), 0.5, 1);
-                res[i][o++] = nG.applyAsDouble(gq[0]);
-                if (c.laplacian) res[i][o++] = nL.applyAsDouble(BasicMeasurements.getQuantileValue(r, L.apply(c.laplacianScale), 0.5)[0]);
-                res[i][o++] = nG.applyAsDouble(gq[1]);
-            } else if (c.laplacian) res[i][o++] = nL.applyAsDouble(BasicMeasurements.getQuantileValue(r, L.apply(c.laplacianScale), 0.5)[0]);
-            res[i][o++] = Math.log(Math.max(1, r.size()));
-            int blobIdx = c.laplacian ? o++ : -1;
+                v.put(gMedian(c.gaussianScale), nG.applyAsDouble(gq[0]));
+                v.put(gMax(c.gaussianScale), nG.applyAsDouble(gq[1]));
+            }
+            if (c.laplacian) v.put(lMedian(c.laplacianScale), nL.applyAsDouble(BasicMeasurements.getQuantileValue(r, L.apply(c.laplacianScale), 0.5)[0]));
+            v.put(LOG_SIZE, Math.log(Math.max(1, r.size())));
             double bestNL = Double.NEGATIVE_INFINITY, blobScale = Double.NaN;
             for (double s : c.scales) {
                 double l = c.laplacian ? L.apply(s).getPixel(p.get(0), p.get(1), z) : Double.NaN;
                 if (c.center) {
-                    if (c.gaussian) res[i][o++] = nG.applyAsDouble(G.apply(s).getPixel(p.get(0), p.get(1), z));
-                    if (c.laplacian) res[i][o++] = nL.applyAsDouble(l);
-                    if (c.hessian) res[i][o++] = SI.apply(s).getPixel(p.get(0), p.get(1), z);
+                    if (c.gaussian) v.put("G " + fmt(s), nG.applyAsDouble(G.apply(s).getPixel(p.get(0), p.get(1), z)));
+                    if (c.laplacian) v.put("L " + fmt(s), nL.applyAsDouble(l));
+                    if (c.hessian) v.put("SI " + fmt(s), (double) SI.apply(s).getPixel(p.get(0), p.get(1), z));
                 }
                 if (c.median) {
-                    if (c.gaussian) res[i][o++] = nG.applyAsDouble(BasicMeasurements.getQuantileValue(r, G.apply(s), 0.5)[0]);
-                    if (c.laplacian) res[i][o++] = nL.applyAsDouble(BasicMeasurements.getQuantileValue(r, L.apply(s), 0.5)[0]);
-                    if (c.hessian) res[i][o++] = BasicMeasurements.getQuantileValue(r, SI.apply(s), 0.5)[0];
+                    if (c.gaussian) v.computeIfAbsent(gMedian(s), k -> nG.applyAsDouble(BasicMeasurements.getQuantileValue(r, G.apply(s), 0.5)[0]));
+                    if (c.laplacian) v.computeIfAbsent(lMedian(s), k -> nL.applyAsDouble(BasicMeasurements.getQuantileValue(r, L.apply(s), 0.5)[0]));
+                    if (c.hessian) v.put("SI median " + fmt(s), BasicMeasurements.getQuantileValue(r, SI.apply(s), 0.5)[0]);
                 }
                 if (c.laplacian && s * s * l > bestNL) {
                     bestNL = s * s * l;
                     blobScale = s;
                 }
             }
-            if (blobIdx >= 0) res[i][blobIdx] = blobScale;
+            if (c.laplacian) v.put(blobScale(c.scales), blobScale);
+            for (int k = 0; k < names.length; ++k) res[i][k] = v.get(names[k]);
         }
         return res;
     }

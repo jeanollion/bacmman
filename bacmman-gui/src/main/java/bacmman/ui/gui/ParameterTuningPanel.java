@@ -650,8 +650,8 @@ public class ParameterTuningPanel {
             OptimizationSettings.Fit f = fits.get(r);
             switch (c) {
                 case 0: return f.selected;
-                case 1: return f.task.name().toLowerCase() + " model: " + String.join(" › ", f.path.subList(Math.max(0, f.path.size() - 3), f.path.size()));
-                default: return f.status == null ? "fitted" : f.fallback ? "fallback" : "not fitted";
+                case 1: return (bacmman.processing.optimization.ModelFitting.TASK.TRACK_LENGTH.equals(f.task) ? "track length: " : f.task.name().toLowerCase() + " model: ") + String.join(" › ", f.path.subList(Math.max(0, f.path.size() - 3), f.path.size()));
+                default: return f.status == null ? "fitted" : f.fallback ? "fallback" : f.modified ? "modified" : "not fitted";
             }
         }
         @Override public void setValueAt(Object value, int r, int c) {

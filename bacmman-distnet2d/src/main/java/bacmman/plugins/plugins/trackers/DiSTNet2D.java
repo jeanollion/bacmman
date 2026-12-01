@@ -269,11 +269,14 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         double tol = linkDistanceTolerance.getDoubleValue(), scale = Math.max(1, tol);
         setLinkerParameter(pp, "Distance Scale", scale);
         setLinkerParameter(pp, "Max. Distance", tol / scale);
-        setLinkerParameter(pp, "Maximum Frame Gap", nGaps.getIntValue());
-        setLinkerParameter(pp, "Max. Gap Distance", tol / scale);
+        setLinkerParameter(pp, "Allow Gaps", nGaps.getIntValue() > 0);
+        if (nGaps.getIntValue() > 0) {
+            setLinkerParameter(pp, "Maximum Frame Gap", nGaps.getIntValue());
+            setLinkerParameter(pp, "Max. Gap Distance", tol / scale);
+        }
         setLinkerParameter(pp, "Distance Cost", linkCalibration.getSelected() ? 0 : 1); // the calibrated link evidence includes the pointing distance
-        setLinkerParameter(pp, "Allow splitting", true);
-        setLinkerParameter(pp, "Allow merging", allowMerge.getSelected());
+        setLinkerParameter(pp, "Allow Splits", true);
+        setLinkerParameter(pp, "Allow Merges", allowMerge.getSelected());
         setLinkerParameter(pp, "Object Selection", "NONE");
         setLinkerParameter(pp, "Time Limit", 30);
         return pp.instantiatePlugin();

@@ -104,7 +104,7 @@ public class StructuredCostLearnerTest {
     public void trackLengthCostScalesWithTheMean() { // relative standard deviation: the cost depends on length / mean
         bacmman.plugins.plugins.linkers.ILPLinker l = new bacmman.plugins.plugins.linkers.ILPLinker();
         bacmman.configuration.parameters.Parameter root = new bacmman.configuration.parameters.GroupParameter("root", l.getParameters());
-        ProcessingOptimizationBenchmark.findChoice(root, "Expected Track Length").setSelectedItem("GAUSSIAN");
+        ProcessingOptimizationBenchmark.setTrackLength(root, "GAUSSIAN");
         bacmman.configuration.parameters.NumberParameter<?> mean = (bacmman.configuration.parameters.NumberParameter<?>) ProcessingOptimizationBenchmark.findByName(root, "Mean Length");
         mean.setValue(10);
         bacmman.processing.linking.TrackLengthDistribution d10 = l.getCosts().trackLength;

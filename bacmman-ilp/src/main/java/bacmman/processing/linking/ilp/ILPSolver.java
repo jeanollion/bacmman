@@ -17,7 +17,7 @@ import static bacmman.processing.linking.EventProbabilityProvider.EVENT.*;
 /**
  * Compact global linking model solved with OR-Tools CP-SAT: one variable per object and per candidate link. Each weakly connected component of the candidate graph is solved independently (exact).
  * <p>Variables: x_v (object kept), x_e (link selected), split s_v, merge m_v, appear a_v (kept, no previous link), disappear d_v (kept, no next link).</p>
- * <p>Constraints: a link implies both objects; splits / merges only between successive frames, at most {@link ILPCosts#maxChildren} children / parents; no many-to-many link (a link cannot start at a split and end at a merge); without split (resp. merge) an object has at most one next (resp. previous) link; pinned links are selected.</p>
+ * <p>Constraints: a link implies both objects; splits / merges only between successive frames, at most {@link ILPCosts#maxChildren} children and {@link ILPCosts#maxParents} parents; no many-to-many link (a link cannot start at a split and end at a merge); without split (resp. merge) an object has at most one next (resp. previous) link; pinned links are selected.</p>
  * <p>Objective: see {@link ILPCosts}. Event probabilities, if provided by the problem, add -w·log(p) to the corresponding indicator: no previous link → a_v, several previous links → m_v, one previous link at frame difference g → link with g ending at a non-merge object (and symmetric forward).</p>
  */
 public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S> {
@@ -87,7 +87,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
     }
 
     /**
-     * A component whose links are all pinned and that is a valid solution as it is (every object linked; continuations, and splits / merges between successive frames when allowed, at most {@link ILPCosts#maxChildren} children or parents, no many-to-many link; no exclusive group, no track-level term) is kept without solving (e.g. the consistent part of a first linking, see {@link bacmman.processing.linking.LinkingProblem#addPinnedLink(GraphObject, GraphObject, boolean)})
+     * A component whose links are all pinned and that is a valid solution as it is (every object linked; continuations, and splits / merges between successive frames when allowed, at most {@link ILPCosts#maxChildren} children or {@link ILPCosts#maxParents} parents, no many-to-many link; no exclusive group, no track-level term) is kept without solving (e.g. the consistent part of a first linking, see {@link bacmman.processing.linking.LinkingProblem#addPinnedLink(GraphObject, GraphObject, boolean)})
      * @return whether the component was decided
      */
     boolean solvePinned(int[] nodes) {
@@ -96,7 +96,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         for (int v : nodes) {
             int[] in = graph.incoming(v), out = graph.outgoing(v);
             if (in.length + out.length == 0) return false;
-            int maxOut = problem.allowSplit() ? Math.max(1, costs.maxChildren) : 1, maxIn = problem.allowMerge() ? Math.max(1, costs.maxChildren) : 1;
+            int maxOut = problem.allowSplit() ? Math.max(1, costs.maxChildren) : 1, maxIn = problem.allowMerge() ? Math.max(1, costs.maxParents) : 1;
             if (out.length > maxOut || in.length > maxIn) return false;
             for (int e : out) {
                 CandidateGraph.Edge ed = graph.edges.get(e);
@@ -362,8 +362,8 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             int in = inCount.getOrDefault(v, 0), out = outCount.getOrDefault(v, 0);
             if (in == 0) c += round(appearCost(v));
             if (out == 0) c += round(disappearCost(v));
-            if (out >= 2) c += round(costs.splitCost + eventCost(v, true, MULTIPLE, 1)) + (costs.maxChildren > 2 ? round(costs.extraChildCost) * (out - 2) : 0);
-            if (in >= 2) c += round(costs.mergeCost + eventCost(v, false, MULTIPLE, 1)) + (costs.maxChildren > 2 ? round(costs.extraChildCost) * (in - 2) : 0);
+            if (out >= 2) c += round(costs.splitCost + eventCost(v, true, MULTIPLE, 1)) + round(costs.extraLinkCost(true)) * (out - 2);
+            if (in >= 2) c += round(costs.mergeCost + eventCost(v, false, MULTIPLE, 1)) + round(costs.extraLinkCost(false)) * (in - 2);
         }
         return c;
     }
@@ -463,9 +463,9 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                     for (int e : out) c.setCoefficient(xe.get(e), -1);
                 }
             }
-            int maxCh = Math.max(2, costs.maxChildren);
             for (int v : nodes) {
                 for (boolean forward : new boolean[]{true, false}) {
+                    int maxCh = costs.maxLinks(forward);
                     int[] edges = filter(forward ? graph.outgoing(v) : graph.incoming(v), allowed);
                     if (edges.length == 0) continue;
                     long nSucc = Arrays.stream(edges).filter(e -> graph.edges.get(e).frameDiff == 1).count();
@@ -482,12 +482,12 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                     double c = round((forward ? costs.splitCost : costs.mergeCost) + eventCost(v, forward, MULTIPLE, 1));
                     o.setCoefficient(ev, c);
                     attached.add(new Object[]{v, ev, c});
-                    if (maxCh > 2 && costs.extraChildCost != 0 && nSucc > 2) {
+                    if (costs.extraLinkCost(forward) != 0 && nSucc > 2) {
                         com.google.ortools.linearsolver.MPVariable ex = lp.makeNumVar(0, maxCh - 2, "ex");
                         com.google.ortools.linearsolver.MPConstraint exc = lp.makeConstraint(-2, Double.POSITIVE_INFINITY); // ex - Σ >= -2
                         exc.setCoefficient(ex, 1);
                         for (int e : edges) exc.setCoefficient(xe.get(e), -1);
-                        double cx = round(costs.extraChildCost);
+                        double cx = round(costs.extraLinkCost(forward));
                         o.setCoefficient(ex, cx);
                         attached.add(new Object[]{v, ex, cx});
                     }
@@ -521,11 +521,11 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                     c.setCoefficient(ss, 1);
                     c.setCoefficient(mm, 1);
                 }
-                if (ed.eventOnly) { // x_e <= s + m
+                if (ed.eventOnly) { // x_e <= s + m (split: within the split distance, merge: within the merge distance)
                     com.google.ortools.linearsolver.MPConstraint c = lp.makeConstraint(Double.NEGATIVE_INFINITY, 0);
                     c.setCoefficient(v, 1);
-                    if (ss != null) c.setCoefficient(ss, -1);
-                    if (mm != null) c.setCoefficient(mm, -1);
+                    if (ss != null && problem.canBeSplitLink(ed.squareDistance)) c.setCoefficient(ss, -1);
+                    if (mm != null && problem.canBeMergeLink(ed.squareDistance)) c.setCoefficient(mm, -1);
                 }
                 for (boolean bw : new boolean[]{true, false}) { // single-link probabilities: y >= x_e - event
                     double cost = round(bw ? eventCost(ed.target, false, SINGLE, ed.frameDiff) : eventCost(ed.source, true, SINGLE, ed.frameDiff));
@@ -708,15 +708,14 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
             obj.addTerm(var, scale(edgeCost[e]));
         }
         boolean split = problem.allowSplit(), merge = problem.allowMerge();
-        int maxChildren = Math.max(2, costs.maxChildren);
         Map<Integer, BoolVar> s = new HashMap<>(), m = new HashMap<>();
         for (int v : nodes) {
             BoolVar xv = x.get(v);
             obj.addTerm(xv, scale(nodeCost[v]));
             int[] out = filter(graph.outgoing(v), allowed), in = filter(graph.incoming(v), allowed);
             // split
-            s.put(v, eventVariable(model, obj, v, true, out, xe, split, maxChildren));
-            m.put(v, eventVariable(model, obj, v, false, in, xe, merge, maxChildren));
+            s.put(v, eventVariable(model, obj, v, true, out, xe, split, costs.maxLinks(true)));
+            m.put(v, eventVariable(model, obj, v, false, in, xe, merge, costs.maxLinks(false)));
             // appear / disappear
             addAppearDisappear(model, obj, v, xv, in, xe, true);
             addAppearDisappear(model, obj, v, xv, out, xe, false);
@@ -744,11 +743,12 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
                 if (mm != null) model.addBoolOr(new Literal[]{var.not(), mm.not()});
             }
             if (ss != null && mm != null) model.addBoolOr(new Literal[]{var.not(), ss.not(), mm.not()}); // no many-to-many
-            if (ed.eventOnly) { // only a split or merge link
-                if (ss == null && mm == null) model.addEquality(var, 0);
-                else if (ss == null) model.addImplication(var, mm);
-                else if (mm == null) model.addImplication(var, ss);
-                else model.addBoolOr(new Literal[]{var.not(), ss, mm});
+            if (ed.eventOnly) { // only a split link (within the split distance) or merge link (within the merge distance)
+                BoolVar sOk = ss != null && problem.canBeSplitLink(ed.squareDistance) ? ss : null, mOk = mm != null && problem.canBeMergeLink(ed.squareDistance) ? mm : null;
+                if (sOk == null && mOk == null) model.addEquality(var, 0);
+                else if (sOk == null) model.addImplication(var, mOk);
+                else if (mOk == null) model.addImplication(var, sOk);
+                else model.addBoolOr(new Literal[]{var.not(), sOk, mOk});
             }
             // single-link probabilities
             double cBW = eventCost(ed.target, false, SINGLE, ed.frameDiff);
@@ -1017,11 +1017,11 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         model.addLessOrEqual(c2, 1);
         double eventCost = (forward ? costs.splitCost : costs.mergeCost) + eventCost(v, forward, MULTIPLE, 1);
         obj.addTerm(ev, scale(eventCost));
-        if (maxChildren > 2 && costs.extraChildCost != 0 && nSuccessive > 2) { // cost per child beyond 2
+        if (maxChildren > 2 && costs.extraLinkCost(forward) != 0 && nSuccessive > 2) { // cost per child (parent) beyond 2
             IntVar extra = model.newIntVar(0, maxChildren - 2, (forward ? "xs" : "xm") + v);
             // extra >= sum - 2
             model.addGreaterOrEqual(LinearExpr.newBuilder().add(extra).addTerm(sumE, -1).add(2), 0);
-            obj.addTerm(extra, scale(costs.extraChildCost));
+            obj.addTerm(extra, scale(costs.extraLinkCost(forward)));
         }
         return ev;
     }

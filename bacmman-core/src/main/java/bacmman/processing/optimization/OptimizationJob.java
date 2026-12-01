@@ -473,14 +473,14 @@ public class OptimizationJob implements Runnable {
      * Fits the selected models on the curated data (object model: curated data of the segmentation, link model: curated data of the tracking; the other if empty) and stores them in {@param pipeline}, before the stages: the fitted models are recorded as optimized values of the run
      */
     void fitModels(PluginParameter<ProcessingPipeline> pipeline, Set<ModelFitting.TASK> tasks, List<CuratedTracks.Track> segTrain, List<CuratedTracks.Track> trackTrain, OptimizationProblem segProblem, OptimizationProblem trackProblem) {
-        bacmman.processing.tracking_evaluation.ObjectMatcher matcher = ModelFitting.matcher(pipeline, trackProblem, segProblem);
+        bacmman.processing.tracking_evaluation.ObjectMatcher matcher = tasks.contains(ModelFitting.TASK.OBJECT) || tasks.contains(ModelFitting.TASK.LINK) ? ModelFitting.matcher(pipeline, trackProblem, segProblem) : null;
         for (ModelFitting.TASK t : ModelFitting.TASK.values()) {
             if (!tasks.contains(t) || cancelled) continue;
             List<CuratedTracks.Track> tracks = ModelFitting.TASK.OBJECT.equals(t) ? (segTrain.isEmpty() ? trackTrain : segTrain) : (trackTrain.isEmpty() ? segTrain : trackTrain);
             if (tracks.isEmpty()) throw new IllegalArgumentException("No curated track to fit the " + t.name().toLowerCase() + " model");
             List<String> path = ModelFitting.fittableModels(pipeline).get(t);
             Object before = path == null ? null : OptimizationRun.getValue(new ParameterSpec(path).get(pipeline));
-            Map<List<String>, LogisticModel> fitted = ModelFitting.fit(pipeline, run.objectClassIdx, matcher, tracks, EnumSet.of(t), log);
+            Map<List<String>, Object> fitted = ModelFitting.fit(pipeline, run.objectClassIdx, matcher, tracks, EnumSet.of(t), log);
             synchronized (run) {
                 for (List<String> p : fitted.keySet()) {
                     if (before != null) run.initialValues.put(p, before);

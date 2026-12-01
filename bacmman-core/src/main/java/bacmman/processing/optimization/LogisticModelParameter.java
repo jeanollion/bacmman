@@ -6,26 +6,15 @@ import java.util.function.Supplier;
 import bacmman.configuration.parameters.*;
 
 /**
- * Logistic model stored in the configuration (feature names, intercept, one coefficient per standardized feature, mean and standard deviation of each feature): p = sigmoid(intercept + Σ coef_i (x_i - mean_i) / sd_i). The features are defined by the plugin that holds the model.
+ * Logistic model stored in the configuration ({@link LogisticModelGroup}: intercept, and for each variable: feature name, coefficient of the standardized feature, mean and standard deviation of the feature): p = sigmoid(intercept + Σ coef_i (x_i - mean_i) / sd_i). The features are defined by the plugin that holds the model; the settings of their computation with which the model was fitted are an internal value of the group.
  * The model is <em>fitted</em> if it has exactly the features expected by the plugin (see {@link #setExpectedFeatures}), in any order. It is a <em>fallback</em> if its features are a part of the expected features (e.g. fitted on a dataset that does not contain all the features of the settings): it can be used (the other features are ignored), but should be fitted again on the wanted training data. Otherwise (empty model, model with features that the settings do not compute, other feature settings) it is not fitted: the parameter is invalid and the model cannot be used until it is fitted again
  */
 public class LogisticModelParameter {
-    public static final String SEPARATOR = "; ";
-    final TextParameter features = new TextParameter("Features", "", true, true).setHint("Names of the features of the model, in the order of the values below (separated by \"" + SEPARATOR + "\"). Set when the model is fitted");
-    final TextParameter settings = new TextParameter("Feature Settings", "", true, true).setHint("Settings of the computation of the features that are not given by their names (e.g. scales of the reference values, background estimation). Set when the model is fitted: the model is not fitted for other settings");
-    final NumberParameter intercept = new NumberParameter<>("Intercept", 6, 0).setHint("Intercept of the logistic model");
-    final ArrayNumberParameter coefficients = array("Coefficients", "Coefficient of each standardized feature");
-    final ArrayNumberParameter means = array("Feature Means", "Mean of each feature (standardization)");
-    final ArrayNumberParameter sds = array("Feature Standard Deviations", "Standard deviation of each feature (standardization)");
-    final GroupParameter group;
+    final LogisticModelGroup group;
     Supplier<String[]> expectedFeatures;
     Supplier<String> expectedSettings;
     /** instances by group (instances with validation): status of a group of a configuration tree */
-    static final Map<GroupParameter, LogisticModelParameter> INSTANCES = Collections.synchronizedMap(new WeakHashMap<>());
-
-    static ArrayNumberParameter array(String name, String hint) {
-        return new ArrayNumberParameter(name, -1, new BoundedNumberParameter("Value", 6, 0, null, null)).setHint(hint + ", in the order of the features of the model (see <em>Features</em>)");
-    }
+    static final Map<LogisticModelGroup, LogisticModelParameter> INSTANCES = Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * @param name name of the group
@@ -36,14 +25,24 @@ public class LogisticModelParameter {
     }
 
     LogisticModelParameter(String name, String hint, boolean validation) {
-        group = new GroupParameter(name, features, settings, intercept, coefficients, means, sds).setHint(hint + "<br />Fitted on curated data: Parameter Tuning tab (the model is fitted before the other parameters are optimized), or on the default dataset of the plugin (if it contains the features of the settings): right-click on this parameter. The model is not fitted (invalid parameter) if it does not have exactly the features of the current settings");
-        if (validation) INSTANCES.put(group, this);
-        if (validation) group.addValidationFunction(g -> { // content of g: the group may be a copy of the group of this instance
-            if (g == group) return getStatus() == null;
-            LogisticModelParameter copy = new LogisticModelParameter(g.getName(), "", false).setExpectedFeatures(expectedFeatures).setExpectedSettings(expectedSettings);
-            ParameterUtils.setContent(copy.group.getChildren(), g.getChildren());
-            return copy.getStatus() == null;
-        });
+        this(new LogisticModelGroup(name), hint, validation);
+    }
+
+    LogisticModelParameter(LogisticModelGroup group, String hint, boolean validation) {
+        this.group = group;
+        if (hint != null) group.setHint(hint + "<br />Values that differ from the last fitted model (e.g. edited by hand) are shown in blue.<br />How to fit it: in the Parameter Tuning tab, on curated data (the model is fitted before the other parameters are optimized), or by right-clicking on this parameter: <em>Fit on default dataset</em> (data provided with the plugin, only if it contains the features of the current settings). The parameter is shown as invalid (not fitted) when the settings of the features changed since the model was fitted: fit it again.<br />Technical: the settings with which the model was fitted are stored with it (not editable); a model fitted on a part of the features of the current settings (fallback, e.g. on the default dataset) is valid and ignores the other features");
+        if (validation) {
+            INSTANCES.put(group, this);
+            group.addValidationFunction(g -> { // g may be a copy of the group of this instance
+                if (g == group) return getStatus() == null;
+                return wrap(g).getStatus() == null;
+            });
+        }
+    }
+
+    /** @return wrapper of {@param g} (a copy of the group of this instance) with the same expected features and settings */
+    LogisticModelParameter wrap(LogisticModelGroup g) {
+        return new LogisticModelParameter(g, null, false).setExpectedFeatures(expectedFeatures).setExpectedSettings(expectedSettings);
     }
 
     /**
@@ -64,12 +63,12 @@ public class LogisticModelParameter {
 
     /** @return settings of the features with which the stored model was fitted (empty: none) */
     public String getSettings() {
-        return settings.getValue() == null ? "" : settings.getValue();
+        return group.getSettings();
     }
 
     /** @param featureSettings settings of the features with which the stored model was fitted */
     public LogisticModelParameter setSettings(String featureSettings) {
-        settings.setValue(featureSettings == null ? "" : featureSettings);
+        group.setSettings(featureSettings);
         return this;
     }
 
@@ -80,22 +79,22 @@ public class LogisticModelParameter {
         return s == null ? "" : s;
     }
 
-    public GroupParameter getParameter() {
+    /** @return null if the current values are those of the last fitted model, otherwise a description of the modifications (e.g. coefficient edited by hand) */
+    public String getModificationStatus() {
+        return group.describeModification();
+    }
+
+    public LogisticModelGroup getParameter() {
         return group;
     }
 
     public boolean isEmpty() {
-        return coefficients.getArrayDouble().length == 0;
+        return group.isEmpty();
     }
 
     /** @return names of the features of the stored model (empty if none) */
     public String[] getFeatureNames() {
-        return featureNames(features.getValue());
-    }
-
-    static String[] featureNames(String text) {
-        if (text == null || text.trim().isEmpty()) return new String[0];
-        return Arrays.stream(text.split(SEPARATOR.trim())).map(String::trim).toArray(String[]::new);
+        return group.getNames();
     }
 
     /** @return null if the model is fitted for the expected features (or if no features are expected), otherwise the reason why it is not fitted */
@@ -112,14 +111,13 @@ public class LogisticModelParameter {
 
     /**
      * @param names names of the features expected by the plugin
-     * @return null if the model has exactly these features, otherwise the reason why it is not fitted
+     * @return null if the model is fitted for these features (all of them, or a part of them: fallback), otherwise the reason why it is not fitted
      */
     public String getStatus(String[] names) {
         if (isEmpty()) return group.getName() + ": not fitted";
         String[] stored = getFeatureNames();
-        int n = coefficients.getArrayDouble().length;
-        if (stored.length != n || means.getArrayDouble().length != n || sds.getArrayDouble().length != n) return group.getName() + ": not fitted (inconsistent model: " + stored.length + " feature names, " + n + " coefficients, " + means.getArrayDouble().length + " means, " + sds.getArrayDouble().length + " standard deviations)";
         Set<String> s = new LinkedHashSet<>(Arrays.asList(stored)), e = new LinkedHashSet<>(Arrays.asList(names));
+        if (s.size() != stored.length) return group.getName() + ": not fitted (duplicated variable names)";
         if (e.containsAll(s)) { // fitted, or fallback (part of the features)
             String es;
             try {
@@ -160,7 +158,7 @@ public class LogisticModelParameter {
     }
 
     /** @return fallback status of a group storing a model in a configuration tree (see {@link #getFallbackStatus()}), null if fitted or unknown */
-    public static String getFallbackStatus(GroupParameter group) {
+    public static String getFallbackStatus(LogisticModelGroup group) {
         LogisticModelParameter p = INSTANCES.get(group);
         return p == null ? null : p.getFallbackStatus();
     }
@@ -172,11 +170,11 @@ public class LogisticModelParameter {
     public LogisticModel getModel(String[] names) {
         if (getStatus(names) != null) return null;
         String[] stored = getFeatureNames();
-        double[] c = coefficients.getArrayDouble(), m = means.getArrayDouble(), sd = sds.getArrayDouble();
+        double[] c = group.getCoefficients(), m = group.getMeans(), sd = group.getSds();
         Map<String, Integer> idx = new HashMap<>();
         for (int i = 0; i < stored.length; ++i) idx.put(stored[i], i);
         double[] coef = new double[names.length + 1], mm = new double[names.length], ss = new double[names.length];
-        coef[0] = intercept.getDoubleValue();
+        coef[0] = group.getIntercept();
         for (int i = 0; i < names.length; ++i) {
             Integer j = idx.get(names[i]);
             if (j == null) { // fallback model: feature not used
@@ -185,7 +183,7 @@ public class LogisticModelParameter {
             }
             coef[i + 1] = c[j];
             mm[i] = m[j];
-            ss[i] = sd[j];
+            ss[i] = sd[j] > 0 ? sd[j] : 1;
         }
         return LogisticModel.of(names, mm, ss, coef);
     }
@@ -194,64 +192,45 @@ public class LogisticModelParameter {
      * @return the model with the features and the order in which they are stored, null if empty
      */
     public LogisticModel getStoredModel() {
-        if (isEmpty() || getFeatureNames().length != coefficients.getArrayDouble().length) return null;
-        double[] c = coefficients.getArrayDouble();
-        double[] coef = new double[c.length + 1];
-        coef[0] = intercept.getDoubleValue();
-        System.arraycopy(c, 0, coef, 1, c.length);
-        return LogisticModel.of(getFeatureNames(), means.getArrayDouble(), sds.getArrayDouble(), coef);
+        return getStoredModel(group);
     }
 
+    /** sets the model (null: empty model). The settings are unchanged */
     public LogisticModelParameter setModel(LogisticModel m) {
-        setModel(this, m);
+        setModel(group, m, null);
         return this;
     }
 
-    static void setModel(LogisticModelParameter p, LogisticModel m) {
-        if (m == null) {
-            p.features.setValue("");
-            p.settings.setValue("");
-            p.coefficients.setValue(new double[0]);
-            p.means.setValue(new double[0]);
-            p.sds.setValue(new double[0]);
-            p.intercept.setValue(0);
-            return;
-        }
-        double[] coef = m.getCoefficients();
-        p.features.setValue(String.join(SEPARATOR, m.names));
-        p.intercept.setValue(coef[0]);
-        p.coefficients.setValue(Arrays.copyOfRange(coef, 1, coef.length));
-        p.means.setValue(m.getMean());
-        p.sds.setValue(m.getSd());
+    /** @return whether {@param p} is a parameter storing a logistic model (see {@link #getParameter()}) */
+    public static boolean isModelGroup(bacmman.configuration.parameters.Parameter p) {
+        return p instanceof LogisticModelGroup;
     }
 
-    /** @return whether {@param p} is a group parameter storing a logistic model (see {@link #getParameter()}) */
-    public static boolean isModelGroup(Parameter p) {
-        if (!(p instanceof GroupParameter)) return false;
-        List<Parameter> c = ((GroupParameter) p).getChildren();
-        return c.size() == 6 && "Features".equals(c.get(0).getName()) && "Feature Settings".equals(c.get(1).getName()) && "Intercept".equals(c.get(2).getName()) && "Feature Standard Deviations".equals(c.get(5).getName());
-    }
-
-    /** sets the model stored in group parameter {@param group} (see {@link #getParameter()}), e.g. a group found in a configuration tree by name. The feature settings are unchanged */
-    public static void setModel(GroupParameter group, LogisticModel m) {
+    /** sets the model stored in {@param group}, e.g. a group found in a configuration tree by name. The feature settings are unchanged */
+    public static void setModel(LogisticModelGroup group, LogisticModel m) {
         setModel(group, m, null);
     }
 
     /**
+     * @param m model, null: empty model (settings cleared)
      * @param featureSettings settings of the features with which the model was fitted (null: unchanged)
      */
-    public static void setModel(GroupParameter group, LogisticModel m, String featureSettings) {
-        LogisticModelParameter p = new LogisticModelParameter(group.getName(), "", false);
-        ParameterUtils.setContent(p.group.getChildren(), group.getChildren());
-        p.setModel(m);
-        if (featureSettings != null) p.setSettings(featureSettings);
-        ParameterUtils.setContent(group.getChildren(), p.group.getChildren());
+    public static void setModel(LogisticModelGroup group, LogisticModel m, String featureSettings) {
+        if (m == null) group.clear();
+        else {
+            double[] coef = m.getCoefficients();
+            group.set(coef[0], m.names, Arrays.copyOfRange(coef, 1, coef.length), m.getMean(), m.getSd());
+        }
+        if (featureSettings != null) group.setSettings(featureSettings);
     }
 
-    /** @return the model stored in group parameter {@param group} (features in stored order), null if empty */
-    public static LogisticModel getStoredModel(GroupParameter group) {
-        LogisticModelParameter p = new LogisticModelParameter(group.getName(), "", false);
-        ParameterUtils.setContent(p.group.getChildren(), group.getChildren());
-        return p.getStoredModel();
+    /** @return the model stored in {@param group} (features in stored order), null if empty */
+    public static LogisticModel getStoredModel(LogisticModelGroup group) {
+        if (group.isEmpty()) return null;
+        double[] c = group.getCoefficients();
+        double[] coef = new double[c.length + 1];
+        coef[0] = group.getIntercept();
+        System.arraycopy(c, 0, coef, 1, c.length);
+        return LogisticModel.of(group.getNames(), group.getMeans(), group.getSds(), coef);
     }
 }

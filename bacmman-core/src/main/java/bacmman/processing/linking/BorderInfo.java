@@ -37,6 +37,33 @@ public interface BorderInfo<S> {
     }
 
     /**
+     * Border defined by the objects of class {@param objectClassIdx} that contain the objects: an object is a start border if its container has no previous object, an end border if it has no next object (divisions and merges included, see {@link #parentEdges}). The container is the parent of this class if it is a parent class of the objects, otherwise the object of this class (child of the first common parent class) that overlaps the object the most, or the closest one (distance between centers) if none overlaps it
+     * @param toSegmentedObject maps a graph object to its segmented object
+     */
+    static <S> BorderInfo<S> containerObjectClass(Function<S, SegmentedObject> toSegmentedObject, int objectClassIdx) {
+        java.util.Map<SegmentedObject, SegmentedObject> cache = new java.util.concurrent.ConcurrentHashMap<>();
+        return parentEdges(s -> {
+            SegmentedObject o = toSegmentedObject.apply(s);
+            if (o == null) return null;
+            SegmentedObject c = cache.computeIfAbsent(o, oo -> {
+                bacmman.data_structure.ExperimentStructure xs = oo.getExperimentStructure();
+                if (xs == null) return oo;
+                if (xs.isChildOf(objectClassIdx, oo.getStructureIdx())) return oo.getParent(objectClassIdx);
+                int common = xs.getFirstCommonParentObjectClassIdx(oo.getStructureIdx(), objectClassIdx);
+                SegmentedObject p = oo.getParent(common);
+                if (p == null) return oo;
+                java.util.List<SegmentedObject> candidates = p.getChildren(objectClassIdx).collect(java.util.stream.Collectors.toList());
+                if (candidates.isEmpty()) return oo;
+                SegmentedObject container = bacmman.data_structure.SegmentedObjectUtils.getContainer(oo.getRegion(), candidates.stream(), null);
+                if (container != null) return container;
+                bacmman.utils.geom.Point center = oo.getRegion().getCenterOrGeomCenter();
+                return candidates.stream().min(java.util.Comparator.comparingDouble(b -> b.getRegion().getCenterOrGeomCenter().distSq(center))).get();
+            });
+            return c == o ? null : c; // no container: border
+        });
+    }
+
+    /**
      * Border defined by edges of a reference parent object (e.g. the bacterium containing a spot): an object is a start border if its reference parent has no previous object, an end border if it has no next object (or if it has no reference parent). Previous / next objects include divisions and merges ({@link SegmentedObjectEditor#getPrevious}, {@link SegmentedObjectEditor#getNext}): a dividing bacterium is not an edge
      * @param getReferenceParent reference parent of a graph object
      */

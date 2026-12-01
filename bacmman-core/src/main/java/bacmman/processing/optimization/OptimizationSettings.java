@@ -140,6 +140,8 @@ public class OptimizationSettings {
         /** null if the stored model is fitted for the current settings, otherwise the reason why it is not, or why it is only a fallback (see {@link #fallback}) */
         public final String status;
         public boolean fallback;
+        /** values modified by hand since the last fit */
+        public boolean modified;
         Fit(List<String> path, ModelFitting.TASK task, boolean selected, String status) {
             this.path = path;
             this.task = task;
@@ -159,10 +161,18 @@ public class OptimizationSettings {
         List<Fit> res = new ArrayList<>();
         ModelFitting.fittableModels(root).forEach((task, path) -> {
             Parameter g = new ParameterSpec(path).get(root);
-            String status = g != null && g.isValid() ? (g instanceof GroupParameter ? LogisticModelParameter.getFallbackStatus((GroupParameter) g) : null) : task.name().toLowerCase() + " model not fitted for the current settings";
+            boolean trackLength = ModelFitting.TASK.TRACK_LENGTH.equals(task);
+            boolean valid = g != null && g.isValid();
+            boolean modified = !trackLength && valid && g instanceof LogisticModelGroup && ((LogisticModelGroup) g).isModified(); // edited by hand since the last fit
+            String status;
+            if (trackLength) status = ((bacmman.processing.linking.TrackLengthParameter) g).getFitStatus();
+            else if (!valid) status = task.name().toLowerCase() + " model not fitted for the current settings";
+            else if (modified) status = ((LogisticModelGroup) g).describeModification();
+            else status = g instanceof LogisticModelGroup ? LogisticModelParameter.getFallbackStatus((LogisticModelGroup) g) : null;
             Boolean sel = fits.get(path);
-            Fit f = new Fit(path, task, sel != null ? sel : status != null, status);
-            f.fallback = status != null && g != null && g.isValid();
+            Fit f = new Fit(path, task, sel != null ? sel : status != null && !trackLength && !modified, status); // values set or modified by hand are kept unless selected
+            f.fallback = !trackLength && !modified && status != null && valid;
+            f.modified = modified || (trackLength && status != null && ((bacmman.processing.linking.TrackLengthParameter) g).getFitStatus().startsWith("modified"));
             res.add(f);
         });
         return res;

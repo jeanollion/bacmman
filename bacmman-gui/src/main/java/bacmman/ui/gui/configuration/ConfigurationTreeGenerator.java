@@ -566,7 +566,7 @@ public class ConfigurationTreeGenerator {
                                 submenu.setEnabled(cia.getConfigID() != null);
                             }
                         }
-                        if (lastO instanceof GroupParameter && bacmman.processing.optimization.LogisticModelParameter.isModelGroup((Parameter) lastO)) addModelFittingItems(path, menu);
+                        if (bacmman.processing.optimization.LogisticModelParameter.isModelGroup((Parameter) lastO) || lastO instanceof bacmman.processing.linking.TrackLengthParameter) addModelFittingItems(path, menu);
                         if (lastO instanceof ProcessingChain) { // optimization
                             Experiment xp = ParameterUtils.getExperiment((Parameter)lastO);
                             Structure s = ParameterUtils.getFirstParameterFromParents(Structure.class, (Parameter)lastO, false);
@@ -760,6 +760,10 @@ public class ConfigurationTreeGenerator {
             if (GUI.getInstance() != null) GUI.getInstance().openParameterTuning(ocIdx, path);
         });
         menu.add(fitCurated);
+        if (bacmman.processing.optimization.ModelFitting.TASK.TRACK_LENGTH.equals(task)) {
+            fitCurated.setToolTipText("<html>Opens the Parameter Tuning tab on this object class with only the expected track length selected:<br>a run fits its mean and standard deviation on the lengths of the curated tracks</html>");
+            return;
+        }
         String status;
         try {
             status = task == null ? "This model is not used by the current settings" : bacmman.processing.optimization.ModelFitting.defaultDatasetStatus(pc, path);
@@ -772,7 +776,7 @@ public class ConfigurationTreeGenerator {
         fitDefault.addActionListener(ae -> {
             try {
                 bacmman.processing.optimization.LogisticModel m = bacmman.processing.optimization.ModelFitting.fitOnDefaultDataset(pc, path);
-                String fallback = bacmman.processing.optimization.LogisticModelParameter.getFallbackStatus((GroupParameter) group);
+                String fallback = bacmman.processing.optimization.LogisticModelParameter.getFallbackStatus((bacmman.processing.optimization.LogisticModelGroup) group);
                 GUI.log("Model " + String.join(" / ", path) + " fitted on the default dataset (" + m.numFeatures() + " features)" + (fallback == null ? "" : ". " + fallback));
                 if (treeModel != null) treeModel.nodeStructureChanged((TreeNode) group);
                 if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);

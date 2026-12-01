@@ -17,10 +17,24 @@ public class ILPCosts {
     public double splitCost = 1;
     /** cost of a merge (object with several previous objects) */
     public double mergeCost = 1;
-    /** maximal number of next objects of a split (resp. previous objects of a merge) */
+    /** maximal number of next objects of a split */
     public int maxChildren = 2;
     /** cost of each child beyond 2 (only if {@link #maxChildren} &gt; 2) */
     public double extraChildCost = 1;
+    /** maximal number of previous objects of a merge */
+    public int maxParents = 2;
+    /** cost of each parent beyond 2 (only if {@link #maxParents} &gt; 2) */
+    public double extraParentCost = 1;
+
+    /** @return maximal number of links of a split ({@param forward}) or of a merge (at least 2) */
+    public int maxLinks(boolean forward) {
+        return Math.max(2, forward ? maxChildren : maxParents);
+    }
+
+    /** @return cost of each link beyond 2 of a split ({@param forward}) or of a merge (0 if at most 2 links) */
+    public double extraLinkCost(boolean forward) {
+        return maxLinks(forward) > 2 ? (forward ? extraChildCost : extraParentCost) : 0;
+    }
     /** whether objects can be discarded. If false, all objects whose quality is above the minimal quality are kept */
     public boolean selectObjects = true;
     /** reward for keeping an object whose quality equals the quality threshold of the problem */
@@ -125,6 +139,8 @@ public class ILPCosts {
         c.mergeCost = mergeCost;
         c.maxChildren = maxChildren;
         c.extraChildCost = extraChildCost;
+        c.maxParents = maxParents;
+        c.extraParentCost = extraParentCost;
         c.selectObjects = selectObjects;
         c.selectionReward = selectionReward;
         c.qualityWeight = qualityWeight;

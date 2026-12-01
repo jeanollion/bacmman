@@ -53,6 +53,21 @@ public class ProcessingOptimizationBenchmark {
         return null;
     }
 
+    /** sets the boolean parameter {@param name} (or the boolean of a conditional parameter); false if not found */
+    static boolean setBoolean(Parameter root, String name, boolean value) {
+        Parameter p = findByName(root, name);
+        if (p instanceof ConditionalParameterAbstract) p = (Parameter) ((ConditionalParameterAbstract<?, ?>) p).getActionableParameter();
+        if (!(p instanceof BooleanParameter)) return false;
+        ((BooleanParameter) p).setSelected(value);
+        return true;
+    }
+
+    /** track-length terms of the linker on, with the expected track length distribution {@param distribution} (e.g. GAUSSIAN) */
+    static void setTrackLength(Parameter root, String distribution) {
+        if (!setBoolean(root, "Track Length", true)) throw new IllegalArgumentException("No track length parameter");
+        findChoice(root, "Distribution").setSelectedItem(distribution);
+    }
+
     static ParameterSpec spec(PluginParameter<ProcessingPipeline> root, String name, double min, double max, boolean log) {
         double f = distanceFactor(root, name);
         name = translate(root, name);
@@ -157,7 +172,8 @@ public class ProcessingOptimizationBenchmark {
     static void setDistances(PluginParameter<ProcessingPipeline> pp, double scale, double maxDistance, int maxGap, double maxGapDistance, double gapPenalty) {
         ParameterSpec.find(pp, "Distance Scale").setValue(scale);
         ParameterSpec.find(pp, "Max. Distance").setValue(maxDistance / scale);
-        ParameterSpec.find(pp, "Maximum Frame Gap").setValue(maxGap);
+        setBoolean(pp, "Allow Gaps", maxGap > 0); // ILPLinker
+        if (maxGap > 0 || findByName(pp, "Allow Gaps") == null) ParameterSpec.find(pp, "Maximum Frame Gap").setValue(maxGap);
         ParameterSpec.find(pp, "Max. Gap Distance").setValue(maxGapDistance / scale);
         ParameterSpec.find(pp, "Gap Distance Penalty").setValue(gapPenalty / scale);
     }
@@ -403,17 +419,21 @@ public class ProcessingOptimizationBenchmark {
                         double lnMean = mode * Math.pow(1 + cv * cv, 1.5); // mean of the log-normal distribution of coefficient of variation cv whose mode is the observed mode
                         lengthInit = logNormal ? new double[]{lnMean, cv * lnMean} : new double[]{mode, sd};
                         log(name, String.format("%s curated interior tracks (training half): %d, length mode: %.1f mean: %.1f sd: %.1f (cv %.2f) histogram: %s -> %s mean %.1f sd %.1f", linkerName, lengths.size(), mode, mean, sd, cv, histogram(lengths), logNormal ? "log-normal" : "gaussian", lengthInit[0], lengthInit[1]));
-                        findChoice(ppL, "Expected Track Length").setSelectedItem(logNormal ? "LOG_NORMAL" : splitGaussian ? "SPLIT_GAUSSIAN" : "GAUSSIAN");
+                        setTrackLength(ppL, logNormal ? "LOG_NORMAL" : splitGaussian ? "SPLIT_GAUSSIAN" : "GAUSSIAN");
                         set(ppL, "Mean Length", lengthInit[0]);
                         set(ppL, "Relative Standard Deviation", lengthInit[1] / lengthInit[0]);
                         if (splitGaussian) set(ppL, "Short-Side Relative Standard Deviation", lengthInit[1] / lengthInit[0]);
                         ((BooleanParameter) findByName(ppL, "Weight Relative to Start / End Costs")).setSelected(true);
                         ParameterSpec.find((Parameter) findByName(ppL, "Track Length"), "Weight").setValue(1.5);
                         String flags = linkerName.substring(4);
-                        findChoice(ppL, "Length Borders").setSelectedItem(flags.contains("F") ? "FRAMES" : flags.contains("N") ? "NONE" : "TRACKER");
+                        findChoice(ppL, "Length Borders").setSelectedItem(flags.contains("F") ? "PARENT" : flags.contains("N") ? "NONE" : "OBJECT_CLASS");
+                        if (!flags.contains("F") && !flags.contains("N")) { // borders of the bacteria (previously given by the tracker)
+                            Parameter bac = findByName(ppL, "Bacteria Object Class"), border = findByName(ppL, "Border Object Class");
+                            ((ObjectClassOrChannelParameter<?>) border).setSelectedClassIdx(((ObjectClassOrChannelParameter<?>) bac).getSelectedClassIdx());
+                        }
                     }
                     if (ilpHQ) {
-                        set(ppL, "Min. High-Quality Objects", 1);
+                        set(ppL, "Min. Reliable Objects", 1);
                         findChoice(ppL, "Method").setSelectedItem("COLUMN_GENERATION");
                     }
                     ObjectiveScore segOnly = evaluateWithMetrics(ppL, oc, test);
@@ -456,7 +476,7 @@ public class ProcessingOptimizationBenchmark {
                         linkSpecs.add(spec(ppL, "Spot Quality Threshold", 1, 10, false));
                     }
                     if (lengthInit != null) { // mean optimized from the curated mode, sd proportional to the mean (constant coefficient of variation), weight
-                        if (findChoice(ppL, "Expected Track Length").getSelectedItem().equals("SPLIT_GAUSSIAN")) { // most likely length near the curated mode, the two sides independent
+                        if (findChoice(ppL, "Distribution").getSelectedItem().equals("SPLIT_GAUSSIAN")) { // most likely length near the curated mode, the two sides independent
                             linkSpecs.add(spec(ppL, "Mean Length", Math.max(1, lengthInit[0] * 0.8), lengthInit[0] * 1.5, true));
                             linkSpecs.add(spec(ppL, "Relative Standard Deviation", 0.1, 1, true));
                             linkSpecs.add(spec(ppL, "Short-Side Relative Standard Deviation", 0.1, 4, true));
@@ -853,7 +873,7 @@ public class ProcessingOptimizationBenchmark {
             for (int k = 0; k < 2; ++k) log(name, String.format("spot probability model without temporal features, %s candidates: log-likelihood %.4f AUC %.4f", k == 0 ? "training" : "test", iModel.meanLogLikelihood(Xi[k], y[k]), iModel.auc(Xi[k], y[k])));
         }
         log(name, "spot probability model JSON: " + model.toJSON().toJSONString());
-        bacmman.processing.optimization.LogisticModelParameter.setModel((GroupParameter) findByName(pp, "Logistic Model"), model);
+        bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Logistic Model"), model);
     }
 
     /** mean and sd of each spot feature over the sources and targets of the training links (NaN ignored) */
@@ -1043,13 +1063,13 @@ public class ProcessingOptimizationBenchmark {
             if (Boolean.getBoolean("ilp.linkMetricUse")) { // the tracker uses the learned spot vector: projection set, NORM vector difference, link model = this model
                 ((TextParameter) findByName(pp, "Vector Projection")).setValue(bacmman.plugins.plugins.trackers.DistanceTracker.vectorProjectionToJSON(ms[0], ms[1], W));
                 findChoice(pp, "Vector Difference").setSelectedItem("NORM");
-                bacmman.processing.optimization.LogisticModelParameter.setModel((GroupParameter) findByName(pp, "Link Logistic Model"), mm);
+                bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Link Logistic Model"), mm);
                 log(name, "link model with the learned metric set in the tracker");
                 return;
             }
         }
         log(name, "link probability model JSON: " + model.toJSON().toJSONString());
-        bacmman.processing.optimization.LogisticModelParameter.setModel((GroupParameter) findByName(pp, "Link Logistic Model"), model);
+        bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Link Logistic Model"), model);
     }
 
     /** @return whether curated object {@param gb} follows {@param ga} by curated links, possibly through curated objects that are not detected */

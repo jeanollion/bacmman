@@ -5,6 +5,7 @@ import bacmman.data_structure.SegmentedObject;
 import bacmman.plugins.AnnotationReviewProvider;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.processing.tracking_evaluation.ObjectMatcher;
+import bacmman.processing.linking.TrackLengthParameter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -13,11 +14,12 @@ import java.util.function.Consumer;
 
 /**
  * Fitting of the models stored in the configuration of a plugin of the processing pipeline ({@link AnnotationReviewProvider}, e.g. the logistic spot and link models of a tracker) on all the curated data: candidates are segmented with the current pipeline (all candidates kept), matched to the curated objects, and a logistic model of their features is fitted, then stored in the pipeline ({@link LogisticModelParameter}).
- * Fitted models are not tuned parameters: in the processing optimization they are fitted first, before the other parameters are optimized. The object model is fitted before the link model (link features may depend on the object model, e.g. log-odds of the objects)
+ * Fitted models are not tuned parameters: in the processing optimization they are fitted first, before the other parameters are optimized. The object model is fitted before the link model (link features may depend on the object model, e.g. log-odds of the objects).
+ * The expected track length of a linking algorithm ({@link TrackLengthParameter}) is also fitted: on the lengths of the curated tracks (no segmentation needed)
  */
 public class ModelFitting {
     static final Logger logger = LoggerFactory.getLogger(ModelFitting.class);
-    public enum TASK {OBJECT, LINK}
+    public enum TASK {OBJECT, LINK, TRACK_LENGTH}
     public static double L2 = 1;
 
     /**
@@ -57,6 +59,33 @@ public class ModelFitting {
         return false;
     }
 
+    /** depth-first search of an active expected track length (see {@link TrackLengthParameter}) whose distribution is set */
+    static boolean findTrackLength(Parameter p, List<String> path) {
+        if (p instanceof TrackLengthParameter) return !TrackLengthParameter.DISTRIBUTION.NONE.equals(((TrackLengthParameter) p).getDistribution());
+        if (p instanceof ContainerParameter && !LogisticModelParameter.isModelGroup(p)) {
+            List<?> children = ((ContainerParameter<?, ?>) p).getChildren();
+            for (int i = 0; i < children.size(); ++i) {
+                Parameter c = (Parameter) children.get(i);
+                path.add(c.getName() != null ? c.getName() : ParameterSpec.INDEX_PREFIX + i);
+                if (findTrackLength(c, path)) return true;
+                path.remove(path.size() - 1);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Fits the expected track length stored at {@param path} on the curated tracks {@param tracks} (lengths of the tracks of curated objects)
+     * @return description of the fit
+     */
+    public static String fitTrackLength(Parameter root, List<String> path, List<CuratedTracks.Track> tracks) {
+        Parameter p = new ParameterSpec(path).get(root);
+        if (!(p instanceof TrackLengthParameter)) throw new IllegalArgumentException("Not an expected track length: " + String.join("/", path));
+        List<TrackLengthParameter.Sample> samples = new ArrayList<>();
+        for (CuratedTracks.Track t : tracks) samples.addAll(TrackLengthParameter.samples(t.groundTruth));
+        return ((TrackLengthParameter) p).fit(samples);
+    }
+
     static AnnotationReviewProvider provider(Parameter root, List<String> providerPath) {
         Parameter p = providerPath.isEmpty() ? root : new ParameterSpec(providerPath).get(root);
         return p instanceof PluginParameter ? (AnnotationReviewProvider) ((PluginParameter<?>) p).instantiatePlugin() : null;
@@ -68,6 +97,8 @@ public class ModelFitting {
      */
     public static Map<TASK, List<String>> fittableModels(Parameter root) {
         Map<TASK, List<String>> res = new EnumMap<>(TASK.class);
+        List<String> tl = new ArrayList<>();
+        if (findTrackLength(root, tl)) res.put(TASK.TRACK_LENGTH, tl);
         List<String> pp = providerPath(root);
         if (pp == null) return res;
         AnnotationReviewProvider provider;
@@ -79,7 +110,7 @@ public class ModelFitting {
         }
         if (provider == null) return res;
         Parameter pluginParameter = pp.isEmpty() ? root : new ParameterSpec(pp).get(root);
-        for (TASK t : TASK.values()) {
+        for (TASK t : new TASK[]{TASK.OBJECT, TASK.LINK}) {
             String name = TASK.OBJECT.equals(t) ? provider.objectModelParameterName() : provider.linkModelParameterName();
             if (name == null) continue;
             List<String> path = new ArrayList<>(pp);
@@ -99,14 +130,20 @@ public class ModelFitting {
      * @param matcher matching between curated and candidate objects
      * @return fitted models by path (from {@param pipeline}) of the group storing them
      */
-    public static Map<List<String>, LogisticModel> fit(PluginParameter<ProcessingPipeline> pipeline, int objectClassIdx, ObjectMatcher matcher, List<CuratedTracks.Track> tracks, Set<TASK> tasks, Consumer<String> log) {
-        Map<List<String>, LogisticModel> res = new LinkedHashMap<>();
+    public static Map<List<String>, Object> fit(PluginParameter<ProcessingPipeline> pipeline, int objectClassIdx, ObjectMatcher matcher, List<CuratedTracks.Track> tracks, Set<TASK> tasks, Consumer<String> log) {
+        Map<List<String>, Object> res = new LinkedHashMap<>();
         if (log == null) log = s -> {};
         for (TASK t : TASK.values()) { // object model first: link features may depend on it
             if (!tasks.contains(t)) continue;
             List<String> path = fittableModels(pipeline).get(t);
             if (path == null) {
                 log.accept("model fitting: no " + t.name().toLowerCase() + " model to fit for the current settings");
+                continue;
+            }
+            if (TASK.TRACK_LENGTH.equals(t)) {
+                String d = fitTrackLength(pipeline, path, tracks);
+                res.put(path, d);
+                log.accept("model fitting: track length fitted on " + d);
                 continue;
             }
             AnnotationReviewProvider provider = provider(pipeline, providerPath(pipeline));
@@ -118,7 +155,7 @@ public class ModelFitting {
             long pos = y.stream().filter(b -> b).count();
             if (pos == 0 || pos == y.size()) throw new IllegalArgumentException("Model fitting (" + String.join("/", path) + "): " + y.size() + " candidates of which " + pos + " are curated: the model cannot be fitted");
             LogisticModel m = LogisticModel.fit(names, X, y, L2);
-            LogisticModelParameter.setModel((GroupParameter) new ParameterSpec(path).get(pipeline), m, settings);
+            LogisticModelParameter.setModel((LogisticModelGroup) new ParameterSpec(path).get(pipeline), m, settings);
             res.put(path, m);
             log.accept(String.format("model fitting: %s model fitted on %d candidates (%d curated), %d features: AUC %.4f, mean log-likelihood %.4f (in sample)", t.name().toLowerCase(), y.size(), pos, names.length, m.auc(X, y), m.meanLogLikelihood(X, y)));
         }
@@ -222,13 +259,14 @@ public class ModelFitting {
     public static LogisticModel fitOnDefaultDataset(Parameter root, List<String> path) {
         TASK task = getTask(root, path);
         if (task == null) throw new IllegalArgumentException("Not a fittable model of the current settings: " + String.join("/", path));
+        if (TASK.TRACK_LENGTH.equals(task)) throw new IllegalArgumentException("No default dataset for the track length");
         AnnotationReviewProvider provider = getProvider(root);
         if (!(provider instanceof bacmman.plugins.DefaultDataset)) throw new IllegalArgumentException("The plugin has no default dataset");
         bacmman.plugins.DefaultDataset d = (bacmman.plugins.DefaultDataset) provider;
         String status = d.defaultDatasetStatus(task);
         if (status != null) throw new IllegalArgumentException(status);
         LogisticModel m = d.fitOnDefaultDataset(task);
-        LogisticModelParameter.setModel((GroupParameter) new ParameterSpec(path).get(root), m, TASK.OBJECT.equals(task) ? provider.objectFeatureSettings() : null);
+        LogisticModelParameter.setModel((LogisticModelGroup) new ParameterSpec(path).get(root), m, TASK.OBJECT.equals(task) ? provider.objectFeatureSettings() : null);
         return m;
     }
 
@@ -236,6 +274,7 @@ public class ModelFitting {
     public static String defaultDatasetStatus(Parameter root, List<String> path) {
         TASK task = getTask(root, path);
         if (task == null) return "not a fittable model of the current settings";
+        if (TASK.TRACK_LENGTH.equals(task)) return "no default dataset for the track length: fit it on curated tracks";
         AnnotationReviewProvider provider = getProvider(root);
         if (!(provider instanceof bacmman.plugins.DefaultDataset)) return "the plugin has no default dataset";
         return ((bacmman.plugins.DefaultDataset) provider).defaultDatasetStatus(task);

@@ -64,7 +64,7 @@ public class SolutionEvaluator<S extends GraphObject<S>> {
         for (int v : nodes) nodeSet.add(v);
         for (int v : nodes) for (int e : graph.incoming(v)) if (!nodeSet.contains(graph.edges.get(e).source) && edgeSelected.test(e)) inCount.merge(v, 1, Integer::sum);
         double c = 0;
-        int maxCh = Math.max(2, costs.maxChildren);
+        int maxCh = costs.maxLinks(true), maxPa = costs.maxLinks(false);
         for (int e : selEdges) {
             CandidateGraph.Edge ed = graph.edges.get(e);
             c += solver.edgeCost[e];
@@ -86,12 +86,12 @@ public class SolutionEvaluator<S extends GraphObject<S>> {
             if (in == 0) c += solver.appearCost(v);
             if (out == 0) c += solver.disappearCost(v);
             if (out >= 2) {
-                c += costs.splitCost + solver.eventCost(v, true, MULTIPLE, 1) + (costs.maxChildren > 2 ? costs.extraChildCost * (out - 2) : 0);
+                c += costs.splitCost + solver.eventCost(v, true, MULTIPLE, 1) + costs.extraLinkCost(true) * (out - 2);
                 if (!solver.problem.allowSplit() || out > maxCh) ++r.structureViolations;
             }
             if (in >= 2) {
-                c += costs.mergeCost + solver.eventCost(v, false, MULTIPLE, 1) + (costs.maxChildren > 2 ? costs.extraChildCost * (in - 2) : 0);
-                if (!solver.problem.allowMerge() || in > maxCh) ++r.structureViolations;
+                c += costs.mergeCost + solver.eventCost(v, false, MULTIPLE, 1) + costs.extraLinkCost(false) * (in - 2);
+                if (!solver.problem.allowMerge() || in > maxPa) ++r.structureViolations;
             }
         }
         r.links = selEdges.size();

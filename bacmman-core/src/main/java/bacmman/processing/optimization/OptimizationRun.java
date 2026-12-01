@@ -48,7 +48,12 @@ public class OptimizationRun {
     public long remotePid;
 
     public static Object getValue(Parameter p) {
-        if (LogisticModelParameter.isModelGroup(p)) return modelValue((GroupParameter) p);
+        if (LogisticModelParameter.isModelGroup(p)) return modelValue((LogisticModelGroup) p);
+        if (p instanceof bacmman.processing.linking.TrackLengthParameter) { // fitted track length: {trackLength: JSON of the parameter}
+            JSONObject o = new JSONObject();
+            o.put("trackLength", p.toJSONEntry());
+            return o;
+        }
         if (p instanceof NumberParameter) return ((NumberParameter<?>) p).getDoubleValue();
         if (p instanceof AbstractChoiceParameter) return ((AbstractChoiceParameter<?, ?>) p).getSelectedItem();
         return null;
@@ -62,7 +67,8 @@ public class OptimizationRun {
         List<List<String>> unresolved = new ArrayList<>();
         values.forEach((path, v) -> {
             Parameter p = new ParameterSpec(path).get(root);
-            if (LogisticModelParameter.isModelGroup(p) && v instanceof JSONObject) setModelValue((GroupParameter) p, (JSONObject) v);
+            if (LogisticModelParameter.isModelGroup(p) && v instanceof JSONObject) setModelValue((LogisticModelGroup) p, (JSONObject) v);
+            else if (p instanceof bacmman.processing.linking.TrackLengthParameter && v instanceof JSONObject && ((JSONObject) v).containsKey("trackLength")) p.initFromJSONEntry(((JSONObject) v).get("trackLength"));
             else if (p instanceof NumberParameter && v instanceof Number) ((NumberParameter<?>) p).setValue(((Number) v).doubleValue());
             else if (p instanceof AbstractChoiceParameter && v instanceof String && Arrays.asList(((AbstractChoiceParameter<?, ?>) p).getChoiceList()).contains(v)) ((AbstractChoiceParameter<?, ?>) p).setSelectedItem((String) v);
             else unresolved.add(path);
@@ -164,6 +170,11 @@ public class OptimizationRun {
 
     /** @return short description of a value of a run: number, choice, or fitted model */
     public static String describeValue(Object v) {
+        if (v instanceof JSONObject && ((JSONObject) v).containsKey("trackLength")) {
+            bacmman.processing.linking.TrackLengthParameter t = new bacmman.processing.linking.TrackLengthParameter();
+            t.initFromJSONEntry(((JSONObject) v).get("trackLength"));
+            return String.format(Locale.US, "track length %s (mean %.1f, relative sd %.3f)", t.getDistribution(), t.getMean(), t.getRelativeSD());
+        }
         if (v instanceof JSONObject) {
             Object m = ((JSONObject) v).get("model");
             if (!(m instanceof JSONObject)) return "no model";
@@ -175,17 +186,15 @@ public class OptimizationRun {
     }
 
     /** @return value of a fitted model (see {@link ModelFitting}): {model: JSON of the logistic model (null if empty), settings: settings of the features} */
-    static JSONObject modelValue(GroupParameter group) {
+    static JSONObject modelValue(LogisticModelGroup group) {
         LogisticModel m = LogisticModelParameter.getStoredModel(group);
         JSONObject o = new JSONObject();
         o.put("model", m == null ? null : m.toJSON());
-        LogisticModelParameter tmp = new LogisticModelParameter(group.getName(), "", false);
-        ParameterUtils.setContent(tmp.getParameter().getChildren(), group.getChildren());
-        o.put("settings", tmp.getSettings());
+        o.put("settings", group.getSettings());
         return o;
     }
 
-    static void setModelValue(GroupParameter group, JSONObject v) {
+    static void setModelValue(LogisticModelGroup group, JSONObject v) {
         Object m = v.get("model");
         LogisticModelParameter.setModel(group, m == null ? null : LogisticModel.fromJSON(((JSONObject) m).toJSONString()), (String) v.get("settings"));
     }

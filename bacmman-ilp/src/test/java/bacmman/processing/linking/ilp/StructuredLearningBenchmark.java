@@ -126,7 +126,7 @@ public class StructuredLearningBenchmark {
                         lengthMean = st.interiorNatural.stream().mapToInt(i -> i).average().orElse(20);
                         log(name, String.format("curated interior tracks (training half): %d, mean length %.1f, histogram %s", st.interiorNatural.size(), lengthMean, histogram(st.interiorNatural)));
                     } else lengthMean = Double.parseDouble(lengthOpt);
-                    findChoice(pp, "Expected Track Length").setSelectedItem("GAUSSIAN");
+                    ProcessingOptimizationBenchmark.setTrackLength(pp, "GAUSSIAN");
                     set(pp, "Mean Length", lengthMean);
                     set(pp, "Relative Standard Deviation", lengthCV);
                     ((BooleanParameter) findByName(pp, "Weight Relative to Start / End Costs")).setSelected(false);

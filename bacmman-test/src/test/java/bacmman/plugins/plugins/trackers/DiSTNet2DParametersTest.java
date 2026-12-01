@@ -109,13 +109,13 @@ public class DiSTNet2DParametersTest {
         bacmman.configuration.parameters.GroupParameter root = new bacmman.configuration.parameters.GroupParameter("root", p);
         assertEquals(10, ((bacmman.configuration.parameters.NumberParameter<?>) DiSTNet2D.findParameter(root, "Distance Scale")).getDoubleValue(), 1e-9);
         assertEquals(2, ((bacmman.configuration.parameters.NumberParameter<?>) DiSTNet2D.findParameter(root, "Maximum Frame Gap")).getIntValue());
-        assertFalse(((bacmman.configuration.parameters.BooleanParameter) DiSTNet2D.findParameter(root, "Allow merging")).getSelected());
-        assertTrue(((bacmman.configuration.parameters.BooleanParameter) DiSTNet2D.findParameter(root, "Allow splitting")).getSelected());
+        assertFalse(((bacmman.configuration.parameters.BooleanParameter) ((bacmman.configuration.parameters.ConditionalParameterAbstract<?, ?>) DiSTNet2D.findParameter(root, "Allow Merges")).getActionableParameter()).getSelected());
+        assertTrue(((bacmman.configuration.parameters.BooleanParameter) ((bacmman.configuration.parameters.ConditionalParameterAbstract<?, ?>) DiSTNet2D.findParameter(root, "Allow Splits")).getActionableParameter()).getSelected());
         // merges allowed: the linking problem configured by the linker allows merges
         d.allowMerge.setSelected(true);
         bacmman.plugins.Linker lm = d.createGlobalLinker();
         bacmman.configuration.parameters.GroupParameter rootM = new bacmman.configuration.parameters.GroupParameter("root", ((bacmman.plugins.plugins.linkers.ILPLinker) lm).getParameters());
-        Parameter am = DiSTNet2D.findParameter(rootM, "Allow merging");
+        Parameter am = DiSTNet2D.findParameter(rootM, "Allow Merges");
         System.out.println("DBG allow merging: " + am.getClass().getSimpleName() + " " + am.toJSONEntry());
         bacmman.processing.linking.LinkingProblem<bacmman.data_structure.SegmentedObject> problem = new bacmman.processing.linking.LinkingProblem<>(new bacmman.processing.matching.GraphObjectMapper.SegmentedObjectMapper(), (a, b) -> 0d);
         lm.configure(problem);

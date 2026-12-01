@@ -130,7 +130,7 @@ public class DistanceTrackerPipelineTest {
         Object v = bacmman.processing.optimization.OptimizationRun.getValue(g);
         assertTrue(v instanceof org.json.simple.JSONObject);
         PluginParameter<ProcessingPipeline> copy = pp.duplicate();
-        bacmman.processing.optimization.LogisticModelParameter.setModel((GroupParameter) new bacmman.processing.optimization.ParameterSpec(fit.get(bacmman.processing.optimization.ModelFitting.TASK.OBJECT)).get(copy), null);
+        bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) new bacmman.processing.optimization.ParameterSpec(fit.get(bacmman.processing.optimization.ModelFitting.TASK.OBJECT)).get(copy), null);
         assertFalse(new bacmman.processing.optimization.ParameterSpec(fit.get(bacmman.processing.optimization.ModelFitting.TASK.OBJECT)).get(copy).isValid());
         java.util.Map<java.util.List<String>, Object> values = new java.util.HashMap<>();
         values.put(fit.get(bacmman.processing.optimization.ModelFitting.TASK.OBJECT), v);
@@ -142,7 +142,7 @@ public class DistanceTrackerPipelineTest {
 
     static PluginParameter<ProcessingPipeline> emptyObjectModel(PluginParameter<ProcessingPipeline> pp, java.util.List<String> path) {
         PluginParameter<ProcessingPipeline> res = pp.duplicate();
-        bacmman.processing.optimization.LogisticModelParameter.setModel((GroupParameter) new bacmman.processing.optimization.ParameterSpec(path).get(res), null);
+        bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) new bacmman.processing.optimization.ParameterSpec(path).get(res), null);
         return res;
     }
 

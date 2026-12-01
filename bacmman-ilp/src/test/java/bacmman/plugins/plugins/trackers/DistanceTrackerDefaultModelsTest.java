@@ -84,9 +84,9 @@ public class DistanceTrackerDefaultModelsTest {
     public void featureChoices() {
         LogisticSpotModel lsm = new LogisticSpotModel().setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.LAPLACIAN}, LogisticSpotModel.VALUES.CENTER_AND_MEDIAN, 1, 2);
         String[] names = bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures.featureNames(lsm.getFeatureConfig());
-        assertArrayEquals(new String[]{"L median", "log size", "blob scale", "L 1", "L median 1", "L 2", "L median 2"}, names);
+        assertArrayEquals(new String[]{"L median 2", "log size", "blob scale 1,2", "L 1", "L median 1", "L 2"}, names); // reference value = median value at the same scale: not duplicated
         lsm.setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.LAPLACIAN, LogisticSpotModel.TRANSFORM.HESSIAN_SHAPE_INDEX}, LogisticSpotModel.VALUES.CENTER, 2);
-        assertArrayEquals(new String[]{"L median", "log size", "blob scale", "L 2", "SI 2"}, bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures.featureNames(lsm.getFeatureConfig()));
+        assertArrayEquals(new String[]{"L median 2", "log size", "blob scale 2", "L 2", "SI 2"}, bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures.featureNames(lsm.getFeatureConfig()));
     }
 
     /** the default model is fitted for the default settings; when the settings ask for features it does not have, it is a fallback model (usable); when it has features that the settings do not compute, it is not fitted (invalid parameter, no model) */
@@ -95,12 +95,16 @@ public class DistanceTrackerDefaultModelsTest {
         LogisticSpotModel lsm = new LogisticSpotModel();
         assertNull(lsm.getModelStatus());
         assertTrue(lsm.getModelParameter().getParameter().isValid());
-        lsm.setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.GAUSSIAN, LogisticSpotModel.TRANSFORM.LAPLACIAN}, LogisticSpotModel.VALUES.CENTER, 1, 1.5, 2, 2.5, 3, 3.5); // additional scale
+        lsm.setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.GAUSSIAN, LogisticSpotModel.TRANSFORM.LAPLACIAN}, LogisticSpotModel.VALUES.CENTER, 1, 1.5, 2, 2.5, 3, 3.5); // additional scale: the blob scale is computed among other scales (other feature)
+        assertNotNull(lsm.getModelStatus());
+        assertTrue(lsm.getModelStatus(), lsm.getModelStatus().contains("blob scale 1,1.5,2,2.5,3"));
+        lsm.setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.GAUSSIAN, LogisticSpotModel.TRANSFORM.LAPLACIAN, LogisticSpotModel.TRANSFORM.HESSIAN_SHAPE_INDEX}, LogisticSpotModel.VALUES.CENTER, 1, 1.5, 2, 2.5, 3); // additional transform
         assertNull("fallback model: usable", lsm.getModelStatus());
         String fs = lsm.getModelParameter().getFallbackStatus(lsm.featureNames());
-        assertTrue(fs, fs.contains("G 3.5") && fs.contains("L 3.5"));
+        assertTrue(fs, fs.contains("SI 1") && fs.contains("SI 3"));
         assertTrue(lsm.getModelParameter().getParameter().isValid());
         assertNotNull(lsm.getModel(lsm.featureNames()));
+        lsm.setFeatures(new LogisticSpotModel.TRANSFORM[]{LogisticSpotModel.TRANSFORM.GAUSSIAN, LogisticSpotModel.TRANSFORM.LAPLACIAN}, LogisticSpotModel.VALUES.CENTER, 1, 1.5, 2, 2.5, 3);
         lsm.setTemporalFeatures(true); // temporal features: not in the default model, fallback
         assertNull(lsm.getModelStatus());
         assertTrue(lsm.getModelParameter().getFallbackStatus(lsm.featureNames()).contains("previous distance"));
@@ -133,7 +137,7 @@ public class DistanceTrackerDefaultModelsTest {
     @Test
     public void trainingDataTable() throws Exception {
         bacmman.plugins.plugins.trackers.nested_spot_tracker.TrainingDataTable t = new bacmman.plugins.plugins.trackers.nested_spot_tracker.TrainingDataTable();
-        t.names = new String[]{"G median", "L median"};
+        t.names = new String[]{"G median 1", "L median 2"};
         t.featureSettings = "s";
         t.distance = "BACTERIA_SPINE";
         t.maxDistance = 1; t.maxGapDistance = 1.8; t.maxGap = 3;
@@ -150,7 +154,7 @@ public class DistanceTrackerDefaultModelsTest {
         assertEquals(3, r.features.length);
         assertEquals(5f, r.features[2][0], 0);
         assertTrue(r.curatedLink[1]);
-        double[][] f = r.spotFeatures(new String[]{"L median", "G median"}, true, 0.25, 0.1, 10); // only the link of distance 0.2 is within the maximal distance
+        double[][] f = r.spotFeatures(new String[]{"L median 2", "G median 1"}, "G median 1", true, 0.25, 0.1, 10); // only the link of distance 0.2 is within the maximal distance
         assertEquals(2, f[0][0], 0); // L median first
         assertEquals(1, f[0][5], 0); // has next
         assertEquals(5, f[0][6], 0); // next G median (spot 2)
@@ -174,7 +178,7 @@ public class DistanceTrackerDefaultModelsTest {
         assertNull(t.defaultDatasetStatus(bacmman.processing.optimization.ModelFitting.TASK.OBJECT));
         LogisticModel fitted = t.fitOnDefaultDataset(bacmman.processing.optimization.ModelFitting.TASK.OBJECT);
         LogisticModel def = DistanceTracker.defaultLogisticModel("default_spot_model.json");
-        double[][] X = DistanceTracker.defaultDatasetSpotFeatures(table, t.linkingSettings(), t.featureNames());
+        double[][] X = t.defaultDatasetSpotFeatures(table, t.linkingSettings(), t.featureNames());
         java.util.List<double[]> Xl = java.util.Arrays.asList(X);
         java.util.List<Boolean> y = new java.util.ArrayList<>();
         for (boolean b : table.curated) y.add(b);
@@ -213,5 +217,69 @@ public class DistanceTrackerDefaultModelsTest {
         t.setLinker(l);
         assertNull(t.defaultDatasetStatus(bacmman.processing.optimization.ModelFitting.TASK.LINK));
         assertEquals(3, t.fitOnDefaultDataset(bacmman.processing.optimization.ModelFitting.TASK.LINK).numFeatures());
+    }
+
+    /** practical case: the reference laplacian scale is changed to 1: the default model is not fitted (its feature "L median 2" is not computed), and it can be fitted on the default dataset ("L median 1" is in it) */
+    @Test
+    public void referenceScaleChange() {
+        DistanceTracker t = new DistanceTracker();
+        ILPLinker l = new ILPLinker();
+        ObjectSelection sel = l.getObjectSelection().setMode(ObjectSelection.MODE.PROBABILITY_MODEL);
+        LogisticSpotModel lsm = new LogisticSpotModel();
+        lsm.setReferenceScales(1, 1);
+        sel.getModelParameter().setPlugin(lsm);
+        t.setLinker(l);
+        assertNotNull(lsm.getModelStatus());
+        assertTrue(lsm.getModelStatus(), lsm.getModelStatus().contains("L median 2"));
+        assertNull(t.defaultDatasetStatus(bacmman.processing.optimization.ModelFitting.TASK.OBJECT));
+        LogisticModel m = t.fitOnDefaultDataset(bacmman.processing.optimization.ModelFitting.TASK.OBJECT);
+        assertEquals(t.featureNames().length, m.numFeatures()); // all the features are in the default dataset
+        assertTrue(java.util.Arrays.asList(m.names).contains("L median 1"));
+        lsm.getModelParameter().setModel(m).setSettings(lsm.featureSettings());
+        assertNull(lsm.getModelStatus());
+        assertTrue(lsm.getModelParameter().getParameter().isValid());
+    }
+
+    /** logistic model parameter: a list of variables, the feature settings are internal (JSON round trip, copy) */
+    @Test
+    public void logisticModelGroup() {
+        LogisticModel m = LogisticModel.of(new String[]{"a", "b"}, new double[]{1, 2}, new double[]{0.5, 3}, new double[]{0.2, 1, -1});
+        bacmman.processing.optimization.LogisticModelParameter p = new bacmman.processing.optimization.LogisticModelParameter("m", "h").setModel(m).setSettings("Background=X");
+        bacmman.processing.optimization.LogisticModelGroup g = p.getParameter();
+        assertEquals(2, g.getChildCount()); // intercept, variables
+        bacmman.processing.optimization.LogisticModelGroup g2 = new bacmman.processing.optimization.LogisticModelGroup("m");
+        g2.initFromJSONEntry(g.toJSONEntry());
+        assertArrayEquals(new String[]{"a", "b"}, g2.getNames());
+        assertArrayEquals(new double[]{1, -1}, g2.getCoefficients(), 1e-12);
+        assertArrayEquals(new double[]{0.5, 3}, g2.getSds(), 1e-12);
+        assertEquals("Background=X", g2.getSettings());
+        bacmman.processing.optimization.LogisticModelGroup g3 = g.duplicate();
+        assertEquals("Background=X", g3.getSettings());
+        assertTrue(g3.sameContent(g));
+        assertEquals(m.logit(new double[]{2, 3}), bacmman.processing.optimization.LogisticModelParameter.getStoredModel(g3).logit(new double[]{2, 3}), 1e-12);
+        // fitted model kept hidden: a coefficient edited by hand is a modification (stored in the JSON as the fitted value only)
+        assertFalse(g.isModified());
+        assertFalse(((org.json.simple.JSONObject) g.toJSONEntry()).containsKey("fitted"));
+        bacmman.configuration.parameters.ContainerParameter<?, ?> vars = (bacmman.configuration.parameters.ContainerParameter<?, ?>) g.getChildAt(1);
+        bacmman.configuration.parameters.ContainerParameter<?, ?> vb = (bacmman.configuration.parameters.ContainerParameter<?, ?>) vars.getChildAt(1);
+        bacmman.configuration.parameters.NumberParameter<?> coefB = (bacmman.configuration.parameters.NumberParameter<?>) vb.getChildAt(1);
+        coefB.setValue(0);
+        assertTrue(g.isModified());
+        assertTrue(g.describeModification(), g.describeModification().contains("b"));
+        assertTrue(bacmman.processing.optimization.LogisticModelGroup.isModifiedFromFitted(coefB));
+        assertFalse(bacmman.processing.optimization.LogisticModelGroup.isModifiedFromFitted((bacmman.configuration.parameters.Parameter) vb.getChildAt(2))); // mean of b unchanged
+        assertTrue(p.getParameter().isValid()); // still usable
+        org.json.simple.JSONObject json = (org.json.simple.JSONObject) g.toJSONEntry();
+        org.json.simple.JSONObject fittedJSON = (org.json.simple.JSONObject) json.get("fitted");
+        assertEquals(1, ((java.util.List<?>) fittedJSON.get("changed")).size());
+        assertEquals(-1, ((Number) ((org.json.simple.JSONObject) ((java.util.List<?>) fittedJSON.get("changed")).get(0)).get("coefficient")).doubleValue(), 1e-12);
+        bacmman.processing.optimization.LogisticModelGroup g4 = new bacmman.processing.optimization.LogisticModelGroup("m");
+        g4.initFromJSONEntry(json);
+        assertTrue(g4.isModified());
+        g4.resetToFitted();
+        assertFalse(g4.isModified());
+        assertEquals(-1, g4.getCoefficients()[1], 1e-12);
+        g4.clear();
+        assertEquals(Boolean.FALSE, ((org.json.simple.JSONObject) g4.toJSONEntry()).get("fitted"));
     }
 }

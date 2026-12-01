@@ -37,11 +37,43 @@ public class TrainingDataTable {
         return -1;
     }
 
-    /** @return names of {@param requested} that are not features of this table */
+    /** @return whether feature {@param name} is stored, or can be derived from the stored features (blob scale: from the laplacian values at the center, see {@link SpotFeatures#blobScale}) */
+    public boolean has(String name) {
+        if (indexOf(name) >= 0) return true;
+        double[] scales = SpotFeatures.blobScales(name);
+        return scales != null && scales.length > 0 && Arrays.stream(scales).allMatch(s -> indexOf("L " + SpotFeatures.fmt(s)) >= 0);
+    }
+
+    /** @return values of feature {@param name} for each spot (see {@link #has}) */
+    public double[] column(String name) {
+        int n = features.length;
+        double[] res = new double[n];
+        int i = indexOf(name);
+        if (i >= 0) {
+            for (int k = 0; k < n; ++k) res[k] = features[k][i];
+            return res;
+        }
+        double[] scales = SpotFeatures.blobScales(name);
+        if (scales == null || !has(name)) throw new IllegalArgumentException("Default dataset: no feature " + name);
+        int[] idx = Arrays.stream(scales).mapToInt(s -> indexOf("L " + SpotFeatures.fmt(s))).toArray();
+        for (int k = 0; k < n; ++k) {
+            double best = Double.NEGATIVE_INFINITY, bs = Double.NaN;
+            for (int j = 0; j < scales.length; ++j) {
+                double v = scales[j] * scales[j] * features[k][idx[j]]; // the background normalization (division by SD) does not change the maximum
+                if (v > best) {
+                    best = v;
+                    bs = scales[j];
+                }
+            }
+            res[k] = bs;
+        }
+        return res;
+    }
+
+    /** @return names of {@param requested} that are not features of this table (see {@link #has}) */
     public List<String> missing(String[] requested) {
-        Set<String> n = new HashSet<>(Arrays.asList(names));
         List<String> res = new ArrayList<>();
-        for (String r : requested) if (!n.contains(r)) res.add(r);
+        for (String r : requested) if (!has(r)) res.add(r);
         return res;
     }
 
@@ -162,28 +194,30 @@ public class TrainingDataTable {
     }
 
     /**
-     * @param names names of the intensity features (all in this table)
+     * @param names names of the intensity features (all in this table, see {@link #has})
+     * @param brightness name of the brightness feature of the temporal features (e.g. median gaussian value, see {@link SpotFeatures#brightness})
      * @param temporal whether the temporal features are added (see DistanceTracker.TEMPORAL_FEATURES)
      * @param maxDistance maximal distance (µm) between spots of successive frames for the brightness of the previous / next spot
      * @param unit unit of the distances of the temporal features (µm)
      * @param cap maximal value of the distances of the temporal features (in units of {@param unit})
      * @return features of each spot
      */
-    public double[][] spotFeatures(String[] names, boolean temporal, double maxDistance, double unit, double cap) {
-        int[] idx = Arrays.stream(names).mapToInt(this::indexOf).toArray();
-        for (int k = 0; k < idx.length; ++k) if (idx[k] < 0) throw new IllegalArgumentException("Default dataset: no feature " + names[k]);
-        int brightness = indexOf(SpotFeatures.G_MEDIAN) >= 0 && Arrays.asList(names).contains(SpotFeatures.G_MEDIAN) ? indexOf(SpotFeatures.G_MEDIAN) : indexOf(SpotFeatures.L_MEDIAN);
+    public double[][] spotFeatures(String[] names, String brightness, boolean temporal, double maxDistance, double unit, double cap) {
         int n = features.length, nI = names.length;
         double[][] res = new double[n][nI + (temporal ? 6 : 0)];
-        for (int i = 0; i < n; ++i) for (int k = 0; k < nI; ++k) res[i][k] = features[i][idx[k]];
+        for (int k = 0; k < nI; ++k) {
+            double[] col = column(names[k]);
+            for (int i = 0; i < n; ++i) res[i][k] = col[i];
+        }
         if (!temporal) return res;
+        double[] bright = brightness != null && has(brightness) ? column(brightness) : null;
         double[] bestPrev = new double[n], bestNext = new double[n];
         Arrays.fill(bestPrev, Double.NaN);
         Arrays.fill(bestNext, Double.NaN);
-        for (int l = 0; l < source.length && brightness >= 0; ++l) { // spots of successive frames within the maximal distance
+        for (int l = 0; l < source.length && bright != null; ++l) { // spots of successive frames within the maximal distance
             if (gap[l] != 0 || !(linkDistance[l] <= maxDistance)) continue;
             int a = source[l], b = target[l];
-            double qa = features[a][brightness], qb = features[b][brightness];
+            double qa = bright[a], qb = bright[b];
             if (Double.isNaN(bestPrev[b]) || qa > bestPrev[b]) bestPrev[b] = qa;
             if (Double.isNaN(bestNext[a]) || qb > bestNext[a]) bestNext[a] = qb;
         }

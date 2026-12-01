@@ -121,8 +121,8 @@ public class SpotBenchmark {
             int compartmentOC = -1;
             List<String> methods = Arrays.stream(System.getProperty("ilp.methods", "LAP,COMPACT,COLUMN_GENERATION").split(",")).filter(m -> !m.equals("NONE")).collect(Collectors.toList());
             // split / merge: tracker settings unless given
-            boolean split = System.getProperty("ilp.split") != null ? Boolean.getBoolean("ilp.split") : tracker.getParameters() != null && splitSetting(tracker, "Allow splitting");
-            boolean merge = System.getProperty("ilp.merge") != null ? Boolean.getBoolean("ilp.merge") : tracker.getParameters() != null && splitSetting(tracker, "Allow merging");
+            boolean split = System.getProperty("ilp.split") != null ? Boolean.getBoolean("ilp.split") : tracker.getParameters() != null && (splitSetting(tracker, "Allow splitting") || splitSetting(tracker, "Allow Splits"));
+            boolean merge = System.getProperty("ilp.merge") != null ? Boolean.getBoolean("ilp.merge") : tracker.getParameters() != null && (splitSetting(tracker, "Allow merging") || splitSetting(tracker, "Allow Merges"));
             int maxParentTracks = Integer.getInteger("ilp.maxParentTracks", 0);
             Map<String, Totals> totals = new LinkedHashMap<>();
             for (String m : methods) totals.put(m, new Totals());
@@ -201,6 +201,7 @@ public class SpotBenchmark {
     static boolean find(List<? extends bacmman.configuration.parameters.Parameter> params, String name) {
         for (bacmman.configuration.parameters.Parameter p : params) {
             if (p.getName().equals(name) && p instanceof bacmman.configuration.parameters.BooleanParameter) return ((bacmman.configuration.parameters.BooleanParameter) p).getSelected();
+            if (p.getName().equals(name) && p instanceof bacmman.configuration.parameters.ConditionalParameterAbstract && ((bacmman.configuration.parameters.ConditionalParameterAbstract<?, ?>) p).getActionableParameter() instanceof bacmman.configuration.parameters.BooleanParameter) return ((bacmman.configuration.parameters.BooleanParameter) ((bacmman.configuration.parameters.ConditionalParameterAbstract<?, ?>) p).getActionableParameter()).getSelected();
             if (p instanceof bacmman.configuration.parameters.ContainerParameter && find(((bacmman.configuration.parameters.ContainerParameter<?, ?>) p).getChildren(), name)) return true;
         }
         return false;

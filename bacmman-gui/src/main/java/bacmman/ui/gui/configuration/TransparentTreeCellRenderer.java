@@ -69,7 +69,7 @@ public class TransparentTreeCellRenderer extends DefaultTreeCellRenderer {
         if (value instanceof Parameter) {
             boolean isValid = ((Parameter)value).isValid();
             if (!isValid) ret.setForeground(Color.RED);
-            else if (isDifferent.test(((Parameter)value))) ret.setForeground(Color.BLUE);
+            else if (isDifferent.test(((Parameter)value)) || bacmman.processing.optimization.LogisticModelGroup.isModifiedFromFitted((Parameter)value)) ret.setForeground(Color.BLUE); // compared tree, or value of a logistic model that differs from the last fitted model
             boolean bold = isExpertMode.getAsBoolean() && ((Parameter) value).isEmphasized();
             Map attributes = ret.getFont().getAttributes();
             if (value instanceof Deactivable && !((Deactivable)value).isActivated()) attributes.put(TextAttribute.STRIKETHROUGH, TextAttribute.STRIKETHROUGH_ON);

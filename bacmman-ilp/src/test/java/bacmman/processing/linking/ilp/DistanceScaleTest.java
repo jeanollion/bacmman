@@ -49,7 +49,7 @@ public class DistanceScaleTest {
         assertTrue(byName.get("Track Start Cost").hint.isSelectedByDefault());
         assertFalse(byName.get("Distance Cost").hint.isSelectedByDefault());
         // track-length terms are proposed, not selected
-        ProcessingOptimizationBenchmark.findChoice(root, "Expected Track Length").setSelectedItem("GAUSSIAN");
+        ProcessingOptimizationBenchmark.setTrackLength(root, "GAUSSIAN");
         entries = OptimizationHints.collect(new bacmman.configuration.parameters.PluginParameter<>("Linker", bacmman.plugins.Linker.class, l, false));
         OptimizationHints.Entry mean = entries.stream().filter(e -> e.spec.getPath().contains("Mean Length")).findAny().orElse(null);
         assertNotNull(mean);

@@ -736,7 +736,6 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 endRow.put(v, dr);
             }
             Map<Integer, MPVariable> s = sLP, m = mLP;
-            int maxCh = Math.max(2, costs.maxChildren);
             for (int v : ev.splitNodes) {
                 MPVariable sv = solver.makeNumVar(0, Double.POSITIVE_INFINITY, "s" + v);
                 o.setCoefficient(sv, costs.splitCost + eventCost(v, true, MULTIPLE, 1));
@@ -775,8 +774,8 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 addSingleCostLinear(o, we, mv, eventCost(ed.target, false, SINGLE, 1), "ybw" + e);
                 addSingleCostLinear(o, we, sv, eventCost(ed.source, true, SINGLE, 1), "yfw" + e);
             }
-            addEventCountsLinear(o, s, w, ev.eventOut, maxCh, costs.extraChildCost, "x");
-            addEventCountsLinear(o, m, w, ev.eventIn, maxCh, costs.extraChildCost, "y");
+            addEventCountsLinear(o, s, w, ev.eventOut, costs.maxLinks(true), costs.extraLinkCost(true), "x");
+            addEventCountsLinear(o, m, w, ev.eventIn, costs.maxLinks(false), costs.extraLinkCost(false), "y");
             for (int e : pinned) {
                 MPConstraint pr = solver.makeConstraint(1, 1, "pin" + e);
                 MPVariable slack = solver.makeNumVar(0, Double.POSITIVE_INFINITY, "pinslack" + e);
@@ -926,7 +925,6 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 if (exactCover || isFixed(v)) model.addEquality(coverExpr.get(v), 1);
                 else model.addLessOrEqual(coverExpr.get(v), 1);
             }
-            int maxCh = Math.max(2, costs.maxChildren);
             for (int v : ev.splitNodes) {
                 BoolVar sv = model.newBoolVar("s" + v);
                 sVar.put(v, sv);
@@ -955,8 +953,8 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 addSingleCostInteger(we, sv, eventCost(ed.source, true, SINGLE, 1), "yfw" + e);
                 model.addHint(we, hintEvents.contains(e) ? 1 : 0);
             }
-            addEventCountsInteger(sVar, ev.eventOut, maxCh, "x");
-            addEventCountsInteger(mVar, ev.eventIn, maxCh, "y");
+            addEventCountsInteger(sVar, ev.eventOut, costs.maxLinks(true), costs.extraLinkCost(true), "x");
+            addEventCountsInteger(mVar, ev.eventIn, costs.maxLinks(false), costs.extraLinkCost(false), "y");
             for (int v : nodes) {
                 double ca = appearCost(v), cd = disappearCost(v);
                 LinearExprBuilder inW = LinearExpr.newBuilder(), outW = LinearExpr.newBuilder();
@@ -1012,7 +1010,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
             obj.addTerm(y, scale(cost));
         }
 
-        void addEventCountsInteger(Map<Integer, Literal> ind, Map<Integer, List<Integer>> edgesByNode, int maxCh, String name) {
+        void addEventCountsInteger(Map<Integer, Literal> ind, Map<Integer, List<Integer>> edgesByNode, int maxCh, double extraCost, String name) {
             for (Map.Entry<Integer, List<Integer>> en : edgesByNode.entrySet()) {
                 Literal iv = ind.get(en.getKey());
                 LinearExprBuilder sum = LinearExpr.newBuilder();
@@ -1024,10 +1022,10 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
                 BoolVar ivb = (BoolVar) iv;
                 model.addLessOrEqual(LinearExpr.newBuilder().add(sum).addTerm(ivb, -(maxCh - 1)), 1);
                 model.addGreaterOrEqual(LinearExpr.newBuilder().add(sum).addTerm(ivb, -2), 0);
-                if (maxCh > 2 && costs.extraChildCost != 0 && en.getValue().size() > 2) {
+                if (maxCh > 2 && extraCost != 0 && en.getValue().size() > 2) {
                     IntVar ex = model.newIntVar(0, maxCh - 2, name + "ex" + en.getKey());
                     model.addGreaterOrEqual(LinearExpr.newBuilder().add(ex).addTerm(sum, -1).add(2), 0);
-                    obj.addTerm(ex, scale(costs.extraChildCost));
+                    obj.addTerm(ex, scale(extraCost));
                 }
             }
         }
