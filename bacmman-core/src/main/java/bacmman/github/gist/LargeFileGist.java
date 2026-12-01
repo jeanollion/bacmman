@@ -197,6 +197,14 @@ public class LargeFileGist {
         }
     }
 
+    /**
+     * @return signature of the content (number of chunks and their checksums, read from the master file: the chunks are not retrieved), or null if there are no checksums. Two files with the same signature have the same content
+     */
+    public String getContentSignature() {
+        if (checksum_md5 == null || checksum_md5.isEmpty()) return null;
+        return nChunks + ":" + checksum_md5.stream().map(b -> Base64.getEncoder().encodeToString(b)).collect(Collectors.joining(","));
+    }
+
     protected synchronized void ensureChunkRetrieved() {
         if (subFileChunksRetrieved) return;
         if (chunkItems.size() < nChunks) {

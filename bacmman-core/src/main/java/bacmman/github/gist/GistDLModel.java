@@ -240,9 +240,40 @@ public class GistDLModel implements Hint {
         JSONObject newContent = new JSONObject();
         if (url!=null) newContent.put("url", url);
         if (metadata!=null) newContent.put("metadata", metadata.toJSONEntry());
+        if (jsonContent!=null && jsonContent.containsKey(COPIED_FROM)) newContent.put(COPIED_FROM, jsonContent.get(COPIED_FROM));
         if (jsonContent==null || !jsonContent.equals(newContent)) {
             contentModified = true;
             jsonContent = newContent;
+        }
+        return this;
+    }
+
+    static final String COPIED_FROM = "copied_from";
+
+    /**
+     * @return links to the model files this model was copied from (e.g. model of another library, of GitHub, or model file of a dataset): the same model is recognized without reading the model files
+     */
+    public List<String> getCopiedFrom() {
+        JSONObject c = getContent();
+        Object o = c == null ? null : c.get(COPIED_FROM);
+        if (!(o instanceof JSONArray)) return Collections.emptyList();
+        List<String> res = new ArrayList<>();
+        for (Object e : (JSONArray) o) if (e instanceof String) res.add((String) e);
+        return res;
+    }
+
+    /**
+     * Records that this model was copied from the model file {@param link}. The content must be uploaded (see {@link #uploadIfNecessary(UserAuth)})
+     */
+    public GistDLModel addCopiedFrom(String link) {
+        if (link == null || link.isEmpty()) return this;
+        JSONObject c = getContent();
+        if (c == null) return this;
+        JSONArray a = c.get(COPIED_FROM) instanceof JSONArray ? (JSONArray) c.get(COPIED_FROM) : new JSONArray();
+        if (!a.contains(link)) {
+            a.add(link);
+            c.put(COPIED_FROM, a);
+            contentModified = true;
         }
         return this;
     }

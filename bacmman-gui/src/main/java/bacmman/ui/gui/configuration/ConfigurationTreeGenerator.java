@@ -532,9 +532,9 @@ public class ConfigurationTreeGenerator {
                                             if (config.getType().equals(GistConfiguration.TYPE.WHOLE) && cia.getType().equals(GistConfiguration.TYPE.PROCESSING)) {
                                                 remoteItemIdx = cia.getConfigItemIdx();
                                                 if (remoteItemIdx == -1) throw new IOException("Configuration of processing chain points to a whole configuration but object class is not set");
-                                            }  else if (!config.getType().equals(cia.getType()) && !config.getType().equals(GistConfiguration.TYPE.WHOLE)) throw new IOException("Remote configuration type do not match configuration block type: remote="+config.getType()+" vs local="+cia.getType());
+                                            }  else if (!config.getType().equals(cia.getType()) && !config.getType().equals(GistConfiguration.TYPE.WHOLE)) throw new IOException("Library configuration type does not match the configuration block type: library="+config.getType()+" vs block="+cia.getType());
                                             ContainerParameter remoteParameter = GistConfiguration.getParameter(config, remoteItemIdx, cia.getType(), null); // credentials of the library
-                                            if (remoteParameter == null) throw new IOException("Could not retrieve remote configuration");
+                                            if (remoteParameter == null) throw new IOException("Could not retrieve library configuration");
                                             Experiment xp = ParameterUtils.getExperiment((Parameter)lastO);
                                             if (xp == null) throw new IOException("Local parameter is not within an Experiment");
 
@@ -548,7 +548,7 @@ public class ConfigurationTreeGenerator {
                                                 lib.setLocalItemIdx(oc.getIndex());
                                             }
                                         } catch (IOException ex) {
-                                            GUI.getInstance().setMessage("Error editing remote configuration in library config_id="+id+ " error: "+ex.getMessage());
+                                            GUI.getInstance().setMessage("Error editing library configuration config_id="+id+ " error: "+ex.getMessage());
                                         }
                                     }
                                 }
@@ -560,10 +560,7 @@ public class ConfigurationTreeGenerator {
                                 submenu.setEnabled(cia.getConfigID() != null);
                             }
                             if (!(lastO instanceof Experiment)) {
-                                JMenuItem editLink = new JMenuItem("Edit link...");
-                                editLink.setToolTipText("Link of this block to a configuration of a library (url, or path of a configuration of a local library)");
-                                editLink.addActionListener(ae -> editLink(cia));
-                                menu.add(editLink);
+                                addLinkMenu(cia, menu);
                                 JMenuItem removeLink = new JMenuItem("Remove link");
                                 removeLink.setToolTipText("The block is no longer linked to the configuration of the library: its content is kept");
                                 removeLink.setEnabled(id != null);
@@ -723,45 +720,44 @@ public class ConfigurationTreeGenerator {
     }
 
     /**
-     * Lets the user edit the link of a block to a configuration of a library: link, object class of a whole configuration (processing pipeline), auto update
+     * Submenu to edit the link of a block to a configuration of a library: the link (applied while typing) and, for processing pipelines, the object class of the linked whole configuration
      */
-    protected void editLink(ConfigIDAware block) {
-        JTextField link = new JTextField(block.getConfigID() == null ? "" : block.getConfigID(), 50);
-        boolean processing = GistConfiguration.TYPE.PROCESSING.equals(block.getType());
-        JSpinner itemIdx = new JSpinner(new SpinnerNumberModel(Math.max(-1, block.getConfigItemIdx()), -1, 1000, 1));
-        itemIdx.setToolTipText("Index of the object class in the linked configuration, if it is a whole configuration (-1: the linked configuration is a processing pipeline)");
-        JCheckBox autoUpdate = new JCheckBox("Auto update", block.getAutoUpdate() != null && block.getAutoUpdate().getSelected());
-        autoUpdate.setToolTipText("The block is replaced by the linked configuration each time the configuration is loaded");
-        autoUpdate.setEnabled(block.getAutoUpdate() != null);
-        JPanel panel = new JPanel(new GridBagLayout());
-        GridBagConstraints c = new GridBagConstraints();
-        c.insets = new Insets(2, 4, 2, 4);
-        c.anchor = GridBagConstraints.WEST;
-        c.gridx = 0; c.gridy = 0;
-        panel.add(new JLabel("<html>Link to the configuration of the library (url, or file:/... for a local library).<br/>Leave empty to remove the link.</html>"), c);
-        c.gridy++;
-        c.fill = GridBagConstraints.HORIZONTAL;
-        panel.add(link, c);
-        if (processing) {
-            c.gridy++;
-            JPanel p = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-            p.add(new JLabel("Object class in the linked whole configuration:"));
-            p.add(itemIdx);
-            panel.add(p, c);
+    protected void addLinkMenu(ConfigIDAware block, JMenu menu) {
+        JMenu linkMenu = new JMenu("Link");
+        linkMenu.setToolTipText(formatHint("Link of this block to a configuration of a library: url, or <em>file:/...</em> for a configuration of a local library.<br/>Empty: the block is not linked (its content is kept)", true));
+        JTextField link = new JTextField(block.getConfigID() == null ? "" : block.getConfigID());
+        link.setPreferredSize(new Dimension(520, 28));
+        Color fg = link.getForeground();
+        Runnable validate = () -> {
+            String l = link.getText().trim();
+            boolean valid = l.isEmpty() || Core.getCore().getGithubGateway().getRepository(l) != null;
+            link.setForeground(valid ? fg : Color.RED);
+            link.setToolTipText(valid ? null : "The repository of this link is not recognized");
+        };
+        validate.run();
+        link.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            public void insertUpdate(javax.swing.event.DocumentEvent e) {update();}
+            public void removeUpdate(javax.swing.event.DocumentEvent e) {update();}
+            public void changedUpdate(javax.swing.event.DocumentEvent e) {update();}
+            void update() {
+                String l = link.getText().trim();
+                block.setConfigID(l.isEmpty() ? null : l);
+                validate.run();
+                treeModel.resetLinkedBlocks((Parameter) block); // the content is the reference of the new link
+                treeModel.nodeChanged((Parameter) block);
+            }
+        });
+        addToMenu("Configuration:", link, linkMenu);
+        if (GistConfiguration.TYPE.PROCESSING.equals(block.getType())) {
+            JSpinner itemIdx = new JSpinner(new SpinnerNumberModel(Math.max(-1, block.getConfigItemIdx()), -1, 1000, 1));
+            itemIdx.addChangeListener(e -> {
+                block.setConfigItemIdx((Integer) itemIdx.getValue());
+                treeModel.nodeChanged((Parameter) block);
+            });
+            JPanel p = addToMenu("Object class in the linked whole configuration:", itemIdx, linkMenu);
+            p.setToolTipText(formatHint("Index of the object class in the linked configuration, if it is a whole configuration. -1: the linked configuration is a processing pipeline", true));
         }
-        c.gridy++;
-        panel.add(autoUpdate, c);
-        if (JOptionPane.showConfirmDialog(tree, panel, "Edit link", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
-        String l = link.getText().trim();
-        if (l.isEmpty()) removeLink(block);
-        else {
-            if (Core.getCore().getGithubGateway().getRepository(l) == null && !Utils.promptBoolean("The repository of this link is not recognized: " + l + "\nSet the link anyway ?", tree)) return;
-            block.setConfigID(l);
-            block.setConfigItemIdx(processing ? (Integer) itemIdx.getValue() : -1);
-            if (block.getAutoUpdate() != null) block.getAutoUpdate().setSelected(autoUpdate.isSelected());
-            treeModel.resetLinkedBlocks((Parameter) block); // the content is the reference of the new link
-        }
-        treeModel.nodeChanged((Parameter) block);
+        menu.add(linkMenu);
     }
 
     public void xpChanged() {

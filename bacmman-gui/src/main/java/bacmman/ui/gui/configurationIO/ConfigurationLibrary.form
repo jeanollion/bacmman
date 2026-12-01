@@ -94,7 +94,7 @@
                   <splitpane position="right"/>
                 </constraints>
                 <properties/>
-                <border type="none" title="Remote Configuration"/>
+                <border type="none" title="Library Configuration"/>
                 <children/>
               </scrollpane>
             </children>
@@ -113,7 +113,7 @@
                   <splitpane position="right"/>
                 </constraints>
                 <properties/>
-                <border type="none" title="Remote Configuration File"/>
+                <border type="none" title="Library Configuration File"/>
                 <children/>
               </scrollpane>
               <grid id="ef17c" binding="localSelectorPanel" layout-manager="GridLayoutManager" row-count="2" column-count="1" same-size-horizontally="false" same-size-vertically="false" hgap="-1" vgap="-1">

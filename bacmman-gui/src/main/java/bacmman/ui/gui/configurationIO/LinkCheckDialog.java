@@ -64,6 +64,7 @@ public class LinkCheckDialog {
      */
     static class Candidate {
         final String label, link, folder, name, itemId;
+        List<String> copiedFrom = Collections.emptyList(); // DL models: links to the model files the model was copied from
         Candidate(String folder, String name, String link, String itemId) {
             this.folder = folder;
             this.name = name;
@@ -98,6 +99,7 @@ public class LinkCheckDialog {
         final JComboBox<Option> action;
         final JComboBox<Candidate> existing;
         final String relativeLink; // link relative to the dataset folder, if the link is kept, or null
+        final Candidate same; // model of the repository whose model file is the linked model file (checked without request), or null
         Row(LinkCheck.Link link, List<Candidate> candidates, GistRepository target, java.nio.file.Path relativeBase, String baseName) {
             boolean localTarget = GistRepository.TYPE.LOCAL.equals(target.getType());
             this.link = link;
@@ -116,9 +118,15 @@ public class LinkCheckDialog {
             }
             String f = folder, n = name;
             Candidate sameName = f == null ? null : candidates.stream().filter(c -> f.equals(c.folder) && n.equals(c.name)).findFirst().orElse(null);
+            if (sameName == null && link.getLocalFile() != null) { // model file of the dataset: model of the repository with the same name
+                String fileName = modelName(link.getLocalFile());
+                sameName = candidates.stream().filter(c -> fileName.equalsIgnoreCase(c.name)).findFirst().orElse(null);
+            }
             if (previous != null) existing.setSelectedItem(previous);
             else if (sameName != null) existing.setSelectedItem(sameName);
             boolean model = LinkCheck.KIND.DL_MODEL.equals(link.kind);
+            same = model ? candidates.stream().filter(c -> c.copiedFrom.stream().anyMatch(u -> GistConfiguration.sameLink(u, link.url)) || LinkCheck.sameModelFile(link, target, c.link)).findFirst().orElse(null) : null;
+            if (same != null) existing.setSelectedItem(same);
             List<Option> options = new ArrayList<>();
             if (link.canCopy()) options.add(localTarget && model ? new Option(ACTION.COPY, link.isRemote() ? "Copy the model (downloads the weights)" : "Copy the model (copies the weights)") : new Option(ACTION.COPY, link.kind));
             if (!candidates.isEmpty()) options.add(new Option(ACTION.EXISTING, link.kind));
@@ -128,7 +136,8 @@ public class LinkCheckDialog {
             options.add(keep);
             action = new JComboBox<>(options.toArray(new Option[0]));
             // default: links relative to the dataset are kept (users with the same folder layout can use them). Otherwise: the copy made previously or an item with the same name; configurations are copied, models are not (the weights are large): the link is kept
-            if (localTarget && model && link.isRemote()) setAction(ACTION.KEEP); // models of remote repositories: the link can be kept (users of the library can download them)
+            if (same != null) setAction(ACTION.EXISTING); // the model is already in the repository
+            else if (localTarget && model && link.isRemote()) setAction(ACTION.KEEP); // models of remote repositories: the link can be kept (users of the library can download them)
             else if (localTarget && model && link.canCopy()) setAction(previous != null || sameName != null ? ACTION.EXISTING : ACTION.COPY); // a library contains the models it uses
             else if (relativeLink != null) setAction(ACTION.KEEP);
             else if (previous != null || (model && sameName != null)) setAction(ACTION.EXISTING);
@@ -212,13 +221,23 @@ public class LinkCheckDialog {
             }
         }
         List<Candidate> modelCandidates = models.stream().filter(m -> m.getModelURL() != null)
-                .map(m -> new Candidate(m.folder, m.name, m.getModelLink(), modelFileId(m, target))).collect(Collectors.toList());
+                .map(m -> {
+                    Candidate c = new Candidate(m.folder, m.name, m.getModelLink(), modelFileId(m, target));
+                    c.copiedFrom = m.getCopiedFrom();
+                    return c;
+                }).collect(Collectors.toList());
         List<Row> rows = new ArrayList<>();
         for (LinkCheck.Link l : links) {
             List<Candidate> candidates = LinkCheck.KIND.DL_MODEL.equals(l.kind) ? modelCandidates : configurations.stream()
                     .filter(g -> l.getType() == null || Objects.equals(g.getType(), l.getType()))
                     .map(g -> new Candidate(g.folder(), g.name(), GistConfiguration.storedLink(target.toURL(g.getID()), target, false), g.getID())).collect(Collectors.toList());
             rows.add(new Row(l, candidates, target, relativeBase, bn));
+        }
+        if (rows.stream().allMatch(r -> r.same != null)) { // all the models are already in the repository: linked to them without dialog
+            for (Row r : rows) r.link.relink(r.same.link);
+            finish(content, target, relativeBase, bn);
+            if (pcb != null) pcb.setMessage(rows.size() + " DL model(s) already in " + target + ": the configuration is linked to them");
+            return new Result(false, 0);
         }
 
         JPanel panel = new JPanel(new GridBagLayout());
@@ -308,10 +327,21 @@ public class LinkCheckDialog {
         } finally {
             if (parent != null) parent.setCursor(cursor);
         }
-        if (localTarget) GistConfiguration.toStoredForm(content, target); // links to the copies: bare ids
-        else GistConfiguration.relativizeLocalLinks(content, relativeBase, "local library".equals(bn)); // links that are kept
+        finish(content, target, relativeBase, bn);
         if (pcb != null && copied > 0) pcb.setMessage(copied + " linked item(s) copied to " + target);
         return new Result(false, copied);
+    }
+
+    /**
+     * @return name proposed for the model of a model file: file name without extension, special characters replaced
+     */
+    static String modelName(java.io.File modelFile) {
+        return modelFile.getName().replaceAll("\\.[A-Za-z0-9]+$", "").replaceAll("[^A-Za-z0-9_]", "_");
+    }
+
+    static void finish(JSONObject content, GistRepository target, java.nio.file.Path relativeBase, String baseName) {
+        if (GistRepository.TYPE.LOCAL.equals(target.getType())) GistConfiguration.toStoredForm(content, target); // links to the copies: bare ids
+        else GistConfiguration.relativizeLocalLinks(content, relativeBase, "local library".equals(baseName)); // links that are kept
     }
 
     /**
@@ -336,12 +366,17 @@ public class LinkCheckDialog {
             JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(parent), "Store the model in " + target, Dialog.ModalityType.APPLICATION_MODAL);
             String[] result = new String[1];
             library.setModelStoredCallback(m -> {
+                try { // the copy is recognized next time, without reading the model files
+                    m.addCopiedFrom(link.url).uploadIfNecessary(null);
+                } catch (RuntimeException e) {
+                    logger.debug("could not record origin of model {}", m, e);
+                }
                 result[0] = m.getModelLink();
                 dialog.dispose();
             });
             GistDLModel model = link.getModel();
             bacmman.github.gist.DLModelMetadata metadata = model != null ? model.getMetadata() : null;
-            String name = model != null ? model.name : (link.getLocalFile() != null ? link.getLocalFile().getName().replaceAll("\\.[A-Za-z0-9]+$", "").replaceAll("[^A-Za-z0-9_]", "_") : null);
+            String name = model != null ? model.name : (link.getLocalFile() != null ? modelName(link.getLocalFile()) : null);
             library.requestModelUpload(metadata, weights, model == null ? null : model.folder, name, "Store Model");
             JPanel content = new JPanel(new BorderLayout());
             String origin = link.getLocalFile() != null ? link.getLocalFile().getAbsolutePath() : (model != null ? model.folder + "/" + model.name + " (" + link.getLocation() + ")" : link.getName() + (link.isRemote() ? "" : " (" + link.getLocation() + ")"));

@@ -38,6 +38,7 @@ public class LinkCheck {
         GistDLModel model; // DL model of the library that uses the model file, if any
         String previousCopyId; // id of a copy of the linked item in the target repository, made by a previous synchronization or link check
         java.io.File localFile; // DL model parameter without link: model file of the dataset
+        String contentSignature; // of the linked model file, see LargeFileGist#getContentSignature. Empty: not available
 
         Link(KIND kind, String url, GistRepository repository, String itemId) {
             this.kind = kind;
@@ -357,6 +358,36 @@ public class LinkCheck {
         java.io.File mf = file;
         Link l = res.computeIfAbsent("file:" + mf.getAbsolutePath(), u -> new Link(mf));
         addBlock(l, block, KIND.DL_MODEL, description);
+    }
+
+    /**
+     * Checks, without request to a remote repository, whether the model file of a DL model of {@param target} is the linked model file: same link, copy made by a previous synchronization, or same content (checksums of the master files) when both are in local repositories
+     * @param targetModelLink link to the model file of a DL model of {@param target}: bare id of an item of {@param target} (GitHub: bare GitHub id), or url
+     */
+    public static boolean sameModelFile(Link l, GistRepository target, String targetModelLink) {
+        if (!KIND.DL_MODEL.equals(l.kind) || l.localFile != null || targetModelLink == null || targetModelLink.isEmpty()) return false;
+        boolean github = GistRepository.TYPE.GITHUB.equals(target.getType());
+        String abs = targetModelLink.contains("/") || github ? targetModelLink : target.toURL(targetModelLink);
+        if (GistConfiguration.sameLink(abs, l.url)) return true;
+        String targetId = abs.contains("/") ? target.idFromURL(abs) : abs;
+        if (targetId == null) return false; // model file stored in another repository
+        if (targetId.equals(l.previousCopyId)) return true;
+        if (!(l.repository instanceof LocalRepository) || !GistRepository.TYPE.LOCAL.equals(l.repository.getType()) || !(target instanceof LocalRepository) || !GistRepository.TYPE.LOCAL.equals(target.getType())) return false;
+        if (l.contentSignature == null) {
+            String sig = contentSignature(l.repository, l.itemId);
+            l.contentSignature = sig == null ? "" : sig;
+        }
+        if (l.contentSignature.isEmpty()) return false;
+        return l.contentSignature.equals(contentSignature(target, targetId));
+    }
+
+    static String contentSignature(GistRepository repository, String id) {
+        try {
+            return new LargeFileGist(repository, id).getContentSignature();
+        } catch (IOException | RuntimeException e) {
+            logger.debug("could not read model file {} of {}", id, repository, e);
+            return null;
+        }
     }
 
     static String describeRoot(GistConfiguration.TYPE type) {

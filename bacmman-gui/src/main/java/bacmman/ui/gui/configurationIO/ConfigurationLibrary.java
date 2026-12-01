@@ -217,7 +217,7 @@ public class ConfigurationLibrary {
         copyNewToB.addActionListener(e -> duplicate(sideA, sideB.repository(), sideB));
         copyToRemote.addActionListener(e -> {
             if (localConfig == null || remoteConfig == null) return;
-            copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Local configuration copied to the remote configuration");
+            copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Dataset configuration copied to the library configuration");
         });
         setWholeConfig();
 
@@ -447,7 +447,7 @@ public class ConfigurationLibrary {
     protected void updateTitles() {
         boolean mA = repoMode && sideA.modified;
         setTitle(localConfigJSP, (repoMode ? "Configuration A" : "Local Configuration") + (mA ? MODIFIED : ""), mA);
-        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : "Remote Configuration") + (sideB.modified ? MODIFIED : ""), sideB.modified);
+        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : "Library Configuration") + (sideB.modified ? MODIFIED : ""), sideB.modified);
     }
 
     /**
@@ -728,7 +728,7 @@ public class ConfigurationLibrary {
         setThumbnailButton.setText("Set Thumbnail" + sB);
         duplicateRemote.setText("Duplicate" + sB);
         deleteRemote.setText("Delete" + sB);
-        setTitle(remoteSelectorJSP, repoMode ? "Configuration File B" : "Remote Configuration File");
+        setTitle(remoteSelectorJSP, repoMode ? "Configuration File B" : "Library Configuration File");
         setTitle(localSelectorPanel, repoMode ? "Configuration File A" : "Local Item");
         copyToLocal.setText(repoMode ? "◀ Overwrite B to A" : "◀ Copy to current dataset");
         copyToRemote.setText(repoMode ? "Overwrite A to B ▶" : "Copy to library ▶");
@@ -737,8 +737,8 @@ public class ConfigurationLibrary {
         copyNewToA.setToolTipText(formatHint("Creates a new configuration in repository A, copy of configuration B (including unsaved modifications). The folder selected in repository A, if any, is proposed as folder of the new configuration", true));
         copyNewToB.setToolTipText(formatHint("Creates a new configuration in repository B, copy of configuration A (including unsaved modifications). The folder selected in repository B, if any, is proposed as folder of the new configuration", true));
         String left = repoMode ? "configuration A (left)" : "the configuration of the current dataset (left)";
-        String right = repoMode ? "configuration B (right)" : "the remote configuration (right)";
-        copyToLocal.setToolTipText(formatHint(repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed remote configuration to the current dataset", true));
+        String right = repoMode ? "configuration B (right)" : "the library configuration (right)";
+        copyToLocal.setToolTipText(formatHint(repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed library configuration to the current dataset", true));
         copyToRemote.setToolTipText(formatHint("Replaces " + right + " by " + left + (repoMode ? "" : ", except positions and notes") + ".<br/>The copy is only made in the tree: click <em>Save changes" + (repoMode ? " (B)" : "") + "</em> to store it", true));
         saveToRemote.setToolTipText(formatHint("Saves the configuration of the current dataset as a new configuration of the repository.<br />A password must be provided to perform this action", true));
         for (Side side : new Side[]{sideA, sideB}) {
@@ -750,7 +750,7 @@ public class ConfigurationLibrary {
             del.setToolTipText(formatHint("Deletes the selected configuration from " + repo + ". If a folder is selected: deletes all its configurations", true));
         }
         String dnd = "<br/>Parameters can be dragged from the other tree and dropped in this tree: items of a list are added when dropped on a list of the same kind (e.g. object classes, transformations), other parameters replace the content of the compatible parameter they are dropped on (e.g. an object class on an object class, a list of transformations on a list of transformations). Incompatible drops are not allowed";
-        localConfigJSP.setToolTipText(formatHint((repoMode ? "Configuration selected in repository A. Differences with configuration B are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes (A)</em>" : "Configuration tree of the current dataset. Differences with the selected remote configuration are displayed in blue (particular case: processing pipeline of each position is compared to the remote processing pipeline template)") + dnd, true));
+        localConfigJSP.setToolTipText(formatHint((repoMode ? "Configuration selected in repository A. Differences with configuration B are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes (A)</em>" : "Configuration tree of the current dataset. Differences with the selected library configuration are displayed in blue (particular case: processing pipeline of each position is compared to the processing pipeline template of the library configuration)") + dnd, true));
         remoteConfigJSP.setToolTipText(formatHint("Configuration selected in " + (repoMode ? "repository B" : "the repository") + ". Differences with the configuration displayed on the left are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes" + (repoMode ? " (B)" : "") + "</em>" + dnd, true));
         // reset left side
         if (localConfig != null) localConfig.unRegister();
@@ -1352,13 +1352,13 @@ public class ConfigurationLibrary {
         localConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Local Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         remoteConfigJSP = new JScrollPane();
         configSP.setRightComponent(remoteConfigJSP);
-        remoteConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Remote Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
+        remoteConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Library Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         selectorSP = new JSplitPane();
         selectorSP.setDividerLocation(180);
         mainSP.setLeftComponent(selectorSP);
         remoteSelectorJSP = new JScrollPane();
         selectorSP.setRightComponent(remoteSelectorJSP);
-        remoteSelectorJSP.setBorder(BorderFactory.createTitledBorder(null, "Remote Configuration File", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
+        remoteSelectorJSP.setBorder(BorderFactory.createTitledBorder(null, "Library Configuration File", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         localSelectorPanel = new JPanel();
         localSelectorPanel.setLayout(new GridLayoutManager(2, 1, new Insets(0, 0, 0, 0), -1, -1));
         selectorSP.setLeftComponent(localSelectorPanel);

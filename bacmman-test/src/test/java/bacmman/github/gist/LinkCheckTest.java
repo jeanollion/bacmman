@@ -307,4 +307,47 @@ public class LinkCheckTest {
         assertEquals(1, links.size());
         assertEquals(Collections.singletonList("Measurements > DLObjectClassifier > DLEngine > DefaultEngine > Model (DL model)"), links.get(0).getBlockDescriptions());
     }
+
+    @Test
+    public void sameModelFileWithoutRequest() throws Exception {
+        LocalRepository lib = new LocalRepository(tmp.newFolder("L", "Lib"));
+        LocalRepository other = new LocalRepository(tmp.newFolder("L", "Other"));
+        File w = tmp.newFolder("w", "my_model");
+        java.nio.file.Files.write(new File(w, "saved_model.pb").toPath(), "weights".getBytes());
+        File w2 = tmp.newFolder("w2", "my_model");
+        java.nio.file.Files.write(new File(w2, "saved_model.pb").toPath(), "other weights".getBytes());
+        String srcId = LargeFileGist.storeFile(other, w, true, "weights", "dl_model", false, null, null).key;
+        String sameId = LargeFileGist.storeFile(lib, w, true, "weights", "dl_model", false, null, null).key;
+        String diffId = LargeFileGist.storeFile(lib, w2, true, "weights", "dl_model", false, null, null).key;
+        assertNotNull(new LargeFileGist(other, srcId).getContentSignature());
+        String github = GistRepository.github(new NoAuth()).toURL("0123456789abcdef0123456789abcdef");
+        JSONObject c = new JSONObject();
+        JSONArray ms = new JSONArray();
+        ms.add(modelParam(null, other.toURL(srcId)));
+        ms.add(modelParam(null, github));
+        c.put("measurements", ms);
+        List<LinkCheck.Link> links = LinkCheck.unreachableLinks(c, GistConfiguration.TYPE.WHOLE, lib, null);
+        assertEquals(2, links.size());
+        LinkCheck.Link local = links.stream().filter(l -> !l.isRemote()).findFirst().get();
+        LinkCheck.Link remote = links.stream().filter(LinkCheck.Link::isRemote).findFirst().get();
+        assertTrue("same content in the library", LinkCheck.sameModelFile(local, lib, sameId));
+        assertTrue(LinkCheck.sameModelFile(local, lib, lib.toURL(sameId)));
+        assertFalse("other content", LinkCheck.sameModelFile(local, lib, diffId));
+        assertTrue("model of the library that uses the same GitHub file", LinkCheck.sameModelFile(remote, lib, github));
+        assertFalse("remote content is not read", LinkCheck.sameModelFile(remote, lib, sameId));
+    }
+
+    @Test
+    public void copiedFromRecorded() throws Exception {
+        LocalRepository lib = new LocalRepository(tmp.newFolder("CF", "Lib"));
+        String fileId = lib.create("", true, files("weights.txt", "w")).getID();
+        GistDLModel m = new GistDLModel("folder", "name", "", lib.toURL(fileId), new DLModelMetadata());
+        m.createNewGist(lib);
+        String github = GistRepository.github(new NoAuth()).toURL("0123456789abcdef0123456789abcdef");
+        m.addCopiedFrom(github).uploadIfNecessary(null);
+        GistDLModel read = GistDLModel.list(lib).stream().filter(g -> g.name.equals("name")).findFirst().get();
+        assertEquals(Collections.singletonList(github), read.getCopiedFrom());
+        read.setContent(null, new DLModelMetadata()); // modified in the library: the origin is kept
+        assertEquals(Collections.singletonList(github), read.getCopiedFrom());
+    }
 }
