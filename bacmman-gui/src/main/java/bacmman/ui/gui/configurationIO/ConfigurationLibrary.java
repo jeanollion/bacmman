@@ -1131,7 +1131,8 @@ public class ConfigurationLibrary {
         }
         if (base != null) LocalLinks.resolveAll(content, base); // links stored relative to this folder, e.g. by a previous save or copy
         GistConfiguration.toStoredForm(content, target); // links to the repository relative to it, links to other local repositories relative to its folder
-        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName);
+        java.nio.file.Path datasetDir = !repoMode && xp != null ? xp.getPath() : null; // configuration of the dataset: its model files can be stored in the repository
+        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName, datasetDir);
         if (r.copied > 0) SwingUtilities.invokeLater(() -> { // copies are new configurations of the target repository
             for (Side s : new Side[]{sideA, sideB}) {
                 if (s != null && s.selector() != null && s.repository() != null && s.repository().getKey().equals(target.getKey())) refresh(s);

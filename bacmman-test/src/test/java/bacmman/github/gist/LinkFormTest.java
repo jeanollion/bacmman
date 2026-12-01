@@ -265,6 +265,32 @@ public class LinkFormTest {
     }
 
     @Test
+    public void githubModelIdOfDatasetSavedToLibrary() throws Exception {
+        String id = "0123456789abcdef0123456789abcdef"; // dataset: bare model ids are GitHub ids
+        String url = GistRepository.github(new NoAuth()).toURL(id);
+        LocalRepository lib = new LocalRepository(tmp.newFolder("Lib"));
+        String itemId = lib.create("", true, files("weights.txt", "w")).getID();
+        GitLabLike gitlab = new GitLabLike(tmp.newFolder("GitLab"));
+        for (GistRepository target : new GistRepository[]{lib, gitlab}) {
+            JSONObject c = whole(null, id);
+            GistConfiguration.convertLinks(c, null, target);
+            GistConfiguration.toStoredForm(c, target);
+            assertEquals("not an item of " + target.getType() + ": GitHub url", url, model(c));
+            GistConfiguration.toExternalForm(c, target, false);
+            assertEquals(url, model(c));
+            assertTrue(GistConfiguration.sameLink(id, model(c)));
+        }
+        // GitHub: bare id kept, same meaning
+        JSONObject c = whole(null, id);
+        GistConfiguration.convertLinks(c, null, GistRepository.github(new NoAuth()));
+        assertEquals(id, model(c));
+        // bare id of an item of the library: resolved to the library
+        JSONObject own = whole(null, itemId);
+        GistConfiguration.toExternalForm(own, lib, false);
+        assertEquals(lib.toURL(itemId), model(own));
+    }
+
+    @Test
     public void githubLinksStayURLs() {
         GistRepository github = GistRepository.github(new NoAuth());
         String id = "0123456789abcdef0123456789abcdef";

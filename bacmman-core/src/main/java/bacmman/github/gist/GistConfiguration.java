@@ -187,6 +187,11 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
             if (id instanceof String && !((String) id).contains("/")) {
                 o.put(ConfigIDAware.key, target == null ? externalLink(src, (String) id) : src.toURL((String) id));
             }
+            Object modelId = o.containsKey("file") ? o.get(MODEL_LINK_KEY) : null; // DL model parameter: bare model ids are GitHub ids outside of a repository (other bare ids were converted by toExternalForm). In a repository other than GitHub a bare model id is an item of the repository
+            if (modelId instanceof String && !((String) modelId).isEmpty() && !((String) modelId).contains("/") && target != null && !GistRepository.TYPE.GITHUB.equals(target.getType())) {
+                GistRepository github = GistRepository.TYPE.GITHUB.equals(src.getType()) ? src : GistRepository.github(new NoAuth());
+                o.put(MODEL_LINK_KEY, github.toURL((String) modelId));
+            }
             for (Object v : o.values()) bareIdsToURLs(v, src, target);
         } else if (json instanceof JSONArray) for (Object v : (JSONArray) json) bareIdsToURLs(v, src, target);
     }
