@@ -20,6 +20,7 @@ package bacmman.ui.logger;
 
 import bacmman.ui.PropertyUtils;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -47,8 +48,8 @@ public class ExperimentSearchUtils {
         // legacy path
         res = dir.resolve(dir.getFileName() + "_config.json");
         if (Files.exists(res)) return res;
-        try {
-            return Files.list(dir).filter(p -> p.getFileName().toString().endsWith("_config.json")).findFirst().orElse(null);
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().endsWith("_config.json")).findFirst().orElse(null);
         } catch (IOException e) {
             return null;
         }
@@ -86,15 +87,64 @@ public class ExperimentSearchUtils {
         else return null;
     }
 
-    public static void processDir(Path directory, Consumer<Path> processConfigDir, Consumer<Path> processSubDir) {
-        try {
-            Files.list(directory).sorted().forEach(sub -> {
-                if (isConfigDir(sub)) processConfigDir.accept(sub);
-                else if (Files.isDirectory(sub)) processSubDir.accept(sub);
-            });
-        } catch (IOException e) {
+    /** Content of a directory, as needed by the dataset tree */
+    private enum DirType {
+        /** contains a configuration file */
+        CONFIG,
+        /** contains no configuration file, and at least one sub-directory */
+        FOLDER,
+        /** not a directory, not readable, or only contains files */
+        OTHER
+    }
 
+    /**
+     * Lists the sub-directories of {@param directory}, sorted by path. Each sub-directory is listed at most once, sub-directories are analyzed in parallel (costly on slow / remote drives).
+     * Callbacks are called sequentially from the calling thread.
+     * @param processConfigDir called on sub-directories that contain a configuration file
+     * @param processSubDir called on sub-directories that contain no configuration file, and at least one sub-directory
+     */
+    public static void processDir(Path directory, Consumer<Path> processConfigDir, Consumer<Path> processSubDir) {
+        List<Path> subs;
+        try (Stream<Path> files = Files.list(directory)) {
+            subs = files.sorted().collect(Collectors.toList());
+        } catch (IOException | UncheckedIOException e) {
+            return;
         }
+        List<DirType> types = subs.parallelStream().map(ExperimentSearchUtils::getDirType).collect(Collectors.toList()); // order is preserved
+        for (int i = 0; i<subs.size(); ++i) {
+            switch (types.get(i)) {
+                case CONFIG:
+                    processConfigDir.accept(subs.get(i));
+                    break;
+                case FOLDER:
+                    processSubDir.accept(subs.get(i));
+                    break;
+                default:
+            }
+        }
+    }
+
+    private static DirType getDirType(Path p) {
+        if (!Files.isDirectory(p)) return DirType.OTHER;
+        if (Files.isRegularFile(p.resolve("config.json"))) return DirType.CONFIG; // avoid listing datasets
+        List<Path> withExtension = new ArrayList<>(); // most likely files: only tested if necessary
+        List<Path> withoutExtension = new ArrayList<>(); // most likely directories
+        try (Stream<Path> files = Files.list(p)) {
+            for (Iterator<Path> it = files.iterator(); it.hasNext();) {
+                Path f = it.next();
+                String fn = f.getFileName().toString();
+                if (isConfigFileName(fn) && Files.isRegularFile(f)) return DirType.CONFIG;
+                (fn.lastIndexOf('.')>0 ? withExtension : withoutExtension).add(f);
+            }
+        } catch (IOException | UncheckedIOException e) {
+            return DirType.OTHER;
+        }
+        boolean hasSubDir = withoutExtension.stream().anyMatch(Files::isDirectory) || withExtension.stream().anyMatch(Files::isDirectory);
+        return hasSubDir ? DirType.FOLDER : DirType.OTHER;
+    }
+
+    private static boolean isConfigFileName(String fileName) {
+        return fileName.equals("config.json") || fileName.endsWith("_config.json");
     }
 
     public static String removeLeadingSeparator(String path) {
@@ -131,14 +181,10 @@ public class ExperimentSearchUtils {
     }
 
     public static boolean isConfigDir(Path p) {
-        try {
-            //logger.debug("isConfigDir: {} -> {}", p, Files.list(p).anyMatch(f -> f.getFileName().toString().endsWith("config.json") && Files.isRegularFile(f)));
-            return Files.list(p).anyMatch(f -> {
-                if (!Files.isRegularFile(f)) return false;
-                String fn = f.getFileName().toString();
-                return fn.equals("config.json") || fn.endsWith("_config.json");
-            });
-        } catch (IOException e) {
+        if (Files.isRegularFile(p.resolve("config.json"))) return true; // avoid listing the directory
+        try (Stream<Path> files = Files.list(p)) { // file name is tested first: accessing attributes of each file is costly
+            return files.anyMatch(f -> isConfigFileName(f.getFileName().toString()) && Files.isRegularFile(f));
+        } catch (IOException | UncheckedIOException e) {
             return false;
         }
     }

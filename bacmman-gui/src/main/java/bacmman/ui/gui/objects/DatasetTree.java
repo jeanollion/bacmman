@@ -35,9 +35,7 @@ import javax.swing.tree.*;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionListener;
 import java.io.File;
-import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
@@ -199,11 +197,7 @@ public class DatasetTree {
         }
         processDir(dir,
             confDir -> parent.add(new DatasetTreeNode(confDir, false, pcb)),
-            subDir -> { // only add if contains at least a sub-folder
-                try {
-                    if (Files.list(subDir).anyMatch(Files::isDirectory)) parent.add(new DatasetTreeNode(subDir, true, pcb));
-                } catch (IOException e) {}
-            }
+            subDir -> parent.add(new DatasetTreeNode(subDir, true, pcb))
         );
     }
     public DatasetTreeNode getRoot() {
@@ -303,12 +297,13 @@ public class DatasetTree {
         return Collections.list(getRoot().depthFirstEnumeration()).stream().map(o -> (DatasetTreeNode) o);
     }
 
+    // only nodes whose children are already created, in order not to trigger lazy loading
     private List<DatasetTreeNode> getExistingNodes() {
         if (treeModel.getRoot()==null) return Collections.emptyList();
         List<DatasetTreeNode> list = EnumerationUtils.toStream(getRoot().children()).map(c -> (DatasetTreeNode)c).filter(DatasetTreeNode::childrenCreated).collect(Collectors.toList());
         List<DatasetTreeNode> res = new ArrayList<>(list);
         do {
-            list = list.stream().flatMap(c -> EnumerationUtils.toStream(c.children())).map(c -> (DatasetTreeNode)c).collect(Collectors.toList());
+            list = list.stream().flatMap(c -> EnumerationUtils.toStream(c.children())).map(c -> (DatasetTreeNode)c).filter(DatasetTreeNode::childrenCreated).collect(Collectors.toList());
             res.addAll(list);
         } while (!list.isEmpty());
         Collections.reverse(res);
