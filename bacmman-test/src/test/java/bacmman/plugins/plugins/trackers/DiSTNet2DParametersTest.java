@@ -41,6 +41,7 @@ public class DiSTNet2DParametersTest {
         assertEquals(DiSTNet2D.LINKING_METHOD.GREEDY, d.linkingMethod.getSelectedEnum());
         assertEquals(0, d.trackPostProcessingList.getChildCount());
         assertEquals(0, d.edgeObjectSize.getIntValue()); // edge rule off
+        assertFalse(d.useSingleLinkProbability.getSelected());
         assertTrue(d.allowMerge.getSelected());
         assertTrue(d.segAlternatives.getSelected());
     }
@@ -135,6 +136,6 @@ public class DiSTNet2DParametersTest {
         assertTrue(d.linkCalibration.getSelected());
         assertEquals(-2.1, d.linkCoefDistance.getDoubleValue(), 1e-9);
         assertEquals(7.4, d.linkIntercept.getDoubleValue(), 1e-9);
-        assertTrue(d.useSingleLinkProbability.getSelected());
+        assertFalse(d.useSingleLinkProbability.getSelected()); // default (no retro-compatibility of this setting)
     }
 }

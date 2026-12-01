@@ -357,7 +357,7 @@ class DiSTNet2DLinking {
     double[] linkCoefficients;
     double linkWeight = 1;
     /** false: links between successive frames (single links) have no link-multiplicity cost, only their distance cost */
-    boolean useSingleLinkProbability = true;
+    boolean useSingleLinkProbability = false;
 
     /**
      * Edge rule: size (pixels) under which an object that touches the edge of its parent is considered as a small edge object; 0: not used.
