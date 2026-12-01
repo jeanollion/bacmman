@@ -55,7 +55,7 @@ import java.util.stream.Stream;
 import static bacmman.plugins.plugins.trackers.DiSTNet2D.LINK_MULTIPLICITY.*;
 import static bacmman.processing.track_post_processing.Track.getTrack;
 
-public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
+public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable, bacmman.plugins.OptimizationCacheUser {
     public final static Logger logger = LoggerFactory.getLogger(DiSTNet2D.class);
     // prediction
     public enum FRAME_AWARE_MODE {NORMAL, SUCCESSIVE, ZERO}
@@ -287,10 +287,26 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         return null;
     }
 
+    /**
+     * During a parameter optimization, predictions are stored in {@param directory} (unless a <em>Prediction Cache</em> is set): the network is run once per parent track
+     */
+    @Override
+    public boolean setOptimizationCacheDirectory(java.nio.file.Path directory) {
+        String dir = predictionCache.getFirstSelectedFilePath();
+        if (dir != null && !dir.isEmpty()) return false; // cache of the user
+        predictionCache.setSelectedFilePath(directory.toString());
+        return true;
+    }
+
     DiSTNet2DPredictionCache getPredictionCache(List<SegmentedObject> parentTrack, DiskBackedImageManager dbim) {
         String dir = predictionCache.getFirstSelectedFilePath();
         if (dir == null || dir.isEmpty() || dbim == null) return null;
         java.nio.file.Path root = java.nio.file.Paths.get(dir);
+        if (java.nio.file.Files.exists(root.resolve(PER_DATASET_MARKER))) { // cache shared by several datasets (optimization): one folder per dataset
+            java.nio.file.Path ds = parentTrack.get(0).getDatasetDir();
+            String name = ds == null || ds.getFileName() == null ? "dataset" : ds.getFileName().toString();
+            root = root.resolve(name.replaceAll("[^A-Za-z0-9._-]", "_") + "_" + Integer.toHexString(String.valueOf(ds == null ? null : ds.toAbsolutePath()).hashCode()));
+        }
         StringBuilder key = new StringBuilder();
         for (Parameter p : prediction.getChildren()) if (p != predictionCache) key.append(p.getName()).append('=').append(p.toJSONEntry()).append(';');
         key.append("Gap Closing=").append(nGaps.getIntValue());

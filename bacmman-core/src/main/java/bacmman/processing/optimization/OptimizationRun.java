@@ -31,6 +31,8 @@ public class OptimizationRun {
     public final List<CuratedSetReference> curatedSets = new ArrayList<>();
     /** stages optimized by the run (segmentation and / or tracking; the joint stage uses the tracking settings). Empty: all stages of the pipeline */
     public final List<OptimizationHint.STAGE> stages = new ArrayList<>();
+    /** whether segmentation and tracking are optimized together (one joint stage, scored on tracking, with the tracking settings) when the pipeline can also run them separately */
+    public boolean joint;
     public STATUS status = STATUS.CREATED;
     public long created = System.currentTimeMillis(), started, finished;
     public String message;
@@ -83,6 +85,7 @@ public class OptimizationRun {
             stages.forEach(x -> st.add(x.name()));
             res.put("stages", st);
         }
+        if (joint) res.put("joint", true);
         res.put("status", status.name());
         res.put("created", created);
         if (started > 0) res.put("started", started);
@@ -126,6 +129,7 @@ public class OptimizationRun {
         r.settings.initFromJSONEntry(json.get("settings"));
         if (json.containsKey("curatedSets")) for (Object o : (JSONArray) json.get("curatedSets")) r.curatedSets.add(CuratedSetReference.fromJSONEntry((JSONObject) o));
         if (json.containsKey("stages")) for (Object o : (JSONArray) json.get("stages")) r.stages.add(OptimizationHint.STAGE.valueOf((String) o));
+        r.joint = Boolean.TRUE.equals(json.get("joint"));
         if (json.containsKey("status")) r.status = STATUS.valueOf((String) json.get("status"));
         if (json.containsKey("created")) r.created = ((Number) json.get("created")).longValue();
         if (json.containsKey("started")) r.started = ((Number) json.get("started")).longValue();

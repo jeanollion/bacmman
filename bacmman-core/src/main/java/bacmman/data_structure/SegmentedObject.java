@@ -190,6 +190,10 @@ public class SegmentedObject implements Comparable<SegmentedObject>, GraphObject
     
     // structure-related methods
     ObjectDAO<?> getDAO() {return dao;}
+    /** @return directory of the dataset of this object (for copies, e.g. curated tracks duplicated for an optimization: the dataset of the source); null if unknown */
+    public java.nio.file.Path getDatasetDir() {
+        return dao == null || dao.getMasterDAO() == null ? null : dao.getMasterDAO().getDatasetDir();
+    }
     void setDAO(ObjectDAO dao) {this.dao=dao;}
     /**
      *

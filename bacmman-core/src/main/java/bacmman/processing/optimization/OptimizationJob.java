@@ -264,13 +264,14 @@ public class OptimizationJob implements Runnable {
             OptimizationSettings settings = run.settings;
             ProcessingSteps.MODE mode = ProcessingSteps.getMode(pipeline.instantiatePlugin());
             if (mode == null) throw new IllegalArgumentException("The processing pipeline cannot be optimized");
-            boolean segStage = mode != ProcessingSteps.MODE.JOINT && isSelected(OptimizationHint.STAGE.SEGMENTATION);
+            boolean joint = mode == ProcessingSteps.MODE.JOINT || run.joint && mode == ProcessingSteps.MODE.SEGMENT_THEN_TRACK; // one stage: segmentation and tracking run together at each evaluation
+            boolean segStage = !joint && isSelected(OptimizationHint.STAGE.SEGMENTATION);
             boolean trackStage = mode != ProcessingSteps.MODE.SEGMENT_ONLY && isSelected(OptimizationHint.STAGE.TRACKING);
             // parameters
             List<OptimizationSettings.Resolved> resolved = settings.resolve(pipeline);
             List<ParameterSpec> all = OptimizationSettings.specs(resolved, OptimizationHint.STAGE.ANY);
-            List<ParameterSpec> seg = mode == ProcessingSteps.MODE.JOINT ? Collections.emptyList() : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.SEGMENTATION);
-            List<ParameterSpec> track = mode == ProcessingSteps.MODE.JOINT ? all : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.TRACKING);
+            List<ParameterSpec> seg = joint ? Collections.emptyList() : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.SEGMENTATION);
+            List<ParameterSpec> track = joint ? all : OptimizationSettings.specs(resolved, OptimizationHint.STAGE.TRACKING);
             segStage = segStage && seg.stream().anyMatch(ParameterSpec::isOptimized);
             if (mode == ProcessingSteps.MODE.SEGMENT_ONLY || !trackStage) {
                 if (isSelected(OptimizationHint.STAGE.TRACKING) && mode == ProcessingSteps.MODE.SEGMENT_ONLY && track.stream().anyMatch(ParameterSpec::isOptimized)) log.accept("tracking parameters are not optimized: the pipeline has no tracker");
@@ -290,6 +291,10 @@ public class OptimizationJob implements Runnable {
                 } catch (IOException e) {
                     log.accept("pre-filtered images will not be cached: " + e.getMessage());
                 }
+            }
+            if (cache != null) {
+                int n = configureOptimizationCache(pipeline, cache.getDirectory().resolve("plugins"), new int[1]);
+                if (n > 0) log.accept("intermediate results of " + n + " plugin(s) (e.g. predictions) are cached during the run");
             }
             OptimizationProblem segProblem = settings.getProblem(pipeline, OptimizationHint.STAGE.SEGMENTATION), trackProblem = settings.getProblem(pipeline, OptimizationHint.STAGE.TRACKING);
             BufferedWriter h = history;
@@ -332,7 +337,7 @@ public class OptimizationJob implements Runnable {
             }
             if (trackStage && !cancelled) {
                 ProcessingOptimizer opt = newOptimizer.apply(stagePipeline, trackTrain);
-                if (mode == ProcessingSteps.MODE.JOINT) {
+                if (joint) {
                     configureStage(opt, OptimizationHint.STAGE.TRACKING);
                     runStage(opt, "joint stage", track, trackTest, () -> opt.optimizeJoint(track), tr -> opt.evaluatePipeline(tr));
                 } else {
@@ -384,6 +389,31 @@ public class OptimizationJob implements Runnable {
             }
             optimizer = null;
         }
+    }
+
+    /**
+     * Sets a temporary cache directory (sub-folder of {@param dir}, deleted with the pre-filter cache) to the plugins of {@param p} that can cache intermediate results ({@link bacmman.plugins.OptimizationCacheUser}), so that they are computed once per parent track
+     * @return number of plugins that use a cache directory of the run
+     */
+    static int configureOptimizationCache(Parameter p, Path dir, int[] count) {
+        int n = 0;
+        if (p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet() && bacmman.plugins.OptimizationCacheUser.class.isAssignableFrom(((PluginParameter<?>) p).getSelectedPluginClass())) {
+            PluginParameter pp = (PluginParameter) p;
+            try {
+                Path d = dir.resolve(String.valueOf(count[0]++));
+                Files.createDirectories(d);
+                Files.write(d.resolve(bacmman.plugins.OptimizationCacheUser.PER_DATASET_MARKER), new byte[0]); // curated data may come from several datasets
+                bacmman.plugins.OptimizationCacheUser u = (bacmman.plugins.OptimizationCacheUser) pp.instantiatePlugin();
+                if (u.setOptimizationCacheDirectory(d)) {
+                    pp.setPlugin((bacmman.plugins.Plugin) u);
+                    ++n;
+                }
+            } catch (IOException e) {
+                logger.warn("no cache directory for {}", pp.getPluginName(), e);
+            }
+        }
+        if (p instanceof ContainerParameter) for (Object c : ((ContainerParameter<?, ?>) p).getChildren()) n += configureOptimizationCache((Parameter) c, dir, count);
+        return n;
     }
 
     /**

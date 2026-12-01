@@ -33,7 +33,7 @@ public class AnnotationReviewTest {
         bacmman.plugins.PluginFactory.findPlugins("bacmman.plugins.plugins");
         bacmman.plugins.PluginFactory.findPlugins("bacmman.data_structure.review");
     }
-    static final String POS = "pos";
+    public static final String POS = "pos";
     static final int FRAMES = 10, WRONG_FRAME = 2, MISSED_FRAME = 3, SWAP_FRAME = 5, NOT_DETECTED_FRAME = 8;
 
     static SegmentedObject object(SegmentedObject parent, int idx, int x, int y) {
@@ -45,14 +45,18 @@ public class AnnotationReviewTest {
      * the dim square is curated at frame {@link #WRONG_FRAME}, an object is curated on the background at frame {@link #NOT_DETECTED_FRAME}, the second bright square is not curated at frame {@link #MISSED_FRAME}, links are swapped between frames {@link #SWAP_FRAME} and {@link #SWAP_FRAME} + 1
      */
     MasterDAO<?, ?> dataset() throws Exception {
-        Path dir = folder.newFolder("ds").toPath();
+        return dataset(folder.newFolder("ds").toPath(), new SegmentThenTrack(new ReviewTestSegmenter(), new ObjectOrderTracker()));
+    }
+
+    /** dataset described in {@link #dataset()}, with {@param pipeline} as processing pipeline of the curated object class */
+    public static MasterDAO<?, ?> dataset(Path dir, bacmman.plugins.ProcessingPipeline pipeline) throws Exception {
         MasterDAO db = MasterDAOFactory.getDAO(dir, "ObjectBox");
         db.setConfigurationReadOnly(false);
         Experiment xp = new Experiment("ds");
         xp.setPath(dir);
         xp.setOutputDirectory(dir.resolve("Output").toString());
         xp.getStructures().insert(new Structure("Cells", -1, 0));
-        xp.getStructure(0).getProcessingPipelineParameter().setPlugin(new SegmentThenTrack(new ReviewTestSegmenter(), new ObjectOrderTracker()));
+        xp.getStructure(0).getProcessingPipelineParameter().setPlugin(pipeline);
         xp.createPosition(POS);
         db.setExperiment(xp, true);
         db.lockPositions();

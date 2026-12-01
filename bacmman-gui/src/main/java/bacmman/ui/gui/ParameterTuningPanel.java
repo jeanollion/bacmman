@@ -488,7 +488,7 @@ public class ParameterTuningPanel {
     }
 
     static BooleanParameter cacheParameter(boolean value) {
-        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images are written to the cache directory of the optimization library and deleted when the optimization stops");
+        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images, and intermediate results of plugins that support it (e.g. predictions of DiSTNet2D when it has no <em>Prediction Cache</em>), are written to the cache directory of the optimization library and deleted when the optimization stops: they are computed once per parent track instead of once per evaluation");
     }
 
     /**
@@ -516,6 +516,7 @@ public class ParameterTuningPanel {
                 groups.add(stageGroup(pc, OptimizationHint.STAGE.TRACKING, "Tracking Stage"));
                 stages.add(STAGE_TRACK);
                 stages.add(STAGE_BOTH);
+                stages.add(STAGE_JOINT); // segmentation parameters chosen for the tracking result (tracking stage settings)
             }
             if (mode == bacmman.data_structure.ProcessingSteps.MODE.JOINT) {
                 groups.add(stageGroup(pc, OptimizationHint.STAGE.TRACKING, "Joint Segmentation and Tracking Stage"));
@@ -530,7 +531,7 @@ public class ParameterTuningPanel {
         stageChoice.removeAllItems();
         stages.forEach(stageChoice::addItem);
         if (selStage != null && stages.contains(selStage)) stageChoice.setSelectedItem(selStage);
-        stageChoice.setToolTipText(pc != null && mode == null ? "<html><b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments</html>" : "<html>Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations).<br>When only the tracking stage is optimized, the segmentation uses the current parameters</html>");
+        stageChoice.setToolTipText(pc != null && mode == null ? "<html><b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments</html>" : "<html>Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations).<br>When only the tracking stage is optimized, the segmentation uses the current parameters.<br><b>Joint segmentation and tracking</b>: segmentation and tracking parameters are optimized together, scored on the tracking result (settings of the tracking stage):<br>slower, but segmentation parameters are chosen for their effect on tracking</html>");
         settingsRoot = new GroupParameter("Settings", groups);
         if (settingsTree != null) settingsTree.flush();
         settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, s -> {}, null, null).rootVisible(false);
@@ -1231,6 +1232,7 @@ public class ParameterTuningPanel {
         String st = (String) stageChoice.getSelectedItem();
         if (STAGE_SEG.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
         else if (STAGE_TRACK.equals(st)) job.getRun().stages.add(OptimizationHint.STAGE.TRACKING);
+        job.getRun().joint = STAGE_JOINT.equals(st);
         runObjectClass = oc;
         runReference = snapshot(db.getExperiment().getStructure(oc).getProcessingPipelineParameter());
         configurationWarned = false;
@@ -1289,6 +1291,7 @@ public class ParameterTuningPanel {
         String st = (String) stageChoice.getSelectedItem();
         if (STAGE_SEG.equals(st)) request.stages.add(OptimizationHint.STAGE.SEGMENTATION);
         else if (STAGE_TRACK.equals(st)) request.stages.add(OptimizationHint.STAGE.TRACKING);
+        request.joint = STAGE_JOINT.equals(st);
         String exec = (String) executor.getSelectedItem();
         OptimizationTask task = new OptimizationTask().setDir(db.getDatasetDir().toAbsolutePath().toString()).setRequest(request, LOCAL.equals(exec) ? null : exec, cache.getSelected()); // the task opens the dataset when it runs (the task runner closes the dataset of the GUI)
         GUI.getInstance().appendTask(task);
