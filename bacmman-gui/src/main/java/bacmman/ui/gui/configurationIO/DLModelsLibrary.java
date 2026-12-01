@@ -498,7 +498,8 @@ public class DLModelsLibrary {
 
         logger.debug("uploading new gist...");
         form.uploadFile(model, modelRepo, true);
-        form.display(displayingFrame, update ? "Update model..." : "Upload model...");
+        boolean local = GistRepository.TYPE.LOCAL.equals(modelRepo.getType()); // the weights are copied, not uploaded
+        form.display(displayingFrame, update ? "Update model..." : (local ? "Copy model..." : "Upload model..."));
         if (form.canceled) {
             deleteModelFile(form.id(), modelRepo);
             return;
@@ -524,7 +525,7 @@ public class DLModelsLibrary {
                     Utils.displayTemporaryMessage("Model already exists.", 6000);
                 } else validName = true;
                 if (!validName) { // re-ask name
-                    form.display(displayingFrame, "Upload model...");
+                    form.display(displayingFrame, local ? "Copy model..." : "Upload model...");
                     if (form.canceled) {
                         deleteModelFile(form.id(), modelRepo);
                         return;
@@ -549,6 +550,22 @@ public class DLModelsLibrary {
             gist.uploadIfNecessary(getAuth());
             if (modelStoredCallback != null) modelStoredCallback.accept(gist);
         }
+    }
+
+    /**
+     * @param modelFileLink link to a model file
+     * @return a model of the library (already listed: no request) whose model file is {@param modelFileLink}, or null
+     */
+    public GistDLModel findModelUsingFile(String modelFileLink) {
+        if (gists == null || modelFileLink == null || modelFileLink.isEmpty()) return null;
+        GistRepository repo = getRepository();
+        for (GistDLModel m : new ArrayList<>(gists)) {
+            String u = m.getModelURL();
+            if (u == null || u.isEmpty()) continue;
+            if (!u.contains("/") && repo != null && !GistRepository.TYPE.GITHUB.equals(repo.getType())) u = repo.toURL(u); // item of the library
+            if (bacmman.github.gist.GistConfiguration.sameLink(u, modelFileLink)) return m;
+        }
+        return null;
     }
 
     private void updateGistDisplay() {

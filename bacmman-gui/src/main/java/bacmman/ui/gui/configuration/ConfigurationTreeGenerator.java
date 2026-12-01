@@ -506,6 +506,7 @@ public class ConfigurationTreeGenerator {
                                                 GistRepository repo = Core.getCore().getGithubGateway().getRepository(cia.getConfigID());
                                                 if (repo == null) throw new IOException("Unknown repository for link: " + cia.getConfigID());
                                                 GistConfiguration.updateConfigIdAwareParameter(xp, cia, repo, tree);
+                                                treeModel.resetLinkedBlocks((Parameter)lastO); // content of the linked configuration: not a modification
                                                 treeModel.nodeChanged((Parameter)lastO);
                                                 treeModel.nodeStructureChanged((Parameter)lastO);
                                             } catch (IOException ex) {
@@ -557,6 +558,20 @@ public class ConfigurationTreeGenerator {
                             if (cia.getAutoUpdate() != null) {
                                 JMenu submenu = addToMenuAsSubMenu(cia.getAutoUpdate(), menu, ()->menu.getPopupMenu().show(tree, pathBounds.x, pathBounds.y + pathBounds.height));
                                 submenu.setEnabled(cia.getConfigID() != null);
+                            }
+                            if (!(lastO instanceof Experiment)) {
+                                JMenuItem editLink = new JMenuItem("Edit link...");
+                                editLink.setToolTipText("Link of this block to a configuration of a library (url, or path of a configuration of a local library)");
+                                editLink.addActionListener(ae -> editLink(cia));
+                                menu.add(editLink);
+                                JMenuItem removeLink = new JMenuItem("Remove link");
+                                removeLink.setToolTipText("The block is no longer linked to the configuration of the library: its content is kept");
+                                removeLink.setEnabled(id != null);
+                                removeLink.addActionListener(ae -> {
+                                    removeLink(cia);
+                                    treeModel.nodeChanged((Parameter) cia);
+                                });
+                                menu.add(removeLink);
                             }
                         }
                         if (lastO instanceof ProcessingChain) { // optimization
@@ -696,6 +711,57 @@ public class ConfigurationTreeGenerator {
             Consumer<Parameter> cb  = p -> {treeModel.nodeChanged(p);treeModel.nodeStructureChanged(p);};
             ((ParameterChangeCallback)rootParameter).addParameterChangeCallback(cb);
         }
+    }
+
+    /**
+     * Removes the link of a block to a configuration of a library: the content is kept
+     */
+    public static void removeLink(ConfigIDAware block) {
+        block.setConfigID(null);
+        block.setConfigItemIdx(-1);
+        if (block.getAutoUpdate() != null) block.getAutoUpdate().setSelected(false);
+    }
+
+    /**
+     * Lets the user edit the link of a block to a configuration of a library: link, object class of a whole configuration (processing pipeline), auto update
+     */
+    protected void editLink(ConfigIDAware block) {
+        JTextField link = new JTextField(block.getConfigID() == null ? "" : block.getConfigID(), 50);
+        boolean processing = GistConfiguration.TYPE.PROCESSING.equals(block.getType());
+        JSpinner itemIdx = new JSpinner(new SpinnerNumberModel(Math.max(-1, block.getConfigItemIdx()), -1, 1000, 1));
+        itemIdx.setToolTipText("Index of the object class in the linked configuration, if it is a whole configuration (-1: the linked configuration is a processing pipeline)");
+        JCheckBox autoUpdate = new JCheckBox("Auto update", block.getAutoUpdate() != null && block.getAutoUpdate().getSelected());
+        autoUpdate.setToolTipText("The block is replaced by the linked configuration each time the configuration is loaded");
+        autoUpdate.setEnabled(block.getAutoUpdate() != null);
+        JPanel panel = new JPanel(new GridBagLayout());
+        GridBagConstraints c = new GridBagConstraints();
+        c.insets = new Insets(2, 4, 2, 4);
+        c.anchor = GridBagConstraints.WEST;
+        c.gridx = 0; c.gridy = 0;
+        panel.add(new JLabel("<html>Link to the configuration of the library (url, or file:/... for a local library).<br/>Leave empty to remove the link.</html>"), c);
+        c.gridy++;
+        c.fill = GridBagConstraints.HORIZONTAL;
+        panel.add(link, c);
+        if (processing) {
+            c.gridy++;
+            JPanel p = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+            p.add(new JLabel("Object class in the linked whole configuration:"));
+            p.add(itemIdx);
+            panel.add(p, c);
+        }
+        c.gridy++;
+        panel.add(autoUpdate, c);
+        if (JOptionPane.showConfirmDialog(tree, panel, "Edit link", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return;
+        String l = link.getText().trim();
+        if (l.isEmpty()) removeLink(block);
+        else {
+            if (Core.getCore().getGithubGateway().getRepository(l) == null && !Utils.promptBoolean("The repository of this link is not recognized: " + l + "\nSet the link anyway ?", tree)) return;
+            block.setConfigID(l);
+            block.setConfigItemIdx(processing ? (Integer) itemIdx.getValue() : -1);
+            if (block.getAutoUpdate() != null) block.getAutoUpdate().setSelected(autoUpdate.isSelected());
+            treeModel.resetLinkedBlocks((Parameter) block); // the content is the reference of the new link
+        }
+        treeModel.nodeChanged((Parameter) block);
     }
 
     public void xpChanged() {

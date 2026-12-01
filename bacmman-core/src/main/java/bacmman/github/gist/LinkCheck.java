@@ -51,6 +51,15 @@ public class LinkCheck {
             this.localFile = modelFile;
         }
 
+        String remoteName() {
+            if (GistRepository.TYPE.GITHUB.equals(repository.getType())) return "GitHub";
+            if (GistRepository.TYPE.GITLAB.equals(repository.getType())) { // server
+                int i = url.indexOf(GitLabRepository.SNIPPET_PATH);
+                return "GitLab" + (i > 0 ? " " + url.substring(0, i) : "");
+            }
+            return String.valueOf(repository);
+        }
+
         /**
          * @return whether the linked item is stored in a remote repository (GitHub, GitLab): its users can read it
          */
@@ -70,6 +79,13 @@ public class LinkCheck {
          */
         public GistDLModel getModel() {
             return model;
+        }
+
+        /**
+         * @param model DL model that uses the linked model file (e.g. found in a library that is open): its folder, name and metadata are proposed when the model is copied
+         */
+        public void setModel(GistDLModel model) {
+            if (KIND.DL_MODEL.equals(kind)) this.model = model;
         }
 
         /**
@@ -112,7 +128,7 @@ public class LinkCheck {
          */
         public String getName() {
             if (localFile != null) return "model file " + localFile.getName();
-            if (KIND.DL_MODEL.equals(kind)) return model == null ? "model file " + itemId : model.folder + "/" + model.name;
+            if (KIND.DL_MODEL.equals(kind)) return model == null ? "model file " + itemId + (isRemote() ? " (" + remoteName() + ")" : "") : model.folder + "/" + model.name;
             return linked == null ? itemId : linked.folder() + "/" + linked.name();
         }
 
@@ -121,7 +137,7 @@ public class LinkCheck {
          */
         public String getLocation() {
             if (localFile != null) return localFile.getParent();
-            return repository instanceof LocalRepository ? ((LocalRepository) repository).getFolder().toString() : repository.toString();
+            return repository instanceof LocalRepository && !isRemote() ? ((LocalRepository) repository).getFolder().toString() : remoteName();
         }
 
         /**
@@ -172,7 +188,7 @@ public class LinkCheck {
      */
     public static List<Link> unreachableLinks(JSONObject content, GistConfiguration.TYPE type, GistRepository target, java.nio.file.Path datasetDir) {
         Map<String, Link> links = new LinkedHashMap<>();
-        collect(content, describeRoot(type), content, target, datasetDir, links);
+        collect(content, describeRoot(type), new ArrayList<>(), content, target, datasetDir, links);
         if (links.isEmpty()) return new ArrayList<>();
         // linked configurations, and DL models of the libraries that use the linked model files
         Map<String, List<GistDLModel>> models = new HashMap<>();
@@ -234,18 +250,38 @@ public class LinkCheck {
         return new ArrayList<>(links.values());
     }
 
-    static void collect(Object json, String description, JSONObject root, GistRepository target, java.nio.file.Path datasetDir, Map<String, Link> res) {
+    /**
+     * @param path plugins and parameters that contain {@param json}, e.g. [DLObjectClassifier, DLEngine, DefaultEngine, Model]: describes where a DL model is used
+     */
+    static void collect(Object json, String description, List<String> path, JSONObject root, GistRepository target, java.nio.file.Path datasetDir, Map<String, Link> res) {
         if (json instanceof JSONObject) {
             JSONObject o = (JSONObject) json;
             add(o, o.get(ConfigIDAware.key), KIND.CONFIGURATION, description, target, res);
             if (o.containsKey("file")) { // DL model parameter
+                String d = path.isEmpty() ? description : description + " > " + String.join(" > ", path);
                 Object link = o.get(MODEL_LINK_KEY);
-                if (link instanceof String && !((String) link).isEmpty()) add(o, link, KIND.DL_MODEL, description, target, res);
-                else addLocalModel(o, datasetDir, description, res);
+                if (link instanceof String && !((String) link).isEmpty()) add(o, link, KIND.DL_MODEL, d, target, res);
+                else addLocalModel(o, datasetDir, d, res);
+            }
+            List<String> p = path;
+            if (o.get("pluginName") instanceof String) {
+                p = new ArrayList<>(path);
+                p.add((String) o.get("pluginName"));
             }
             for (Object e : o.entrySet()) {
                 Map.Entry<?, ?> entry = (Map.Entry<?, ?>) e;
-                collect(entry.getValue(), describeChild(description, String.valueOf(entry.getKey()), entry.getValue(), o == root), root, target, datasetDir, res);
+                String key = String.valueOf(entry.getKey());
+                String childDescription = describeChild(description, key, entry.getValue(), o == root);
+                if (("params".equals(key) || "addParams".equals(key)) && entry.getValue() instanceof JSONArray) { // parameters of a plugin: [{name: value}, ...]
+                    for (Object pe : (JSONArray) entry.getValue()) {
+                        if (pe instanceof JSONObject && ((JSONObject) pe).size() == 1) {
+                            Map.Entry<?, ?> param = (Map.Entry<?, ?>) ((JSONObject) pe).entrySet().iterator().next();
+                            List<String> pp = new ArrayList<>(p);
+                            pp.add(String.valueOf(param.getKey()));
+                            collect(param.getValue(), childDescription, pp, root, target, datasetDir, res);
+                        } else collect(pe, childDescription, p, root, target, datasetDir, res);
+                    }
+                } else collect(entry.getValue(), childDescription, p, root, target, datasetDir, res);
             }
         } else if (json instanceof JSONArray) {
             for (Object v : (JSONArray) json) {
@@ -254,7 +290,7 @@ public class LinkCheck {
                     if ("Processing pipeline".equals(description)) d = "Processing pipeline of " + ((JSONObject) v).get("name");
                     else if ("Pre-processing of positions".equals(description)) d = "Pre-processing of position " + ((JSONObject) v).get("name");
                 }
-                collect(v, d, root, target, datasetDir, res);
+                collect(v, d, path, root, target, datasetDir, res);
             }
         }
     }

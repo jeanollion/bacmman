@@ -278,4 +278,33 @@ public class LinkCheckTest {
         c2.put("model", modelParam("DLModels/my_model", ""));
         assertTrue(LinkCheck.unreachableLinks(c2, GistConfiguration.TYPE.WHOLE, lib, null).isEmpty());
     }
+
+    @Test
+    public void modelDescribedByPluginPath() throws Exception {
+        LocalRepository lib = new LocalRepository(tmp.newFolder("Lib"));
+        LocalRepository other = new LocalRepository(tmp.newFolder("Other"));
+        String fileId = other.create("", true, files("weights.txt", "w")).getID();
+        // measurement DLObjectClassifier, DL engine DefaultEngine with its model parameter
+        JSONObject engine = new JSONObject();
+        engine.put("pluginName", "DefaultEngine");
+        JSONArray engineParams = new JSONArray();
+        JSONObject model = new JSONObject();
+        model.put("Model", modelParam(null, other.toURL(fileId)));
+        engineParams.add(model);
+        engine.put("params", engineParams);
+        JSONObject measurement = new JSONObject();
+        measurement.put("pluginName", "DLObjectClassifier");
+        JSONArray mParams = new JSONArray();
+        JSONObject dlEngine = new JSONObject();
+        dlEngine.put("DLEngine", engine);
+        mParams.add(dlEngine);
+        measurement.put("params", mParams);
+        JSONArray measurements = new JSONArray();
+        measurements.add(measurement);
+        JSONObject c = new JSONObject();
+        c.put("measurements", measurements);
+        List<LinkCheck.Link> links = LinkCheck.unreachableLinks(c, GistConfiguration.TYPE.WHOLE, lib, null);
+        assertEquals(1, links.size());
+        assertEquals(Collections.singletonList("Measurements > DLObjectClassifier > DLEngine > DefaultEngine > Model (DL model)"), links.get(0).getBlockDescriptions());
+    }
 }

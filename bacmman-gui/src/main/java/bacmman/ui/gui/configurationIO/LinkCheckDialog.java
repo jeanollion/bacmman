@@ -120,7 +120,7 @@ public class LinkCheckDialog {
             else if (sameName != null) existing.setSelectedItem(sameName);
             boolean model = LinkCheck.KIND.DL_MODEL.equals(link.kind);
             List<Option> options = new ArrayList<>();
-            if (link.canCopy()) options.add(new Option(ACTION.COPY, link.kind));
+            if (link.canCopy()) options.add(localTarget && model ? new Option(ACTION.COPY, link.isRemote() ? "Copy the model (downloads the weights)" : "Copy the model (copies the weights)") : new Option(ACTION.COPY, link.kind));
             if (!candidates.isEmpty()) options.add(new Option(ACTION.EXISTING, link.kind));
             if (!model) options.add(new Option(ACTION.UNLINK, link.kind)); // a DL model parameter cannot be unlinked: the model could not be downloaded
             Option keep = new Option(ACTION.KEEP, link.kind, relativeLink != null ? baseName : null);
@@ -180,12 +180,27 @@ public class LinkCheckDialog {
      * When {@param target} is a local repository (library), the DL models of other local repositories and the model files of the dataset are copied to the library (by default), so that the library contains the models it uses. Links to models of remote repositories are kept
      */
     public static Result check(JSONObject content, GistConfiguration.TYPE type, GistRepository target, Component parent, ProgressDisplay pcb, java.nio.file.Path relativeBase, String baseName, java.nio.file.Path datasetDir) {
+        return check(content, type, target, parent, pcb, relativeBase, baseName, datasetDir, null);
+    }
+
+    /**
+     * @param decided links already presented to the user (e.g. when the configuration was copied to the library): not presented again. Receives the links presented by this check
+     */
+    public static Result check(JSONObject content, GistConfiguration.TYPE type, GistRepository target, Component parent, ProgressDisplay pcb, java.nio.file.Path relativeBase, String baseName, java.nio.file.Path datasetDir, java.util.Set<String> decided) {
         if (baseName == null) baseName = "dataset";
         final String bn = baseName;
         if (content == null || target == null) return new Result(false, 0);
         boolean localTarget = GistRepository.TYPE.LOCAL.equals(target.getType());
         List<LinkCheck.Link> links = LinkCheck.unreachableLinks(content, type, target, datasetDir);
+        if (decided != null) {
+            links.removeIf(l -> decided.contains(l.url));
+            for (LinkCheck.Link l : links) decided.add(l.url);
+        }
         if (links.isEmpty()) return new Result(false, 0);
+        DLModelsLibrary openLibrary = bacmman.ui.GUI.hasInstance() ? bacmman.ui.GUI.getInstance().getDLModelLibraryIfOpen() : null;
+        if (openLibrary != null) for (LinkCheck.Link l : links) { // DL model of the library window that uses the model file (already listed: no request): its folder, name and metadata are proposed
+            if (LinkCheck.KIND.DL_MODEL.equals(l.kind) && l.getModel() == null && l.getLocalFile() == null) l.setModel(openLibrary.findModelUsingFile(l.url));
+        }
         // items of the target repository
         List<GistConfiguration> configurations = links.stream().anyMatch(l -> LinkCheck.KIND.CONFIGURATION.equals(l.kind)) ? GistConfiguration.getConfigurations(target, pcb) : Collections.emptyList();
         List<GistDLModel> models = Collections.emptyList();
@@ -235,7 +250,7 @@ public class LinkCheckDialog {
             panel.add(new JLabel(String.join(", ", r.link.getBlockDescriptions())), c);
             c.gridx++;
             JLabel linked = new JLabel(r.link.getName());
-            linked.setToolTipText(r.link.canCopy() ? r.link.getLocation() + (r.relativeLink != null ? " (kept as " + r.relativeLink + ")" : "") : "The linked configuration could not be read: it cannot be copied (" + r.link.url + ")");
+            linked.setToolTipText(r.link.getLocalFile() != null ? r.link.getLocalFile().getAbsolutePath() : r.link.canCopy() ? r.link.getLocation() + (r.relativeLink != null ? " (kept as " + r.relativeLink + ")" : "") : "The linked configuration could not be read: it cannot be copied (" + r.link.url + ")");
             panel.add(linked, c);
             c.gridx++;
             panel.add(r.action, c);
@@ -314,6 +329,7 @@ public class LinkCheckDialog {
                 GistRepository r = gateway.getRepository(link.url);
                 if (r != null) source = r;
             }
+            if (pcb != null) pcb.setMessage("Reading model " + link.getName() + " used in " + String.join(", ", link.getBlockDescriptions()));
             java.io.File weights = link.getLocalFile() != null ? link.getLocalFile() : new bacmman.github.gist.LargeFileGist(source, link.itemId).retrieveFile(tmp, false, true, null, null, pcb);
             DLModelsLibrary library = new DLModelsLibrary(gateway, tmp.getAbsolutePath(), () -> {}, pcb);
             library.setRepository(target);
@@ -324,10 +340,14 @@ public class LinkCheckDialog {
                 dialog.dispose();
             });
             GistDLModel model = link.getModel();
-            bacmman.github.gist.DLModelMetadata metadata = model != null ? model.getMetadata() : new bacmman.github.gist.DLModelMetadata();
-            library.requestModelUpload(metadata, weights, model == null ? null : model.folder, model == null ? null : model.name, "Store Model");
+            bacmman.github.gist.DLModelMetadata metadata = model != null ? model.getMetadata() : null;
+            String name = model != null ? model.name : (link.getLocalFile() != null ? link.getLocalFile().getName().replaceAll("\\.[A-Za-z0-9]+$", "").replaceAll("[^A-Za-z0-9_]", "_") : null);
+            library.requestModelUpload(metadata, weights, model == null ? null : model.folder, name, "Store Model");
             JPanel content = new JPanel(new BorderLayout());
-            content.add(new JLabel("<html>Check the repository (and the model file account to store the weights in another account), then click <b>Store Model</b>: choose the folder and the name of the model.<br/>Close this window to " + (link.getLocalFile() != null ? "store the configuration without the model" : "keep the link to the model") + ".</html>"), BorderLayout.NORTH);
+            String origin = link.getLocalFile() != null ? link.getLocalFile().getAbsolutePath() : (model != null ? model.folder + "/" + model.name + " (" + link.getLocation() + ")" : link.getName() + (link.isRemote() ? "" : " (" + link.getLocation() + ")"));
+            content.add(new JLabel("<html>Model used in: <b>" + escape(String.join(", ", link.getBlockDescriptions())) + "</b><br/>Model: " + escape(origin)
+                    + (model == null ? "<br/>No DL model entry of a library uses this model file: the folder, the name and the metadata are not known." : "")
+                    + "<br/>Check the repository (and the model file account to store the weights in another account), then click <b>Store Model</b>: choose the folder and the name of the model.<br/>Close this window to " + (link.getLocalFile() != null ? "store the configuration without the model" : "keep the link to the model") + ".</html>"), BorderLayout.NORTH);
             content.add(library.getMainPanel(), BorderLayout.CENTER);
             dialog.setContentPane(content);
             dialog.setSize(1000, 650);

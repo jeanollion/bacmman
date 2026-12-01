@@ -83,6 +83,7 @@ public class ConfigurationLibrary {
     private final RepositoryCredentialPanel repositoryCredentialPanel;
     private final RepositoryCredentialPanel repositoryCredentialPanelA; // repository A (repository vs repository mode)
     boolean repoMode; // false: current dataset vs repository, true: repository A vs repository B
+    final Set<String> decidedModelLinks = new HashSet<>(); // models presented when a configuration was copied to a local library (kept linked or not stored): not presented again when it is saved
     List<GistConfiguration> gistsA; // null: not loaded yet
     ConfigurationGistTreeGenerator localSelector; // selector of repository A
     boolean loggedInA = false;
@@ -539,6 +540,19 @@ public class ConfigurationLibrary {
                 if (((JSONObject) destJSON).containsKey(k)) ((JSONObject) json).put(k, ((JSONObject) destJSON).get(k));
         }
         GistConfiguration.convertLinks(json, sourceRepository, to.repository());
+        GistRepository targetRepository = to.repository();
+        if (json instanceof JSONObject && targetRepository != null && GistRepository.TYPE.LOCAL.equals(targetRepository.getType())) { // DL models used by the configuration: stored in the library now (before Save changes)
+            JSONObject jo = (JSONObject) json;
+            GistConfiguration.toStoredForm(jo, targetRepository);
+            GistConfiguration.TYPE type = source instanceof Experiment ? GistConfiguration.TYPE.WHOLE : currentMode;
+            LinkCheckDialog.Result r = LinkCheckDialog.check(jo, type, targetRepository, mainPanel, bacmmanLogger, null, null, sourceRepository == null && xp != null ? xp.getPath() : null, decidedModelLinks);
+            if (r.cancelled) {
+                if (bacmmanLogger != null) bacmmanLogger.setMessage("Copy cancelled");
+                return;
+            }
+            GistConfiguration.toExternalForm(jo, targetRepository, false); // as displayed
+        }
+        javax.swing.tree.TreeModel treeModel = target.getTree().getModel();
         try {
             dest.initFromJSONEntry(json);
         } catch (RuntimeException e) {
@@ -546,7 +560,8 @@ public class ConfigurationLibrary {
             dest.initFromJSONEntry(destJSON);
             if (bacmmanLogger != null) bacmmanLogger.setMessage("Could not copy configuration: " + e.getMessage());
         }
-        ((DefaultTreeModel) target.getTree().getModel()).nodeStructureChanged(dest);
+        if (treeModel instanceof bacmman.ui.gui.configuration.ConfigurationTreeModel) ((bacmman.ui.gui.configuration.ConfigurationTreeModel) treeModel).resetLinkedBlocks(dest); // copied content: auto update of linked blocks is kept
+        ((DefaultTreeModel) treeModel).nodeStructureChanged(dest);
         updateCompareParameters();
         checkModified();
         if (bacmmanLogger != null) bacmmanLogger.setMessage(description + ". Click <Save changes> to store it");
@@ -1006,14 +1021,14 @@ public class ConfigurationLibrary {
             String[] options = new String[]{"Save to linked configuration" + (linkedEdits.size() > 1 ? "s" : ""), "Unlink block" + (linkedEdits.size() > 1 ? "s" : ""), "Cancel"};
             int choice = JOptionPane.showOptionDialog(mainPanel, "Modified block(s) linked to another configuration with auto update:\n" + blocks + "\n\nWhen the configuration is loaded, these blocks are replaced by the linked configurations, so the modifications would be lost.\n\n"
                             + "Save to linked configuration: the modifications are stored in the linked configuration (and in all configurations that link it)\n"
-                            + "Unlink block: auto update of the block is disabled, the modifications are stored in this configuration only",
+                            + "Unlink block: the link to the other configuration is removed, the modifications are stored in this configuration only",
                     "Modified linked block", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, options, options[0]);
             if (choice == 0) {
                 for (EditedLinkedBlock e : linkedEdits) {
                     if (!saveToLinked(e, auth)) return false;
                 }
             } else if (choice == 1) {
-                for (EditedLinkedBlock e : linkedEdits) e.block.getAutoUpdate().setSelected(false);
+                for (EditedLinkedBlock e : linkedEdits) bacmman.ui.gui.configuration.ConfigurationTreeGenerator.removeLink(e.block);
             } else return false;
         }
         JSONObject content = toSave != null ? toSave.toJSONEntry() : (JSONObject) root.toJSONEntry();
@@ -1132,7 +1147,8 @@ public class ConfigurationLibrary {
         if (base != null) LocalLinks.resolveAll(content, base); // links stored relative to this folder, e.g. by a previous save or copy
         GistConfiguration.toStoredForm(content, target); // links to the repository relative to it, links to other local repositories relative to its folder
         java.nio.file.Path datasetDir = !repoMode && xp != null ? xp.getPath() : null; // configuration of the dataset: its model files can be stored in the repository
-        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName, datasetDir);
+        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName, datasetDir, GistRepository.TYPE.LOCAL.equals(target.getType()) ? decidedModelLinks : null);
+        if (!r.cancelled) decidedModelLinks.clear();
         if (r.copied > 0) SwingUtilities.invokeLater(() -> { // copies are new configurations of the target repository
             for (Side s : new Side[]{sideA, sideB}) {
                 if (s != null && s.selector() != null && s.repository() != null && s.repository().getKey().equals(target.getKey())) refresh(s);

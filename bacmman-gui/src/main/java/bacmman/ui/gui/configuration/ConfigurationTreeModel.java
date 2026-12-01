@@ -42,10 +42,75 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
     private final Runnable update;
     private boolean expertMode = true;
     private Consumer<PluginParameter> setHint;
+    // content of the blocks linked to a configuration of a library, when they were linked / loaded: a modified block is no longer updated automatically
+    private final java.util.Map<bacmman.configuration.experiment.ConfigIDAware, String> linkedContent = new java.util.IdentityHashMap<>();
     public ConfigurationTreeModel(ContainerParameter root, Runnable updateConfigurationValidity, Consumer<PluginParameter> setHint) {
         super(root);
         this.update=updateConfigurationValidity;
         this.setHint=setHint;
+        resetLinkedBlocks(root);
+    }
+
+    static String linkedContent(bacmman.configuration.experiment.ConfigIDAware block) {
+        Object json = ((Parameter) block).toJSONEntry();
+        if (json instanceof org.json.simple.JSONObject) {
+            org.json.simple.JSONObject o = new org.json.simple.JSONObject((org.json.simple.JSONObject) json);
+            o.remove(bacmman.configuration.experiment.ConfigIDAware.key);
+            o.remove(bacmman.configuration.experiment.ConfigIDAware.idxKey);
+            o.remove(bacmman.configuration.experiment.ConfigIDAware.autoUpdateKey);
+            return o.toJSONString();
+        }
+        return String.valueOf(json);
+    }
+
+    static boolean isAutoUpdated(Object node) {
+        if (!(node instanceof bacmman.configuration.experiment.ConfigIDAware)) return false;
+        bacmman.configuration.experiment.ConfigIDAware b = (bacmman.configuration.experiment.ConfigIDAware) node;
+        return b.getConfigID() != null && b.getAutoUpdate() != null && b.getAutoUpdate().getSelected();
+    }
+
+    /**
+     * To be called when the content of linked blocks of {@param node} (or of {@param node} itself) is set by the program (e.g. update from the configuration library, copy): it is the reference to detect modifications made by the user
+     */
+    public void resetLinkedBlocks(TreeNode node) {
+        if (node == null) return;
+        if (node instanceof bacmman.configuration.experiment.ConfigIDAware) {
+            bacmman.configuration.experiment.ConfigIDAware b = (bacmman.configuration.experiment.ConfigIDAware) node;
+            if (b.getAutoUpdate() != null) {
+                try {
+                    linkedContent.put(b, linkedContent(b));
+                } catch (RuntimeException e) {
+                    logger.debug("could not serialize {}", node, e);
+                }
+            }
+        }
+        for (int i = 0; i < node.getChildCount(); ++i) resetLinkedBlocks(node.getChildAt(i));
+    }
+
+    /**
+     * When a block linked to a configuration of a library with auto update is modified by the user, auto update is disabled: otherwise the modification would be replaced by the linked configuration when the configuration is loaded
+     * @param node modified node: its linked ancestors (and itself) are checked
+     */
+    protected void checkLinkedBlocks(TreeNode node) {
+        for (TreeNode n = node; n != null; n = n.getParent()) {
+            if (!(n instanceof bacmman.configuration.experiment.ConfigIDAware)) continue;
+            bacmman.configuration.experiment.ConfigIDAware b = (bacmman.configuration.experiment.ConfigIDAware) n;
+            if (b.getAutoUpdate() == null) continue;
+            String current;
+            try {
+                current = linkedContent(b);
+            } catch (RuntimeException e) {
+                continue;
+            }
+            String ref = linkedContent.put(b, current);
+            if (ref != null && !ref.equals(current) && isAutoUpdated(b)) {
+                b.getAutoUpdate().setSelected(false);
+                String m = "Auto update of the linked block \"" + n + "\" was disabled because it was modified (otherwise the modification would be replaced by the linked configuration). Use \"Update from configuration library\" to restore it";
+                logger.info(m);
+                if (bacmman.ui.GUI.hasInstance()) bacmman.ui.GUI.log(m);
+                if (tree != null) tree.repaint();
+            }
+        }
     }
     protected void setCompareTree(JTree otherTree) {
         this.compareTree = otherTree;
@@ -76,6 +141,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
     public void insertNodeInto(MutableTreeNode newChild, MutableTreeNode parent, int index) {
         super.insertNodeInto(newChild, parent, index);
         newChild.setParent(parent);
+        checkLinkedBlocks(parent);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
         update.run();
@@ -92,6 +158,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
     
     @Override
     public void removeNodeFromParent(MutableTreeNode node) {
+        TreeNode removedFrom = node.getParent();
         if (isExpertMode()) super.removeNodeFromParent(node);
         else {
             MutableTreeNode parent = (MutableTreeNode)node.getParent();
@@ -104,6 +171,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             removedArray[0] = node;
             nodesWereRemoved(parent, childIndex, removedArray);
         }
+        checkLinkedBlocks(removedFrom);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
         update.run();
@@ -115,6 +183,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             super.removeNodeFromParent(p);
             super.insertNodeInto(p, list, idx-1);
         }
+        checkLinkedBlocks(list);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
         update.run();
@@ -126,6 +195,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             super.removeNodeFromParent(p);
             super.insertNodeInto(p, list, idx+1);
         }
+        checkLinkedBlocks(list);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
         update.run();
@@ -170,6 +240,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
      */
     @Override
     public void nodeChanged(TreeNode node) {
+        checkLinkedBlocks(node);
         if (isExpertMode()) super.nodeChanged(node);
         else {
             if (listenerList != null && node != null) {
@@ -195,6 +266,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
 
     @Override
     public void nodeStructureChanged(TreeNode node) {
+        checkLinkedBlocks(node);
         Utils.SaveExpandState exp = new Utils.SaveExpandState(tree, node);
         super.nodeStructureChanged(node);
         if (setHint!=null && (node instanceof PluginParameter)) {
