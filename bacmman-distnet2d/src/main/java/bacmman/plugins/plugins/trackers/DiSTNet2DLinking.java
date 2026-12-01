@@ -353,17 +353,95 @@ class DiSTNet2DLinking {
         return res;
     }
 
+    /** calibrated link evidence (see {@link #linkFeatures}): coefficients then intercept; null: not used */
+    double[] linkCoefficients;
+    double linkWeight = 1;
+    /** false: links between successive frames (single links) have no link-multiplicity cost, only their distance cost */
+    boolean useSingleLinkProbability = true;
+
+    /**
+     * Edge rule: size (pixels) under which an object that touches the edge of its parent is considered as a small edge object; 0: not used.
+     * Training of the link multiplicity removes small objects that touch the edges of the crops: the link multiplicity of such objects, and of the objects whose displacement points to them (predicted "no link"), is unreliable and is ignored (see {@link #linkMultiplicityIgnored})
+     */
+    int edgeObjectSize = 0;
+    final Map<SegmentedObject, Boolean> smallEdge = new ConcurrentHashMap<>();
+    final Map<SegmentedObject, boolean[]> multiplicityIgnored = new ConcurrentHashMap<>();
+
+    boolean isSmallEdgeObject(SegmentedObject o) {
+        if (edgeObjectSize <= 0) return false;
+        return smallEdge.computeIfAbsent(o, oo -> oo.getRegion().size() <= edgeObjectSize && DiSTNet2D.touchesParentEdge(oo));
+    }
+
+    /**
+     * Edge rule (see {@link #edgeObjectSize}): the predicted probabilities of no link and single link of {@param o} in a direction are ignored if o is a small edge object, or if a small edge object of the adjacent frame in this direction is linked to o by the displacements (pointing distance in either direction within the maximal distance)
+     */
+    boolean linkMultiplicityIgnored(SegmentedObject o, boolean forward) {
+        if (edgeObjectSize <= 0) return false;
+        return multiplicityIgnored.computeIfAbsent(o, oo -> {
+            boolean self = isSmallEdgeObject(oo);
+            return new boolean[]{self || pointsToSmallEdgeObject(oo, false), self || pointsToSmallEdgeObject(oo, true)};
+        })[forward ? 1 : 0];
+    }
+
+    private boolean pointsToSmallEdgeObject(SegmentedObject o, boolean forward) {
+        if (o.getParent() == null) return false;
+        SegmentedObject adjParent = forward ? o.getParent().getNext() : o.getParent().getPrevious();
+        if (adjParent == null || Math.abs(adjParent.getFrame() - o.getFrame()) != 1) return false;
+        double tol = Double.isFinite(maxDistance) ? maxDistance : 0;
+        return adjParent.getChildren(o.getStructureIdx()).filter(this::isSmallEdgeObject).anyMatch(c -> {
+            double[] d = forward ? pointingDistances(o, c) : pointingDistances(c, o);
+            return (!Double.isNaN(d[0]) && d[0] <= tol) || (!Double.isNaN(d[1]) && d[1] <= tol);
+        });
+    }
+
+    static double logit(double p) {
+        if (Double.isNaN(p)) return 0;
+        p = Math.min(1 - 1e-3, Math.max(1e-3, p));
+        return Math.log(p / (1 - p));
+    }
+
+    /**
+     * Features of a candidate link from {@param source} to a later {@param target}: smallest pointing distance (forward / backward, pixels, see {@link #pointingDistance}), logit of the predicted probability of a single forward link of the source and of a single backward link of the target (at the frame difference of the link)
+     */
+    double[] linkFeatures(SegmentedObject source, SegmentedObject target) {
+        int gap = target.getFrame() - source.getFrame() - 1;
+        double[] ds = displacement(source), dt = displacement(target);
+        Offset transFW = target.getParent().getBounds().duplicate().translate(source.getParent().getBounds().duplicate().reverseOffset());
+        Offset transBW = source.getParent().getBounds().duplicate().translate(target.getParent().getBounds().duplicate().reverseOffset());
+        Point cFW = DiSTNet2D.getTranslatedCenter(source, ds[6 * gap + 3], ds[6 * gap + 4], ds[6 * gap + 5], transFW);
+        Point cBW = DiSTNet2D.getTranslatedCenter(target, dt[6 * gap], dt[6 * gap + 1], dt[6 * gap + 2], transBW);
+        double dFW = pointingDistance(cFW, target), dBW = pointingDistance(cBW, source);
+        double d = Double.isNaN(dFW) ? dBW : (Double.isNaN(dBW) ? dFW : Math.min(dFW, dBW));
+        if (!Double.isFinite(d)) d = Double.isFinite(maxDistance) ? maxDistance : 100;
+        double[] ps = probabilities(source), pt = probabilities(target);
+        return new double[]{d, logit(ps[6 * gap + 3]), logit(pt[6 * gap])};
+    }
+
+    /**
+     * @return additional cost of a link with the calibrated link evidence: - weight × log(P(true link)) (≥ 0: a link is never a reward, otherwise the solver would add links to collect rewards; P is clipped to 1e-4), 0 if not calibrated
+     */
+    double linkCost(SegmentedObject source, SegmentedObject target) {
+        if (linkCoefficients == null) return 0;
+        double[] f = linkFeatures(source, target);
+        double l = linkCoefficients[f.length];
+        for (int i = 0; i < f.length; ++i) l += linkCoefficients[i] * f[i];
+        double p = 1 / (1 + Math.exp(-l));
+        return -linkWeight * Math.log(Math.max(1e-4, p));
+    }
+
     EventProbabilityProvider<SegmentedObject> eventProbabilities() {
         return new EventProbabilityProvider<SegmentedObject>() {
             @Override
             public double probability(SegmentedObject object, boolean forward, EVENT event, int frameDiff) {
                 double[] p = probabilities(object);
                 int off = forward ? 3 : 0;
+                if (!EVENT.MULTIPLE.equals(event) && linkMultiplicityIgnored(object, forward)) return Double.NaN; // edge rule
                 switch (event) {
                     case NONE: return p[off + 2];
                     case MULTIPLE: return p[off + 1];
                     case SINGLE:
                     default:
+                        if (linkCoefficients != null || !useSingleLinkProbability) return Double.NaN; // no single-link cost (included in the calibrated link evidence, or not used)
                         int gap = frameDiff - 1;
                         if (gap < 0 || gap > nGaps) return Double.NaN;
                         return p[6 * gap + off];
@@ -405,6 +483,7 @@ class DiSTNet2DLinking {
         if (problem.getMaxGap() > nGaps) problem.setGaps(nGaps, problem.getMaxDistanceGap());
         maxDistance = Math.max(problem.getMaxDistance(), Math.max(problem.getMaxDistanceGap(), problem.getSplitMergeDistance()));
         problem.setEventProbabilities(eventProbabilities());
+        if (linkCoefficients != null) problem.setLinkCostOffset(this::linkCost);
         problem.setQuality(this::quality, Double.NEGATIVE_INFINITY, problem.getQualityThreshold());
         return problem;
     }

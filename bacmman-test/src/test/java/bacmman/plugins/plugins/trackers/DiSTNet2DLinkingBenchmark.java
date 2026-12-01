@@ -24,8 +24,8 @@ import java.util.*;
  * The DiSTNet2D pipeline is read from one dataset ({@code -Ddn.pipeline=DIR:CLASS}) and applied, in memory, to the processed class of each dataset (parent: extended microchannels, as used to train the network). Curated objects: class {@code dn.curatedClass} in the selection {@code dn.scope}; processed parents: selection {@code dn.parents}. Tracks of all datasets are pooled and split alternately into train / test halves.
  * Predictions are cached on disk ({@code -Ddn.cache=DIR}, DiSTNet2D Prediction Cache): the network runs once per parent track.
  * Run with -Ddn.datasets=DIR1,DIR2 -Ddn.pipeline=DIR:CLASS -Ddn.cache=DIR [-Ddn.processedClass=3 -Ddn.curatedClass=1 -Ddn.scope=... -Ddn.parents=... | -Ddn.positions=1,2 (whole positions curated, processed class = curated class)] [-Ddn.split=tracks|frames] -Ddn.variants=G,G0,GT,ILP,ILPA,ILPAM,... -Dbacmman.tmpDir=DIR
- * Variants: G greedy (DiSTNet2D Linking Method GREEDY, post-processing as configured), G0 greedy without post-processing, ILP global linking (Linking Method GREEDY then GLOBAL), flags A segmentation alternatives, M merges allowed, T tuned on the train half (Link Distance Tolerance, alternative costs). Diagnostics: ORACLE, MISSED, DIV, CALIB, DIFF:A:B, STMDIFF:A:B.
- * Options: -Ddn.set=Name=value;... (overrides of the DiSTNet2D pipeline, e.g. Gap Closing=3), -Ddn.alt.set=..., -Ddn.consistency=P, -Ddn.maxIntensity=I (objects at least this bright not evaluated by STM, e.g. dead nuclei), -Ddn.edgeContact=0.25, -Ddn.divOverlap=0.5, -Ddn.occlusion=F [-Ddn.occlusionImage=true] (synthetic occlusions), -Ddn.nullLinks=true
+ * Variants: G greedy (DiSTNet2D Linking Method GREEDY, post-processing as configured), G0 greedy without post-processing, ILP global linking (Linking Method GREEDY then GLOBAL), flags A segmentation alternatives, M merges allowed, S single-link probability not used, E edge rule (Edge Object Size = -Ddn.edgeSize, default 150), L calibrated link evidence (fitted on the train half), D calibrated link evidence (default coefficients), T tuned on the train half (Link Distance Tolerance, alternative costs). Diagnostics: ORACLE, MISSED, DIV, CALIB, DIFF:A:B, STMDIFF:A:B.
+ * Options: -Ddn.fillBlackBorder=true (test pre-filter FillBlackBorder: black border lines of the images filled, dedicated dn.cache), -Ddn.inspect=position:frame:index[:n],... (predictions and links of curated objects, see inspectCuratedObjects), -Ddn.set=Name=value;... (overrides of the DiSTNet2D pipeline, e.g. Gap Closing=3), -Ddn.alt.set=..., -Ddn.consistency=P, -Ddn.maxIntensity=I (objects at least this bright not evaluated by STM, e.g. dead nuclei), -Ddn.edgeContact=0.25, -Ddn.divOverlap=0.5, -Ddn.occlusion=F [-Ddn.occlusionImage=true] (synthetic occlusions), -Ddn.nullLinks=true
  */
 public class DiSTNet2DLinkingBenchmark {
 
@@ -109,6 +109,8 @@ public class DiSTNet2DLinkingBenchmark {
         setChoice(pp, "Linking Method", "GLOBAL");
         setBool(pp, "Segmentation Alternatives", false);
         setBool(pp, "Allow Merges", false);
+        setBool(pp, "Use Single-Link Probability", true);
+        setBool(pp, "Calibrated Link Evidence", false);
         return pp;
     }
 
@@ -247,6 +249,11 @@ public class DiSTNet2DLinkingBenchmark {
             ((bacmman.configuration.parameters.TrackPreFilterSequence) findByName(pipeline, "Track Pre-Filters")).add(new bacmman.plugins.plugins.track_pre_filters.SyntheticOcclusion());
             log("image occlusions: " + n + " curated objects erased from the input images");
         }
+        // test only: black border lines of some curated images (acquisition artefact absent from future data) filled with the nearest column / row (dn.fillBlackBorder; use a dedicated dn.cache)
+        if (Boolean.getBoolean("dn.fillBlackBorder")) {
+            ((bacmman.configuration.parameters.TrackPreFilterSequence) findByName(pipeline, "Track Pre-Filters")).add(new bacmman.plugins.plugins.track_pre_filters.FillBlackBorder());
+            log("black borders filled (test pre-filter FillBlackBorder)");
+        }
         // predictions computed once per track (sequentially), then cached
         long t0 = System.currentTimeMillis();
         for (CuratedTracks.Track t : all) {
@@ -255,6 +262,7 @@ public class DiSTNet2DLinkingBenchmark {
             log(String.format("segmented %s (%d frames) in %ds", t, t.parentTrack.size(), (System.currentTimeMillis() - t1) / 1000));
         }
         log(String.format("predictions + segmentation of all tracks: %ds", (System.currentTimeMillis() - t0) / 1000));
+        if (Boolean.getBoolean("dn.fillBlackBorder")) log("black borders: frames modified by the pre-filter: " + bacmman.plugins.plugins.track_pre_filters.FillBlackBorder.APPLIED.get());
         if (occlusionFraction() > 0 && Boolean.getBoolean("dn.occlusionImage")) log("image occlusions: frames modified by the pre-filter: " + bacmman.plugins.plugins.track_pre_filters.SyntheticOcclusion.APPLIED.get());
 
         // curated links whose predicted link multiplicity says "no link" (forward or backward) while both objects are segmented (dn.nullLinks)
@@ -265,6 +273,32 @@ public class DiSTNet2DLinkingBenchmark {
             bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pipeline.instantiatePlugin()).getTracker();
             for (int i = 0; i < all.size(); ++i) NULL_LINKS.addAll(dn.nullPredictedCuratedLinks(processedOC, all.get(i).parentTrack, samples.get(i).groundTruth));
             log("curated links predicted as no link (both objects segmented): " + NULL_LINKS.size());
+            for (Object[] r : NULL_LINKS) log(String.format("NULLLINK f=%d a=%s b=%s nullFW=%s nullBW=%s dFW=%.1f dBW=%.1f border=%d sizeA=%.0f sizeB=%.0f touchA=%s touchB=%s", ((bacmman.data_structure.SegmentedObject) r[0]).getFrame(), ((bacmman.data_structure.SegmentedObject) r[0]).getRegion().getGeomCenter(false), ((bacmman.data_structure.SegmentedObject) r[1]).getRegion().getGeomCenter(false), r[2], r[3], (Double) r[4], (Double) r[5], (Integer) r[6], ((Number) r[7]).doubleValue(), ((Number) r[8]).doubleValue(), r[9], r[10]));
+        }
+        // inspection of curated objects (dn.inspect=position substring:frame:index:number of frames to follow the curated track,...): predictions of the objects, then the links of each variant
+        if (System.getProperty("dn.inspect") != null) {
+            ProcessingOptimizer o = new ProcessingOptimizer(pipeline, processedOC, all);
+            List<bacmman.processing.optimization.CuratedSample> samples = o.candidateSamples(all);
+            bacmman.plugins.plugins.trackers.DiSTNet2D dn = (bacmman.plugins.plugins.trackers.DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pipeline.instantiatePlugin()).getTracker();
+            for (CuratedTracks.Track t : all) { // intensity profile near the image edges (first frame): mean of the first / last columns and rows
+                bacmman.image.Image im = t.parentTrack.get(0).getRawImage(processedOC);
+                StringBuilder sb = new StringBuilder("INSPECT " + t.position + " frame " + t.parentTrack.get(0).getFrame() + " size " + im.sizeX() + "x" + im.sizeY() + " column means (left / right), row means (top / bottom):");
+                for (int side = 0; side < 4; ++side) {
+                    sb.append(side == 0 ? " L" : side == 1 ? " R" : side == 2 ? " T" : " B");
+                    for (int k = 0; k < 8; ++k) {
+                        double sum = 0; int n = 0;
+                        if (side < 2) { int x = side == 0 ? k : im.sizeX() - 1 - k; for (int y = 0; y < im.sizeY(); ++y) { sum += im.getPixel(x, y, 0); ++n; } }
+                        else { int y = side == 2 ? k : im.sizeY() - 1 - k; for (int x = 0; x < im.sizeX(); ++x) { sum += im.getPixel(x, y, 0); ++n; } }
+                        sb.append(String.format(" %.0f", sum / n));
+                    }
+                }
+                log(sb.toString());
+            }
+            for (int i = 0; i < all.size(); ++i) {
+                List<bacmman.data_structure.SegmentedObject> ins = inspected(all.get(i).position, samples.get(i).groundTruth);
+                if (ins.isEmpty()) continue;
+                for (String r : dn.inspectCuratedObjects(processedOC, all.get(i).parentTrack, samples.get(i).groundTruth, ins)) log("INSPECT " + all.get(i).position + " " + r);
+            }
         }
         Map<String, String> summary = new LinkedHashMap<>();
         for (String v : variants) {
@@ -408,7 +442,7 @@ public class DiSTNet2DLinkingBenchmark {
                 }
                 continue;
             }
-            // variant name: G (greedy, DiSTNet2D Linking Method GREEDY) or ILP (Linking Method GLOBAL), then flags: 0 no post-processing (greedy), A segmentation alternatives (ILP), M merges allowed (ILP), T tuned on the train half
+            // variant name: G (greedy, DiSTNet2D Linking Method GREEDY) or ILP (Linking Method GLOBAL), then flags: 0 no post-processing (greedy), A segmentation alternatives (ILP), M merges allowed (ILP), S single-link probability not used (ILP), E edge rule (ILP), L calibrated link evidence fitted on the train half (ILP), D calibrated link evidence with the default coefficients (ILP), T tuned on the train half
             boolean ilp = v.startsWith("ILP");
             String flags = ilp ? v.substring(3) : v.substring(1);
             boolean tuned = flags.contains("T"), alternatives = ilp && flags.contains("A");
@@ -417,6 +451,7 @@ public class DiSTNet2DLinkingBenchmark {
             if (System.getProperty("dn.objective", "AOGM").equals("STM")) opt.setTrackingObjective(stmObjective(true));
             PluginParameter<ProcessingPipeline> p = opt.getPipeline();
             if (alternatives && Boolean.parseBoolean(System.getProperty("dn.calibrateAlternatives", "true"))) calibrateAlternatives(v, opt, p, processedOC, train);
+            if (ilp && flags.contains("L")) calibrateLinks(v, opt, p, processedOC, train);
             if (tuned) {
                 List<ParameterSpec> specs = new ArrayList<>();
                 specs.add(spec(p, "Link Distance Tolerance", 0, 40, false));
@@ -428,6 +463,7 @@ public class DiSTNet2DLinkingBenchmark {
                 opt.optimizeLinking(specs);
                 log(v + " optimized in " + (System.currentTimeMillis() - ts) / 1000 + "s: " + specs.stream().map(sp -> sp.getName() + "=" + sp.get(p)).reduce((x, y) -> x + ", " + y).orElse(""));
             }
+            INSPECT_VARIANT = v;
             String train_ = evaluate(p, processedOC, train);
             String test_ = evaluate(p, processedOC, test);
             summary.put(v, test_);
@@ -672,6 +708,28 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     /**
+     * Calibration of the link evidence on the training tracks (current segmentation, predictions from the cache): logistic regression of curated links on (pointing distance, logit single forward, logit single backward); sets the coefficients of the Calibrated Link Evidence of {@param p}
+     */
+    static void calibrateLinks(String v,ProcessingOptimizer opt, PluginParameter<ProcessingPipeline> p, int oc, List<CuratedTracks.Track> train) throws java.io.IOException {
+        List<bacmman.processing.optimization.CuratedSample> samples = opt.candidateSamples(train);
+        DiSTNet2D dn = (DiSTNet2D) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p.instantiatePlugin()).getTracker();
+        double maxDist = ParameterSpec.find(p, "Link Distance Tolerance").getDoubleValue(); // maximal distance of the global linking
+        List<double[]> x = new ArrayList<>();
+        List<Integer> y = new ArrayList<>();
+        for (int i = 0; i < train.size(); ++i) for (double[] r : dn.linkCalibrationData(oc, train.get(i).parentTrack, samples.get(i).groundTruth, maxDist)) {
+            x.add(Arrays.copyOf(r, r.length - 1));
+            y.add((int) r[r.length - 1]);
+        }
+        bacmman.processing.optimization.LogisticRegression lr = bacmman.processing.optimization.LogisticRegression.fit(x, y, 1e-3);
+        log(v + " link calibration (features: pointing distance, logit single FW, logit single BW): " + lr);
+        if (lr == null) return;
+        set(p, "Pointing Distance Coefficient", lr.weights[0]);
+        set(p, "Forward Single-Link Coefficient", lr.weights[1]);
+        set(p, "Backward Single-Link Coefficient", lr.weights[2]);
+        set(p, "Link Intercept", lr.weights[3]);
+    }
+
+    /**
      * Pipeline of a variant (see run), without calibration / tuning
      */
     static PluginParameter<ProcessingPipeline> variantPipeline(String v, PluginParameter<ProcessingPipeline> pipeline, Object configuredPP) {
@@ -684,6 +742,9 @@ public class DiSTNet2DLinkingBenchmark {
                 applyOverrides(pp, System.getProperty("dn.alt.set", ""));
             }
             if (flags.contains("M")) setBool(pp, "Allow Merges", true);
+            if (flags.contains("S")) setBool(pp, "Use Single-Link Probability", false); // links between successive frames cost only their pointing distance
+            if (flags.contains("E")) set(pp, "Edge Object Size", Integer.parseInt(System.getProperty("dn.edgeSize", "150"))); // edge rule
+            if (flags.contains("L") || flags.contains("D")) setBool(pp, "Calibrated Link Evidence", true); // L: coefficients fitted on the train half (see calibrateLinks), D: default coefficients
             if (System.getProperty("dn.consistency") != null) set(pp, "Consistency Probability", Double.parseDouble(System.getProperty("dn.consistency")));
         } else if (flags.contains("0")) setPostProcessing(pp, false, null);
         return pp;
@@ -811,6 +872,60 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     static final List<Occlusion> IMAGE_OCCLUSIONS = Collections.synchronizedList(new ArrayList<>());
+    static String INSPECT_VARIANT = "";
+
+    /**
+     * @return curated objects selected by dn.inspect (position substring:frame:index[:n], n: number of frames along the curated track, following the first next object) present in {@param groundTruth}
+     */
+    static List<bacmman.data_structure.SegmentedObject> inspected(String position, Map<Integer, List<bacmman.data_structure.SegmentedObject>> groundTruth) {
+        List<bacmman.data_structure.SegmentedObject> res = new ArrayList<>();
+        for (String spec : System.getProperty("dn.inspect", "").split(",")) {
+            String[] sp = spec.trim().split(":");
+            if (sp.length < 3 || !position.contains(sp[0])) continue;
+            int f = Integer.parseInt(sp[1]), idx = Integer.parseInt(sp[2]), n = sp.length > 3 ? Integer.parseInt(sp[3]) : 1;
+            bacmman.data_structure.SegmentedObject g = groundTruth.getOrDefault(f, Collections.emptyList()).stream().filter(x -> x.getIdx() == idx).findAny().orElse(null);
+            if (g == null) { // frame of the other half
+                continue;
+            }
+            for (int k = 0; k < n && g != null; ++k) {
+                if (!res.contains(g)) res.add(g);
+                g = bacmman.data_structure.SegmentedObjectEditor.getNext(g).findFirst().orElse(null);
+            }
+        }
+        return res;
+    }
+
+    static bacmman.data_structure.SegmentedObject mainObject(bacmman.data_structure.SegmentedObject g, List<bacmman.data_structure.SegmentedObject> objects) {
+        if (objects == null) return null;
+        bacmman.data_structure.SegmentedObject b = null;
+        double bs = 0;
+        for (bacmman.data_structure.SegmentedObject o : objects) {
+            double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+            if (ov > 0.5 * o.getRegion().size() && o.getRegion().size() > bs) { bs = o.getRegion().size(); b = o; }
+        }
+        return b;
+    }
+
+    /** links of the result objects of the inspected curated objects (curated identity frame-index of the linked objects when matched) */
+    static void inspectResult(String v, String position, bacmman.processing.optimization.CuratedSample s) {
+        List<bacmman.data_structure.SegmentedObject> ins = inspected(position, s.groundTruth);
+        if (ins.isEmpty()) return;
+        java.util.function.Function<bacmman.data_structure.SegmentedObject, String> id = o -> {
+            for (bacmman.data_structure.SegmentedObject g : s.groundTruth.getOrDefault(o.getFrame(), Collections.emptyList())) {
+                double ov = o.getRegion().getOverlapArea(g.getRegion(), null, null);
+                if (ov > 0.5 * o.getRegion().size()) return g.getFrame() + "-" + g.getIdx();
+            }
+            return "s" + o.getFrame() + "-" + o.getIdx();
+        };
+        for (bacmman.data_structure.SegmentedObject g : ins) {
+            bacmman.data_structure.SegmentedObject o = mainObject(g, s.result.get(g.getFrame()));
+            log(String.format("INSPECT %s %s curated %d-%d (curated prev %s next %s): %s", v, position, g.getFrame(), g.getIdx(),
+                    bacmman.data_structure.SegmentedObjectEditor.getPrevious(g).map(x -> x.getFrame() + "-" + x.getIdx()).collect(java.util.stream.Collectors.toList()),
+                    bacmman.data_structure.SegmentedObjectEditor.getNext(g).map(x -> x.getFrame() + "-" + x.getIdx()).collect(java.util.stream.Collectors.toList()),
+                    o == null ? "no result object" : "result prev " + bacmman.data_structure.SegmentedObjectEditor.getPrevious(o).map(id).collect(java.util.stream.Collectors.toList()) + " next " + bacmman.data_structure.SegmentedObjectEditor.getNext(o).map(id).collect(java.util.stream.Collectors.toList())));
+        }
+    }
+
     static final List<Object[]> NULL_LINKS = Collections.synchronizedList(new ArrayList<>()); // see DiSTNet2D#nullPredictedCuratedLinks
 
     /**
@@ -1003,6 +1118,7 @@ public class DiSTNet2DLinkingBenchmark {
             }
         }
         int[] sm = splitMergeCorrections(segmented, samples);
+        if (System.getProperty("dn.inspect") != null) for (int i = 0; i < tracks.size(); ++i) inspectResult(INSPECT_VARIANT, tracks.get(i).position, samples.get(i));
         String occ = "";
         if (!NULL_LINKS.isEmpty()) {
             int[][] ns = nullLinkStats(tracks, oc);

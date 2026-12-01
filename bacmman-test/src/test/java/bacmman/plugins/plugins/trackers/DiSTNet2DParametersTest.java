@@ -40,6 +40,7 @@ public class DiSTNet2DParametersTest {
         DiSTNet2D d = new DiSTNet2D();
         assertEquals(DiSTNet2D.LINKING_METHOD.GREEDY, d.linkingMethod.getSelectedEnum());
         assertEquals(0, d.trackPostProcessingList.getChildCount());
+        assertEquals(0, d.edgeObjectSize.getIntValue()); // edge rule off
         assertTrue(d.allowMerge.getSelected());
         assertTrue(d.segAlternatives.getSelected());
     }
@@ -119,5 +120,21 @@ public class DiSTNet2DParametersTest {
         lm.configure(problem);
         assertTrue("merges allowed in the linking problem", problem.allowMerge());
         assertTrue(problem.allowSplit());
+        // calibrated link evidence: the pointing distance is in the evidence, no distance cost
+        assertEquals(1, ((bacmman.configuration.parameters.NumberParameter<?>) DiSTNet2D.findParameter(rootM, "Distance Cost")).getDoubleValue(), 1e-9);
+        d.linkCalibration.setSelected(true);
+        bacmman.configuration.parameters.GroupParameter rootC = new bacmman.configuration.parameters.GroupParameter("root", ((bacmman.plugins.plugins.linkers.ILPLinker) d.createGlobalLinker()).getParameters());
+        assertEquals(0, ((bacmman.configuration.parameters.NumberParameter<?>) DiSTNet2D.findParameter(rootC, "Distance Cost")).getDoubleValue(), 1e-9);
+    }
+
+    @Test
+    public void legacyCalibratedLinks() throws Exception {
+        DiSTNet2D d = new DiSTNet2D();
+        tracking(d).initFromJSONEntry(parse("[{\"Link Distance Tolerance\": 10}, {\"Linking Algorithm\": {\"pluginName\": \"ILPLinker\"}}, {\"Calibrated Link Evidence\": {\"action\": \"true\", \"params\": [{\"Link Evidence Weight\": 2.0}, {\"Pointing Distance Coefficient\": -2.1}, {\"Forward Single-Link Coefficient\": 0.0}, {\"Backward Single-Link Coefficient\": -0.2}, {\"Link Intercept\": 7.4}]}}]"));
+        assertEquals(DiSTNet2D.LINKING_METHOD.GLOBAL, d.linkingMethod.getSelectedEnum());
+        assertTrue(d.linkCalibration.getSelected());
+        assertEquals(-2.1, d.linkCoefDistance.getDoubleValue(), 1e-9);
+        assertEquals(7.4, d.linkIntercept.getDoubleValue(), 1e-9);
+        assertTrue(d.useSingleLinkProbability.getSelected());
     }
 }
