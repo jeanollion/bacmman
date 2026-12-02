@@ -7,13 +7,18 @@
     1. Checks that WSL2 is available (installs/updates WSL if needed - may need a reboot).
     2. Creates a dedicated WSL distribution (default name "BACMMAN-WSLEngine", Ubuntu 24.04) stored in
        %LOCALAPPDATA%\BACMMAN-WSLEngine. No graphical interface: it only runs the prediction server started by BACMMAN.
-    3. Installs python and TensorFlow with its CUDA libraries (pip package tensorflow[and-cuda]) in
-       /opt/bacmman-dl/venv. The GPU driver is the WINDOWS NVIDIA driver: nothing else to install.
+    3. Installs TensorFlow with its CUDA libraries (pip package tensorflow[and-cuda]) in a python environment of its
+       own: /opt/bacmman-dl/tensorflow-<version>. The GPU driver is the WINDOWS NVIDIA driver: nothing else to install.
+       This step runs the Linux installer of BACMMAN's UnixEngine (install-bacmman-unixengine.sh) inside the
+       distribution, so that both engines install TensorFlow the same way.
     4. Checks that TensorFlow sees the GPU.
 
-    Update path: run the installer again. It installs the requested TensorFlow version (-TensorflowVersion) if it
-    differs from the installed one. With -Update it also updates Ubuntu packages and python packages.
-    -Status prints the installed TensorFlow version without changing anything.
+    Several TensorFlow versions can be installed side by side in the same distribution: installing a version does not
+    remove the others. Python itself and the downloaded packages are shared between versions.
+    Update path: run the installer again. It installs the requested TensorFlow version (-TensorflowVersion) if it is not
+    installed. With -Update it also updates Ubuntu packages and re-creates the environment of that version.
+    -Status prints the installed TensorFlow versions without changing anything.
+    -RemoveVersion removes the environment of one TensorFlow version.
 
     This script is part of BACMMAN (bacmman-dl, resource /wsl): WSLEngine runs it when the distribution is missing or
     when its TensorFlow version differs from the engine's "TensorFlow Version" parameter.
@@ -21,12 +26,19 @@
 
     Exit codes: 0 success, 1 error, 3 WSL was installed and Windows must be restarted, 10 (-Status) not installed.
 
+    Environments installed by a previous version of this installer (/opt/bacmman-dl/venv) are removed once a version
+    has been installed with the new layout.
+
 .PARAMETER DistroName        Name of the WSL distribution (default: BACMMAN-WSLEngine). Must match the "WSL Distribution"
                              parameter of WSLEngine.
 .PARAMETER InstallDir        Windows folder holding the distribution disk (default: %LOCALAPPDATA%\BACMMAN-WSLEngine).
 .PARAMETER TensorflowVersion TensorFlow version (default: 2.18.0, the version used by BACMMAN's TF2Engine).
-.PARAMETER Update            Also update Ubuntu packages and python packages.
-.PARAMETER Status            Only print the installation status: STATUS=ok|not_installed and TENSORFLOW=<version>.
+.PARAMETER Update            Also update Ubuntu packages, and re-create the environment of the TensorFlow version.
+.PARAMETER Status            Only print the installation status: STATUS=ok|not_installed and one line
+                             TENSORFLOW=<version> per installed version.
+.PARAMETER RemoveVersion     Remove the environment of this TensorFlow version (the other versions are kept).
+.PARAMETER UnixInstaller     Path of install-bacmman-unixengine.sh (default: next to this script; downloaded from the
+                             BACMMAN repository if not found).
 .PARAMETER PauseAtEnd        Wait for Enter before exiting (used when BACMMAN opens the installer in a new window).
 .PARAMETER PauseOnError      Wait for Enter before exiting only if the installation failed (automatic installation).
 .PARAMETER NoWslUpdate       Do not offer to check for WSL updates.
@@ -42,6 +54,8 @@
     powershell -ExecutionPolicy Bypass -File install-bacmman-wslengine.ps1 -Uninstall
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install-bacmman-wslengine.ps1 -Status
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File install-bacmman-wslengine.ps1 -RemoveVersion 2.15.0
 #>
 [CmdletBinding()]
 param(
@@ -50,6 +64,9 @@ param(
     [string]$TensorflowVersion = "2.18.0",
     [string]$RootfsBaseUrl = "https://cloud-images.ubuntu.com/wsl/releases/24.04/current",
     [string]$RootfsName = "ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz",
+    [string]$UnixInstaller = (Join-Path $PSScriptRoot "install-bacmman-unixengine.sh"),
+    [string]$UnixInstallerUrl = "https://raw.githubusercontent.com/jeanollion/bacmman/master/bacmman-dl/src/main/resources/unix/install-bacmman-unixengine.sh",
+    [string]$RemoveVersion = "",
     [switch]$Update,
     [switch]$Status,
     [switch]$PauseAtEnd,
@@ -63,9 +80,10 @@ param(
 $ErrorActionPreference = "Stop"
 $env:WSL_UTF8 = "1"   # make wsl.exe print UTF-8 instead of UTF-16
 
-$EnvVersion    = "1"          # version of the environment layout (venv path, VERSION file), read by WSLEngine
-$VenvPython    = "/opt/bacmman-dl/venv/bin/python"
-$MarkerFile    = "/opt/bacmman-dl/VERSION"
+$EnvVersion    = "2"          # version of the environment layout: 2 = one environment per TensorFlow version
+$Base          = "/opt/bacmman-dl"
+$MarkerFile    = "/opt/bacmman-dl/DISTRIBUTION"     # written in distributions created by this installer
+$OldMarkerFile = "/opt/bacmman-dl/VERSION"          # layout 1 (single environment /opt/bacmman-dl/venv)
 $MinCudaDriver = [version]"555.85"   # Windows NVIDIA driver for CUDA 12.5 (TensorFlow 2.18)
 
 function Write-Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -245,15 +263,15 @@ function Get-NvidiaGpu {
 
 # ---------------------------------------------------------------------------------------------
 # Script run inside the distribution as root (written with LF line endings).
-# Arguments: TENSORFLOW_VERSION ENV_VERSION UPDATE(0|1)
+# Arguments: TENSORFLOW_VERSION ENV_VERSION UPDATE(0|1) UNIX_INSTALLER (path in WSL)
+# System configuration, then TensorFlow is installed by the installer of UnixEngine, in /opt/bacmman-dl/tensorflow-<version>
 # ---------------------------------------------------------------------------------------------
 $ProvisionScript = @'
 #!/bin/bash
 set -euo pipefail
-TF_VERSION="$1"; ENV_VERSION="$2"; UPDATE="$3"
+TF_VERSION="$1"; ENV_VERSION="$2"; UPDATE="$3"; UNIX_INSTALLER="$4"
 export DEBIAN_FRONTEND=noninteractive
 BASE=/opt/bacmman-dl
-VENV=$BASE/venv
 # finish package installations left half-done by an interrupted previous run
 dpkg --configure -a || true
 
@@ -275,63 +293,58 @@ if [ "$UPDATE" = "1" ]; then
   echo "--- updating Ubuntu packages"
   apt-get -y -q upgrade
 fi
-apt-get install -y -q --no-install-recommends ca-certificates python3 python3-venv python3-pip
-
+apt-get install -y -q --no-install-recommends ca-certificates curl
 mkdir -p $BASE
-if [ ! -x $VENV/bin/python ]; then
-  echo "--- creating the python environment $VENV"
-  python3 -m venv $VENV
-fi
-$VENV/bin/python -m pip install -q --upgrade pip
+echo "env=$ENV_VERSION created-by=install-bacmman-wslengine.ps1" > $BASE/DISTRIBUTION
 
-INSTALLED=$($VENV/bin/python -c "import tensorflow as tf; print(tf.__version__)" 2>/dev/null || true)
-if [ "$UPDATE" = "1" ] || [ "$INSTALLED" != "$TF_VERSION" ]; then
-  echo "--- installing TensorFlow $TF_VERSION with CUDA libraries (~3 GB download the first time)${INSTALLED:+, replacing $INSTALLED}"
-  $VENV/bin/python -m pip install --upgrade "tensorflow[and-cuda]==$TF_VERSION"
-else
-  echo "--- TensorFlow $TF_VERSION already installed"
-fi
-echo "env=$ENV_VERSION tensorflow=$TF_VERSION" > $BASE/VERSION
+# TensorFlow, in its own environment (other versions are kept). Python is downloaded by uv, so that each TensorFlow
+# version gets a compatible python version.
+UPDATE_ARG=""
+if [ "$UPDATE" = "1" ]; then UPDATE_ARG="--update"; fi
+bash "$UNIX_INSTALLER" "$BASE" "$TF_VERSION" $UPDATE_ARG 2>&1 | tee $BASE/last-install.log
 
-echo "--- checking TensorFlow and the GPU"
-$VENV/bin/python - <<'EOF' | tee $BASE/check.txt
-import os
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-import tensorflow as tf
-gpus = tf.config.list_physical_devices("GPU")
-print(f"TENSORFLOW={tf.__version__}")
-print(f"GPUS={len(gpus)}")
-for g in gpus:
-    print(f"  {g.name}")
-if gpus:  # a small computation on the GPU
-    with tf.device("/GPU:0"):
-        x = tf.random.uniform((512, 512))
-        print("GPU_TEST=" + ("ok" if float(tf.reduce_sum(tf.matmul(x, x))) > 0 else "failed"))
-EOF
+# layout 1 (single environment): removed once a version is installed with the new layout
+if [ -d $BASE/venv ]; then
+  echo "--- removing the environment of the previous installer ($BASE/venv)"
+  rm -rf $BASE/venv $BASE/VERSION $BASE/check.txt
+fi
 echo "--- done"
 '@
 
-function Get-InstalledTensorflowVersion {
-    # reads the package metadata (fast: tensorflow is not imported)
-    $r = Invoke-Native -Activity "Reading the TensorFlow version in '$DistroName'" -Exe "wsl.exe" `
-        -Arguments @("-d", $DistroName, "-u", "root", "--exec", $VenvPython, "-c", "import importlib.metadata as m; print(m.version('tensorflow'))") -TimeoutSec 300
-    if ($r.ExitCode -ne 0) { return $null }
-    return ($r.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match "^\d+\.\d+" } | Select-Object -Last 1)
+function Get-InstalledTensorflowVersions {
+    # reads the marker files written at the end of successful installations (fast: tensorflow is not imported)
+    $r = Invoke-Native -Activity "Reading the TensorFlow versions installed in '$DistroName'" -Exe "wsl.exe" `
+        -Arguments @("-d", $DistroName, "-u", "root", "--exec", "/bin/sh", "-c", "cat $Base/tensorflow-*/VERSION 2>/dev/null; true") -TimeoutSec 300
+    if ($r.ExitCode -ne 0) { return @() }
+    return @($r.Output -split "`r?`n" | ForEach-Object { if ($_ -match "tensorflow=(\S+)") { $Matches[1] } })
 }
 
 # =============================================================================================
 # Status
 # =============================================================================================
 if ($Status) {
-    $tfInstalled = $null
-    if ((Get-WslDistros) -contains $DistroName) { $tfInstalled = Get-InstalledTensorflowVersion }
-    if ($tfInstalled) {
+    $versions = @()
+    if ((Get-WslDistros) -contains $DistroName) { $versions = @(Get-InstalledTensorflowVersions) }
+    if ($versions.Count -gt 0) {
         Write-Output "STATUS=ok"
-        Write-Output "TENSORFLOW=$tfInstalled"
+        foreach ($v in $versions) { Write-Output "TENSORFLOW=$v" }
         exit 0
     }
     Write-Output "STATUS=not_installed"
     exit 10
+}
+
+# =============================================================================================
+# Remove one TensorFlow version
+# =============================================================================================
+if ($RemoveVersion) {
+    if ($RemoveVersion -notmatch "^\d+\.\d+\.\d+$") { Fail "Invalid TensorFlow version: '$RemoveVersion'" }
+    if ((Get-WslDistros) -notcontains $DistroName) { Write-Host "WSL distribution '$DistroName' is not installed."; Exit-Installer 0 }
+    $r = Invoke-Native -Activity "Removing TensorFlow $RemoveVersion from '$DistroName'" -Exe "wsl.exe" `
+        -Arguments @("-d", $DistroName, "-u", "root", "--", "rm", "-rf", "$Base/tensorflow-$RemoveVersion") -TimeoutSec 600
+    if ($r.ExitCode -ne 0) { Fail "Could not remove TensorFlow $RemoveVersion`: $($r.Output)" }
+    Write-Host "TensorFlow $RemoveVersion has been removed from '$DistroName'." -ForegroundColor Green
+    Exit-Installer 0
 }
 
 # =============================================================================================
@@ -343,7 +356,7 @@ if ($Uninstall) {
         Exit-Installer 0
     }
     # only remove a distribution created by this installer
-    $r = Invoke-Native -Activity "Checking '$DistroName'" -Exe "wsl.exe" -Arguments @("-d", $DistroName, "-u", "root", "--", "test", "-f", $MarkerFile) -TimeoutSec 300
+    $r = Invoke-Native -Activity "Checking '$DistroName'" -Exe "wsl.exe" -Arguments @("-d", $DistroName, "-u", "root", "--", "test", "-f", $MarkerFile, "-o", "-f", $OldMarkerFile) -TimeoutSec 300
     if ($r.ExitCode -ne 0) { Fail "'$DistroName' was not created by this installer ($MarkerFile not found): not removed." }
     if (-not $Force -and -not (Read-YesNo "This will permanently remove the WSL distribution '$DistroName'. Continue?" $false)) { Write-Host "Cancelled."; Exit-Installer 2 }
     $null = Invoke-Native -Activity "Unregistering '$DistroName'" -Exe "wsl.exe" -Arguments @("--unregister", $DistroName)
@@ -441,33 +454,44 @@ if ($distros -notcontains $DistroName) {
 # Install: python + TensorFlow inside the distribution
 # =============================================================================================
 Write-Step "Installing TensorFlow $TensorflowVersion in '$DistroName'"
-$tfInstalled = Get-InstalledTensorflowVersion
-if ($tfInstalled) { Write-Host "    installed version: $tfInstalled" }
+$installed = @(Get-InstalledTensorflowVersions)
+if ($installed.Count -gt 0) { Write-Host "    installed version(s): $($installed -join ', ') (kept)" }
 $provisionWin = Join-Path $InstallDir "provision.sh"
 [IO.File]::WriteAllText($provisionWin, ($ProvisionScript -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+# installer of UnixEngine, run inside the distribution
+$unixWin = Join-Path $InstallDir "install-bacmman-unixengine.sh"
+if (Test-Path $UnixInstaller) { $unixContent = [IO.File]::ReadAllText($UnixInstaller) }
+else {
+    Write-Host "    downloading the Linux installer from $UnixInstallerUrl"
+    $unixContent = (& curl.exe -fsSL $UnixInstallerUrl) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or -not $unixContent) { Fail "install-bacmman-unixengine.sh was not found next to this script and could not be downloaded." }
+}
+[IO.File]::WriteAllText($unixWin, ($unixContent -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
 $updateArg = if ($Update) { "1" } else { "0" }
 # a WSL update installing in the background would shut WSL down in the middle of the installation
 Wait-WslUpdateFinished -idleSec 3
-& wsl.exe -d $DistroName -u root -- bash (ConvertTo-WslPath $provisionWin) $TensorflowVersion $EnvVersion $updateArg
+& wsl.exe -d $DistroName -u root -- bash (ConvertTo-WslPath $provisionWin) $TensorflowVersion $EnvVersion $updateArg (ConvertTo-WslPath $unixWin)
 $code = $LASTEXITCODE
-Remove-Item $provisionWin -Force -ErrorAction SilentlyContinue
+Remove-Item $provisionWin, $unixWin -Force -ErrorAction SilentlyContinue
 if ($code -ne 0) {
     Fail ("Installation inside '$DistroName' failed (see messages above). If the output stops abruptly, " +
           "WSL was restarted (e.g. by a WSL update): run the installer again, it resumes where it stopped.")
 }
-$check = Invoke-Native -Activity "Reading the GPU check" -Exe "wsl.exe" -Arguments @("-d", $DistroName, "-u", "root", "--", "cat", "/opt/bacmman-dl/check.txt") -TimeoutSec 120
+$check = Invoke-Native -Activity "Reading the GPU check" -Exe "wsl.exe" -Arguments @("-d", $DistroName, "-u", "root", "--", "cat", "$Base/last-install.log") -TimeoutSec 120
 # restart the distribution so that /etc/wsl.conf is taken into account
 $null = Invoke-Native -Activity "Restarting '$DistroName'" -Exe "wsl.exe" -Arguments @("--terminate", $DistroName) -TimeoutSec 120
 
 $nGpus = ($check.Output -split "`r?`n" | Where-Object { $_ -match "^GPUS=(\d+)" } | ForEach-Object { [int]$Matches[1] } | Select-Object -First 1)
 Write-Host ""
 Write-Host "The WSL distribution '$DistroName' is ready (TensorFlow $TensorflowVersion)." -ForegroundColor Green
+$others = @($installed | Where-Object { $_ -ne $TensorflowVersion })
+if ($others.Count -gt 0) { Write-Host "  - Other TensorFlow version(s) installed: $($others -join ', ') (remove one with -RemoveVersion <version>)" }
 if ($nGpus -gt 0) {
     Write-Host "  - GPU(s) visible from TensorFlow: $nGpus"
 } else {
     Write-Warn "TensorFlow does not see any GPU in WSL: predictions will run on the CPU. Check the Windows NVIDIA driver, then run: wsl -d $DistroName -- nvidia-smi"
 }
 Write-Host "  - In BACMMAN, select the DL engine 'WSLEngine' (Option menu > Default DL Engine, or in the configuration)."
-Write-Host "  - Update: run this installer again (with -Update to also update Ubuntu and python packages)."
+Write-Host "  - Update: run this installer again (with -Update to also update Ubuntu and re-create the environment of this TensorFlow version)."
 Write-Host "  - Uninstall: powershell -ExecutionPolicy Bypass -File install-bacmman-wslengine.ps1 -Uninstall"
 Exit-Installer 0

@@ -7,6 +7,9 @@ import bacmman.configuration.parameters.*;
 import bacmman.core.Core;
 import bacmman.core.DockerGateway;
 import bacmman.data_structure.dao.UUID;
+import bacmman.dl.PredictionServer;
+import bacmman.dl.ServerPrediction;
+import bacmman.dl.SocketPredictionServer;
 import bacmman.github.gist.DLModelMetadata;
 import bacmman.image.Image;
 import bacmman.image.LazyImage5D;
@@ -26,6 +29,7 @@ import org.json.simple.parser.ParseException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -57,7 +61,13 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
             .setActionParameters(Z_AXIS.CHANNEL, channelIdx)
             .setLegacyParameter((p, a) -> a.setActionValue( ((BooleanParameter)p[0]).getSelected()? Z_AXIS.CHANNEL : Z_AXIS.Z), new BooleanParameter("Z as Channel", false));
     GroupParameter dockerParameters = new GroupParameter("Docker Parameters", dockerVisibleGPUList, initTimeout, processTimeout);
-    Parameter[] parameters = {modelFile, dockerImage, dockerParameters, batchSize, zAxisCond};
+    public enum TRANSFER {STREAM, FILES}
+    EnumChoiceParameter<TRANSFER> transfer = new EnumChoiceParameter<>("Data Transfer", TRANSFER.values(), TRANSFER.STREAM)
+            .setHint("How images are exchanged with the container. <ul><li>STREAM: images are streamed through a network connection on this computer (fast): the prediction server bundled with BACMMAN runs in the container. The model is called through its <em>serving_default</em> signature, as with TF2Engine</li><li>FILES: images are exchanged through HDF5 files, read by the prediction script of the docker image (slower, former behavior)</li></ul>");
+    BooleanParameter halfPrecision = new BooleanParameter("Half Precision", false).setHint("Predictions are transferred in float 16 precision: halves transfer time and memory usage");
+    ArrayNumberParameter flip = InputShapesParameter.getInputShapeParameter(false, true, new int[]{0, 0}, 1).setName("Average Flipped predictions").setHint("If 1 is set to an axis, flipped image will be predicted and averaged with original image. If 1 is set to X and Y axis, 3 flips are performed (X, Y and XY) which results in a 4-fold prediction number");
+    ConditionalParameter<TRANSFER> transferCond = new ConditionalParameter<>(transfer).setActionParameters(TRANSFER.STREAM, halfPrecision, flip);
+    Parameter[] parameters = {modelFile, dockerImage, dockerParameters, batchSize, zAxisCond, transferCond};
     static final int loopFreqMs = 100;
 
     // stateful attributes
@@ -65,6 +75,8 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     DockerGateway dockerGateway;
     String containerID;
     Path dataDir;
+    SocketPredictionServer server;
+    Closeable containerLogs;
 
     public DockerEngine() {
         dockerGateway = Core.getCore().getDockerGateway();
@@ -96,6 +108,10 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public synchronized void init() {
+        if (stream()) {
+            initStream();
+            return;
+        }
         if (containerID != null) return;
         containerID = getContainer();
         if (containerID == null) throw new RuntimeException("Container could not be initialized");
@@ -142,6 +158,50 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
         }
     }
 
+    boolean stream() {
+        return TRANSFER.STREAM.equals(transfer.getSelectedEnum());
+    }
+
+    /**
+     * Starts the container running the prediction server bundled with BACMMAN, connects to it and loads the model
+     */
+    protected void initStream() {
+        if (server != null && containerID != null && inputNames != null && server.isAlive()) return;
+        close();
+        String image = ensureImage();
+        try {
+            dataDir = getDataDirectory();
+            PredictionServer.extractScript(dataDir, false);
+            int port = SocketPredictionServer.findFreePort();
+            int[] gpus = DLEngine.parseGPUList(dockerVisibleGPUList.getValue());
+            int[] effectiveGPUs = gpus.length == 1 && gpus[0] == -1 ? DLEngine.parseGPUList(PropertyUtils.get(PropertyUtils.DOCKER_GPU_LIST, "")) : gpus;
+            String[] command = new String[]{"python", "/data/" + PredictionServer.SCRIPT_NAME, "--listen=0.0.0.0:" + port,
+                    "--gpus=" + (effectiveGPUs.length > 0 ? "all" : ""), // GPUs are selected by docker
+                    "--allow-growth", "--label=docker"};
+            List<UnaryPair<String>> mounts = new ArrayList<>();
+            mounts.add(new UnaryPair<>(modelFile.getModelFile().getAbsolutePath(), "/model"));
+            mounts.add(new UnaryPair<>(dataDir.toString(), "/data"));
+            logger.debug("starting docker prediction server: image: {} port: {} command: {}", image, port, command);
+            containerID = dockerGateway.createContainer(image, dockerShmSizeGb.getDoubleValue(), gpus, Collections.singletonList(new UnaryPair<>(port, port)), true, null, command, mounts.toArray(new UnaryPair[0]));
+            String cid = containerID;
+            server = new SocketPredictionServer("docker prediction server", () -> dockerGateway.isContainerRunning(cid), () -> dockerGateway.stopContainer(cid));
+            SocketPredictionServer s = server;
+            containerLogs = dockerGateway.followContainerLogs(cid, s::log);
+            server.connect("127.0.0.1", port, initTimeout.getDoubleValue());
+            ServerPrediction.LoadedModel m = ServerPrediction.loadModel(server, "/model", initTimeout.getDoubleValue());
+            inputNames = m.inputNames;
+            outputNames = m.outputNames;
+            logger.debug("docker engine: model loaded. inputs: {} outputs: {} tensorflow: {} gpus: {}", inputNames, outputNames, m.header.get("tf_version"), m.header.get("gpus"));
+        } catch (IOException | RuntimeException e) {
+            close();
+            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+            if (message.toLowerCase().contains("permission denied")) Core.userLog("Error trying to start container: permission denied. On linux try to run : >sudo chmod 666 /var/run/docker.sock");
+            else Core.userLog("Docker engine: " + message);
+            logger.error("Error initializing docker engine", e);
+            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        }
+    }
+
     @Override
     public Image[][][] process(Image[][]... inputNC) {
         return process(null, 0, inputNC);
@@ -149,6 +209,12 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public synchronized Image[][][] process(ProgressCallback.SubProgress progress, double steps, Image[][]... inputNC) {
+        if (stream()) {
+            initStream(); // (re)starts the container if necessary
+            return ServerPrediction.process(server, inputNames, outputNames, inputNC, zAxis.getSelectedEnum(), channelIdx.getValue().intValue(),
+                    batchSize.getValue().intValue(), ServerPrediction.getFlipVariants(flip), halfPrecision.getSelected(),
+                    processTimeout.getDoubleValue(), progress, steps, this::close); // on error the container is stopped; it is restarted at next call
+        }
         if (containerID == null) throw new RuntimeException("Engine not initialized (no container)");
         if (!dockerGateway.isContainerRunning(containerID)) { // restart container
             containerID = null;
@@ -388,14 +454,31 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (server != null) {
+            try {
+                server.close(); // asks the server to exit, then stops the container
+            } catch (Exception e) {
+                logger.debug("error closing docker prediction server", e);
+            }
+            server = null;
+        }
+        if (containerLogs != null) {
+            try {
+                containerLogs.close();
+            } catch (Exception e) {}
+            containerLogs = null;
+        }
         if (containerID != null && dockerGateway != null) {
             try {
                 dockerGateway.stopContainer(containerID);
             } catch (Exception e) {}
         }
         this.containerID = null;
-        if (dataDir != null) deleteSilently(dataDir);
+        if (dataDir != null) {
+            deleteSilently(dataDir.resolve(PredictionServer.SCRIPT_NAME));
+            deleteSilently(dataDir);
+        }
         this.dataDir = null;
         this.inputNames = null;
         this.outputNames = null;
@@ -403,7 +486,7 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public String getHintText() {
-        return "Deep Learning engine based on Docker. Requires Docker, see bacmman wiki install section.";
+        return "Deep Learning engine based on Docker. Requires Docker, see bacmman wiki install section.<br/>By default images are streamed to the container (see <em>Data Transfer</em>), and the next batch is sent while the current one is predicted.";
     }
 
     @Override

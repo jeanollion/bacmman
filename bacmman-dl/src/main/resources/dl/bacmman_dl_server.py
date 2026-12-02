@@ -1,16 +1,22 @@
 """
-Prediction server used by BACMMAN's WSLEngine.
+Prediction server used by BACMMAN's deep learning engines (WSLEngine, LinuxEngine, DockerEngine).
 
-Started by BACMMAN (Windows) inside a dedicated WSL distribution with:
-    wsl.exe -d <distro> --cd / --exec <venv python> bacmman_dl_server.py --gpus <list> [--allow-growth]
+Started by BACMMAN with:
+    <python> bacmman_dl_server.py --gpus <list> [--allow-growth] [--listen <host>:<port>] [--label <text>]
+- WSLEngine (Windows): python of a dedicated WSL distribution, started through wsl.exe
+- LinuxEngine: python of a local virtual environment
+- DockerEngine: python of the docker image, with --listen (the container's stdin / stdout are not used)
 It loads a TensorFlow SavedModel and runs predictions on the arrays it receives.
 
-Communication goes through the process' stdin / stdout (no files: file sharing between Windows and WSL is slow).
+Communication goes through the process' stdin / stdout, or through a TCP connection with --listen (no files: data is
+streamed, and transfers overlap with computation).
 Every message, in both directions, is:
     uint32 (little endian) header length | header (UTF-8 JSON) | raw arrays
 The header lists the arrays that follow ("arrays": [{"name", "dtype", "shape"}]); each array is sent as its raw
 little-endian, C-ordered bytes. Images are in channels-last layout: N, (Z), Y, X, C.
 
+With --listen, the server accepts a single connection, and first sends {"status": "ok", "hello": true} once tensorflow
+is imported, so that the client knows that the server is ready.
 Requests:  {"cmd": "load", "model": <path>}          -> {"status": "ok", "inputs": [...], "outputs": [...], ...}
            {"cmd": "predict", "id": k, "out_dtype": "float32"|"float16"} + one array per model input (in "inputs" order)
                                                      -> {"status": "ok", "id": k} + one array per output (in "outputs" order)
@@ -24,6 +30,7 @@ import argparse
 import json
 import os
 import queue
+import socket
 import struct
 import sys
 import threading
@@ -31,7 +38,8 @@ import time
 import traceback
 
 PROTOCOL_VERSION = 1
-ENV_VERSION_FILE = "/opt/bacmman-dl/VERSION"
+# marker written by the installer, in the folder that contains the virtual environment (<env>/venv, <env>/VERSION)
+ENV_VERSION_FILE = os.path.join(os.path.dirname(sys.prefix), "VERSION")
 
 
 def user_log(message):
@@ -40,32 +48,79 @@ def user_log(message):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gpus", default="", help="comma-separated list of GPU ids (nvidia-smi order). Empty: CPU")
+    parser.add_argument("--gpus", default="", help="comma-separated list of GPU ids (nvidia-smi order). Empty: CPU. macOS: any non-empty value: Metal GPU")
     parser.add_argument("--allow-growth", action="store_true")
+    parser.add_argument("--listen", default="", help="<host>:<port>: communicate through a TCP connection instead of stdin / stdout")
+    parser.add_argument("--new-process-group", action="store_true", help="run in a new session / process group, whose id is printed to stderr (BACMMAN_PID=<id>): BACMMAN can then terminate all processes started by the server")
+    parser.add_argument("--label", default="", help="where the server runs, for log messages (e.g. WSL, docker)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
-    # stdout is reserved for the protocol: anything else printing to stdout (python or native code) goes to stderr
-    proto_out = os.fdopen(os.dup(1), "wb", buffering=1 << 20)  # buffered: write() then always writes everything
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-    proto_in = sys.stdin.buffer
+    if args.new_process_group:
+        try:
+            os.setsid()
+        except OSError:  # already a process group leader
+            pass
+        print(f"BACMMAN_PID={os.getpgrp()}", file=sys.stderr, flush=True)
+    if args.listen:
+        proto_in, proto_out = None, None
+    else:
+        # stdout is reserved for the protocol: anything else printing to stdout (python or native code) goes to stderr
+        proto_out = os.fdopen(os.dup(1), "wb", buffering=1 << 20)  # buffered: write() then always writes everything
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+        proto_in = sys.stdin.buffer
 
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"  # same GPU ids as nvidia-smi
-    os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus if args.gpus.strip() else "-1"
+    if args.gpus.strip().lower() != "all":  # all: GPUs already selected (e.g. by docker)
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus.replace(" ", "") if args.gpus.strip() else "-1"
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
+    error = None
     try:
         import numpy as np
         import tensorflow as tf
     except Exception as e:  # report to BACMMAN before exiting
-        write_message(proto_out, {"status": "error", "message": f"Could not import tensorflow in the WSL distribution: {e}. Right-click on WSLEngine > Update WSL Environment.", "traceback": traceback.format_exc()}, [])
+        error = {"status": "error", "message": f"Could not import tensorflow{' (' + args.label + ')' if args.label else ''}: {e}. The python environment may have to be re-installed or updated.", "traceback": traceback.format_exc()}
+    connection = None
+    if args.listen:
+        connection, proto_in, proto_out = accept_connection(args.listen)
+        if error is None:
+            write_message(proto_out, {"status": "ok", "hello": True}, [])
+    if error is not None:
+        write_message(proto_out, error, [])
         return 1
     server = Server(np, tf, args)
-    server.run(proto_in, proto_out)
+    try:
+        server.run(proto_in, proto_out)
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
     return 0
+
+
+def accept_connection(listen):
+    host, _, port = listen.rpartition(":")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host or "0.0.0.0", int(port)))
+    srv.listen(1)
+    print(f"listening on {listen}", file=sys.stderr, flush=True)
+    connection, address = srv.accept()
+    srv.close()  # a single client
+    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            connection.setsockopt(socket.SOL_SOCKET, opt, 1 << 22)
+        except OSError:
+            pass
+    print(f"connection from {address}", file=sys.stderr, flush=True)
+    return connection, connection.makefile("rb", buffering=1 << 20), connection.makefile("wb", buffering=1 << 20)
 
 
 # ---------------------------------------------------------------------------------------------- messages
@@ -136,21 +191,28 @@ class Server:
         tf = self.tf
         try:
             self.gpus = tf.config.list_physical_devices("GPU")
+            if self.gpus and sys.platform == "darwin" and not self.args.gpus.strip():
+                # Metal device (macOS) is not affected by CUDA_VISIBLE_DEVICES: hide it to run on CPU
+                tf.config.set_visible_devices([], "GPU")
+                self.gpus = []
             if self.args.allow_growth:
                 for gpu in self.gpus:
                     tf.config.experimental.set_memory_growth(gpu, True)
         except Exception as e:
             print(f"GPU configuration error: {e}", file=sys.stderr, flush=True)
         if self.gpus:
-            user_log(f"TensorFlow {tf.__version__} in WSL: GPU(s) {', '.join(g.name for g in self.gpus)}")
+            user_log(f"TensorFlow {tf.__version__}{self.where()}: GPU(s) {', '.join(g.name for g in self.gpus)}")
         else:
-            user_log(f"TensorFlow {tf.__version__} in WSL: no GPU visible, running on CPU")
+            user_log(f"TensorFlow {tf.__version__}{self.where()}: no GPU visible, running on CPU")
+
+    def where(self):
+        return f" ({self.args.label})" if self.args.label else ""
 
     def load(self, request):
         tf = self.tf
         path = request["model"]
         if not os.path.isdir(path):
-            raise FileNotFoundError(f"Model directory not found in WSL: {path}")
+            raise FileNotFoundError(f"Model directory not found{self.where()}: {path}")
         t0 = time.time()
         self.model = tf.saved_model.load(path, tags=["serve"])
         self.signature = self.model.signatures["serving_default"]

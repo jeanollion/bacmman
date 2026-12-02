@@ -26,6 +26,12 @@ public interface DockerGateway {
     boolean removeImage(String imageId);
     Stream<DockerContainer> listContainers();
     String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, List<UnaryPair<String>> environmentVariables, UnaryPair<String>... mountDirs);
+
+    /**
+     * @param portsOnLoopback ports are published on the loopback interface only (127.0.0.1): not reachable from other machines
+     * @param command command run in the container (replaces the image's CMD), null: image's CMD
+     */
+    String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, boolean portsOnLoopback, List<UnaryPair<String>> environmentVariables, String[] command, UnaryPair<String>... mountDirs);
     void exec(String containerId, Consumer<String> stdOut, Consumer<String> stdErr, boolean remove, String... cmds) throws InterruptedException;
 
     /**
@@ -37,6 +43,12 @@ public interface DockerGateway {
      * @return logs
      * @throws InterruptedException
      */
+    /**
+     * Streams the logs of a running container (stdout and stderr) as they are written
+     * @param lines receives each log chunk (can contain several lines)
+     * @return closing it stops following the logs
+     */
+    java.io.Closeable followContainerLogs(String containerId, Consumer<String> lines);
     List<String> logContainer(String containerId, BiPredicate<List<String>, String> stopLogging, boolean stdOut, boolean stdErr) throws InterruptedException;
     void stopContainer(String containerId);
     void authenticate(String user, String token);

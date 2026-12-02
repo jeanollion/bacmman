@@ -3,9 +3,7 @@ package bacmman.plugins.plugins.dl_engines;
 import bacmman.configuration.parameters.*;
 import bacmman.core.Core;
 import bacmman.core.ProgressCallback;
-import bacmman.dl.wsl.ArrayCodec;
-import bacmman.dl.wsl.ArrayCodec.ArraySpec;
-import bacmman.dl.wsl.ArrayCodec.DType;
+import bacmman.dl.ServerPrediction;
 import bacmman.dl.wsl.WSLInstallation;
 import bacmman.dl.wsl.WSLPredictionServer;
 import bacmman.github.gist.DLModelMetadata;
@@ -14,21 +12,15 @@ import bacmman.plugins.DLEngine;
 import bacmman.plugins.Hint;
 import bacmman.plugins.PlatformSpecific;
 import bacmman.plugins.PluginWithActions;
-import bacmman.processing.ImageOperations;
-import bacmman.processing.ResizeUtils;
-import org.json.simple.JSONArray;
-import org.json.simple.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Deep learning engine for Windows: predictions run with TensorFlow (python) on the GPU, inside a dedicated WSL
@@ -44,16 +36,20 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
     private static final Logger logger = LoggerFactory.getLogger(WSLEngine.class);
     public static final String DEFAULT_DISTRIBUTION = "BACMMAN-WSLEngine";
     public static final String DEFAULT_TENSORFLOW_VERSION = "2.18.0"; // same as TF2Engine (tensorflow-java 1.1.0)
-    // distributions whose TensorFlow version was checked during this session: distribution -> version
-    static final Map<String, String> VERIFIED = new ConcurrentHashMap<>();
+    // environments checked during this session: distribution/version
+    static final Set<String> VERIFIED = ConcurrentHashMap.newKeySet();
     // installations that failed during this session: distribution/version -> error (not retried automatically)
     static final Map<String, String> FAILED = new ConcurrentHashMap<>();
     static final Object INSTALL_LOCK = new Object();
-    static final long MAX_REQUEST_BYTES = 1L << 30; // batches are split so that a request stays below 1 GiB
 
     MLModelFileParameter modelFile = new MLModelFileParameter("Model").setValidDirectory(MLModelFileParameter.containsTensorflowModel).setEmphasized(true).setHint("Select the folder containing the saved model. It must be on a local drive (C:, D:...)");
-    TextParameter distribution = new TextParameter("WSL Distribution", DEFAULT_DISTRIBUTION, true, false).setHint("Name of the WSL distribution where Tensorflow runs. It is installed automatically at first use (right-click on the engine to check, install or update it)");
-    TextParameter tensorflowVersion = new TextParameter("TensorFlow Version", DEFAULT_TENSORFLOW_VERSION, true, false).setHint("TensorFlow version used in the WSL distribution. If another version is installed, this one is installed automatically at next use");
+    TextParameter distribution = new TextParameter("WSL Distribution", DEFAULT_DISTRIBUTION, true, false).setHint("Name of the small Linux system (WSL distribution) in which TensorFlow runs. It is created and installed automatically at first use; the default name suits most uses.<br/>" +
+            "Changing the name makes BACMMAN create a new distribution at next use (about 6 GB). Right-click on the engine to see what is installed, to install or update it.");
+    TextParameter tensorflowVersion = new TextParameter("TensorFlow Version", DEFAULT_TENSORFLOW_VERSION, true, false).setHint("Version of TensorFlow, the software that runs the neural network. The default version is the one used by BACMMAN's other engines and suits most models.<br/>" +
+            "A version that is not installed is installed automatically the first time it is used (about 3 GB downloaded, several minutes, done once). Several versions can be installed side by side, and different modules can use different versions. Right-click on the engine > Installation Status shows what is installed.<br/>" +
+            "Changing the version rarely changes the results. Choose another version if the model cannot be loaded (e.g. a model saved with a more recent TensorFlow).<br/>" +
+            "Technical: each version has its own python environment in the distribution (/opt/bacmman-dl/tensorflow-&lt;version&gt;), with its CUDA libraries; python and the downloaded packages are shared between versions.")
+            .addValidationFunction(t -> t.getValue().trim().matches("2\\.\\d+\\.\\d+"));
     TextParameter visibleGPUList = new TextParameter("Visible GPU List", "-1", true, true).setEmphasized(true).setHint("Comma-separated list of GPU ids (same order as the nvidia-smi command).<br/>Leave blank to run on CPU, set -1 to use the GPU list of the Tensorflow options (Option menu)");
     FloatParameter initTimeout = new FloatParameter("Init TimeOut", 180).setHint("Maximum time (in s) to start the engine and load the model. The first start can be slow (WSL start, GPU initialization)");
     FloatParameter processTimeout = new FloatParameter("Processing TimeOut", 480).setHint("Maximum time (in s) for the engine to process each batch");
@@ -70,7 +66,6 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
     // state
     WSLPredictionServer server;
     String[] inputNames, outputNames;
-    int requestId;
 
     @Override
     public int[] getGPUs() {
@@ -88,19 +83,14 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
         if (server != null && server.isAlive() && inputNames != null) return;
         close();
         if (!devMode()) ensureInstallation(false);
-        Core.userLog("Starting WSL prediction engine (" + distribution.getValue() + ")...");
+        Core.userLog("Starting WSL prediction engine (" + distribution.getValue() + ", TensorFlow " + tensorflowVersion.getValue().trim() + ")...");
         try {
             String modelPath = modelFile.getModelFile().getAbsolutePath();
-            server = new WSLPredictionServer(distribution.getValue(), getGPUListString(), Core.getCore().tfSetAllowGrowth);
-            JSONObject load = new JSONObject();
-            load.put("cmd", "load");
-            load.put("model", server.translatePath(modelPath));
-            server.send(load, null, null);
-            WSLPredictionServer.Message m = server.receive(initTimeout.getDoubleValue(), "loading the model");
-            inputNames = toStringArray(m.header.get("inputs"));
-            outputNames = toStringArray(m.header.get("outputs"));
+            server = new WSLPredictionServer(distribution.getValue().trim(), tensorflowVersion.getValue().trim(), getGPUListString(), Core.getCore().tfSetAllowGrowth);
+            ServerPrediction.LoadedModel m = ServerPrediction.loadModel(server, server.translatePath(modelPath), initTimeout.getDoubleValue());
+            inputNames = m.inputNames;
+            outputNames = m.outputNames;
             logger.debug("WSL engine: model loaded. inputs: {} outputs: {} tensorflow: {} gpus: {} environment: {}", inputNames, outputNames, m.header.get("tf_version"), m.header.get("gpus"), m.header.get("env_version"));
-            if (inputNames.length == 0 || outputNames.length == 0) throw new RuntimeException("invalid model signature: no input or output");
         } catch (IOException | RuntimeException e) {
             close();
             logger.error("Error initializing WSL engine", e);
@@ -125,16 +115,16 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
     void ensureInstallation(boolean keepWindowOpen) {
         String distro = distribution.getValue().trim(), version = tensorflowVersion.getValue().trim();
         String key = distro + "/" + version;
-        if (version.equals(VERIFIED.get(distro))) return;
+        if (VERIFIED.contains(key)) return;
         synchronized (INSTALL_LOCK) { // engines can be initialized in parallel: only one installation at a time
-            if (version.equals(VERIFIED.get(distro))) return;
+            if (VERIFIED.contains(key)) return;
             String failure = FAILED.get(key);
             if (failure != null) throw new RuntimeException(failure + " (right-click on WSLEngine > Check / Install WSL Environment to retry)");
             Core.userLog("WSL engine: checking the WSL distribution " + distro + "...");
             WSLInstallation.Status status = WSLInstallation.getStatus(distro);
             logger.debug("WSL distribution {}: {}", distro, status);
-            if (status.state == WSLInstallation.State.OK && version.equals(status.tensorflowVersion)) {
-                VERIFIED.put(distro, version);
+            if (status.isInstalled(version)) {
+                VERIFIED.add(key);
                 return;
             }
             switch (status.state) {
@@ -145,7 +135,7 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
                     Core.userLog("WSL engine: installing TensorFlow " + version + " in the WSL distribution " + distro + " (done once, about 6 GB downloaded, several minutes). Follow the installation in the installer window.");
                     break;
                 case OK:
-                    Core.userLog("WSL engine: TensorFlow " + status.tensorflowVersion + " is installed in " + distro + ": installing version " + version + ". Follow the installation in the installer window.");
+                    Core.userLog("WSL engine: installing TensorFlow " + version + " in the WSL distribution " + distro + (status.tensorflowVersions.isEmpty() ? "" : ", next to the installed version(s) " + String.join(", ", status.tensorflowVersions) + ", which are kept") + " (about 3 GB downloaded, several minutes). Follow the installation in the installer window.");
                     break;
                 case ERROR:
                 default:
@@ -170,11 +160,12 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
             Thread.currentThread().interrupt();
             throw new RuntimeException("WSL engine: interrupted while installing", e);
         }
-        VERIFIED.remove(distro);
+        String key = distro + "/" + version;
+        VERIFIED.remove(key);
         if (code == WSLInstallation.EXIT_REBOOT) throw new RuntimeException("WSL has been installed: restart Windows, then run the task again (the TensorFlow environment will then be installed)");
         WSLInstallation.Status status = WSLInstallation.getStatus(distro);
-        if (status.state == WSLInstallation.State.OK && version.equals(status.tensorflowVersion)) {
-            VERIFIED.put(distro, version);
+        if (status.isInstalled(version)) {
+            VERIFIED.add(key);
             Core.userLog("WSL engine: TensorFlow " + version + " is installed in " + distro);
         } else {
             throw new RuntimeException("WSL engine: the installation of TensorFlow " + version + " in " + distro + " did not complete (installer exit code " + code + ", status: " + status + ")");
@@ -185,7 +176,7 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
     public List<PluginAction> getActions() {
         Runnable check = () -> {
             try {
-                VERIFIED.remove(distribution.getValue().trim());
+                VERIFIED.remove(distribution.getValue().trim() + "/" + tensorflowVersion.getValue().trim());
                 FAILED.remove(distribution.getValue().trim() + "/" + tensorflowVersion.getValue().trim());
                 ensureInstallation(true);
                 Core.userLog("WSL engine: TensorFlow " + tensorflowVersion.getValue().trim() + " is installed in the WSL distribution " + distribution.getValue().trim());
@@ -196,28 +187,46 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
         };
         Runnable update = () -> {
             String distro = distribution.getValue().trim(), version = tensorflowVersion.getValue().trim();
-            Boolean ok = Core.userPrompt("Update the WSL distribution " + distro + " (Ubuntu and python packages, TensorFlow " + version + ")? The installer opens in a new window. Running WSL engines are stopped.");
+            Boolean ok = Core.userPrompt("Update the WSL distribution " + distro + " (Ubuntu packages) and re-install TensorFlow " + version + " (latest compatible packages)? The installer opens in a new window. Running WSL engines that use TensorFlow " + version + " are stopped.");
             if (ok == null || !ok) return;
             try {
                 close();
-                WSLPredictionServer.closeAll(distro); // the distribution must not be in use (engines restart at next use)
+                WSLPredictionServer.closeAll(distro, version); // the environment must not be in use (engines restart at next use)
                 runInstaller(distro, version, true, false);
             } catch (RuntimeException e) {
                 logger.error("WSL engine update", e);
                 Core.userLog(e.getMessage());
             }
         };
+        Runnable status = () -> {
+            String distro = distribution.getValue().trim(), version = tensorflowVersion.getValue().trim();
+            Core.userLog("WSL engine: reading the installation status of the WSL distribution " + distro + "...");
+            WSLInstallation.Status st = WSLInstallation.getStatus(distro);
+            switch (st.state) {
+                case OK:
+                    if (st.tensorflowVersions.isEmpty()) Core.userLog("WSL engine: the WSL distribution " + distro + " exists but no TensorFlow version is installed yet" + (st.previousLayout ? " with the current installer (a previous installation is replaced at next installation)" : "") + ": TensorFlow " + version + " will be installed automatically at next use");
+                    else {
+                        Core.userLog("WSL engine: TensorFlow versions installed in the WSL distribution " + distro + ":");
+                        for (String v : st.tensorflowVersions) Core.userLog("  - TensorFlow " + v + (v.equals(version) ? "  <- selected" : ""));
+                        if (!st.isInstalled(version)) Core.userLog("WSL engine: the selected version, TensorFlow " + version + ", is not installed: it will be installed automatically at next use (the other versions are kept)");
+                    }
+                    break;
+                case NOT_INSTALLED:
+                    Core.userLog("WSL engine: the WSL distribution " + distro + " is not installed: it will be installed automatically at next use, with TensorFlow " + version + " (or right-click > Check / Install WSL Environment)");
+                    break;
+                case NO_WSL:
+                    Core.userLog("WSL engine: WSL is not installed or not enabled on this computer: it is installed at next use (administrator rights and a restart of Windows are needed). " + (st.message != null ? st.message : ""));
+                    break;
+                default:
+                    Core.userLog("WSL engine: the status of the WSL distribution " + distro + " could not be read: " + st.message);
+            }
+            int running = WSLPredictionServer.runningCount();
+            if (running > 0) Core.userLog("WSL engine: running prediction servers: " + running);
+        };
         return Arrays.asList(
+                new PluginAction("Installation Status", "Shows, in the log, the TensorFlow versions installed in the WSL distribution of this engine (takes a few seconds, more if WSL is not started)", status),
                 new PluginAction("Check / Install WSL Environment", "Checks that the WSL distribution is installed with the required TensorFlow version, and installs it otherwise", check),
-                new PluginAction("Update WSL Environment", "Updates Ubuntu and python packages of the WSL distribution, and installs the required TensorFlow version", update));
-    }
-
-    static String[] toStringArray(Object jsonArray) {
-        if (jsonArray == null) return new String[0];
-        JSONArray a = (JSONArray) jsonArray;
-        String[] res = new String[a.size()];
-        for (int i = 0; i < res.length; ++i) res[i] = String.valueOf(a.get(i));
-        return res;
+                new PluginAction("Update WSL Environment", "Updates Ubuntu packages of the WSL distribution, and re-installs the selected TensorFlow version with the latest compatible packages (the other versions are not modified)", update));
     }
 
     @Override
@@ -228,168 +237,9 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
     @Override
     public synchronized Image[][][] process(ProgressCallback.SubProgress progress, double steps, Image[][]... inputNC) {
         init();
-        if (inputNC.length != inputNames.length) throw new IllegalArgumentException("Invalid number of inputs. Expected: " + inputNames.length + " provided: " + inputNC.length);
-        int nSamples = inputNC[0].length;
-        for (int i = 1; i < inputNC.length; ++i) {
-            if (inputNC[i].length != nSamples) throw new IllegalArgumentException("Input #" + i + " has #" + inputNC[i].length + " samples whereas input 0 has #" + nSamples + " samples");
-        }
-        int sizeZ = DLEngine.getSizeZ(inputNC);
-        switch (zAxis.getSelectedEnum()) {
-            case Z:
-            default:
-                break;
-            case CHANNEL:
-                for (int i = 0; i < inputNC.length; ++i) inputNC[i] = ResizeUtils.setZtoChannel(inputNC[i], channelIdx.getValue().intValue());
-                break;
-            case BATCH:
-                if (sizeZ > 1) {
-                    for (int i = 0; i < inputNC.length; ++i) inputNC[i] = ResizeUtils.setZtoBatch(inputNC[i]);
-                    nSamples = inputNC[0].length;
-                }
-                break;
-        }
-        Image[][][] res = predict(inputNC, nSamples, progress, steps);
-        switch (zAxis.getSelectedEnum()) {
-            case Z:
-            default:
-                break;
-            case CHANNEL:
-                for (int i = 0; i < res.length; ++i) {
-                    if (res[i][0].length > 1) res[i] = ResizeUtils.setChanneltoZ(res[i]);
-                }
-                break;
-            case BATCH:
-                if (sizeZ > 1) {
-                    for (int o = 0; o < res.length; ++o) res[o] = ResizeUtils.setBatchToZ(res[o], sizeZ);
-                }
-                break;
-        }
-        return res;
-    }
-
-    static class Job {
-        final int id, from, to;
-        final boolean[] flipXYZ;
-        final boolean lastOfBatch;
-        Job(int id, int from, int to, boolean[] flipXYZ, boolean lastOfBatch) {
-            this.id = id;
-            this.from = from;
-            this.to = to;
-            this.flipXYZ = flipXYZ;
-            this.lastOfBatch = lastOfBatch;
-        }
-    }
-
-    protected Image[][][] predict(Image[][][] inputNC, int nSamples, ProgressCallback.SubProgress progress, double steps) {
-        DType[] inputTypes = new DType[inputNC.length];
-        long bytesPerSample = 0;
-        for (int i = 0; i < inputNC.length; ++i) {
-            inputTypes[i] = ArrayCodec.inputType(inputNC[i]);
-            bytesPerSample += ArrayCodec.byteCountPerSample(inputNC[i], inputTypes[i]);
-        }
-        int batchSize = this.batchSize.getValue().intValue();
-        int increment = batchSize == 0 ? nSamples : (int) Math.max(1, Math.ceil(nSamples / Math.ceil((double) nSamples / batchSize)));
-        int maxBySize = (int) Math.max(1, MAX_REQUEST_BYTES / Math.max(1, bytesPerSample));
-        if (increment > maxBySize) increment = (int) Math.max(1, Math.ceil(nSamples / Math.ceil((double) nSamples / maxBySize)));
-        List<boolean[]> flips = getFlipVariants();
-        List<Job> jobs = new ArrayList<>();
-        for (int idx = 0; idx < nSamples; idx += increment) {
-            int idxMax = Math.min(idx + increment, nSamples);
-            for (int f = 0; f < flips.size(); ++f) jobs.add(new Job(++requestId, idx, idxMax, flips.get(f), f == flips.size() - 1));
-        }
-        String outType = halfPrecision.getSelected() ? DType.FLOAT16.name : DType.FLOAT32.name;
-        WSLPredictionServer server = this.server;
-        // requests are sent by another thread: the next batch is transferred while the current one is processed
-        AtomicReference<Throwable> sendError = new AtomicReference<>();
-        Thread sender = new Thread(() -> {
-            try {
-                for (Job job : jobs) {
-                    if (Thread.currentThread().isInterrupted()) return;
-                    List<ArraySpec> specs = new ArrayList<>(inputNC.length);
-                    List<byte[]> data = new ArrayList<>(inputNC.length);
-                    for (int i = 0; i < inputNC.length; ++i) {
-                        specs.add(new ArraySpec(inputNames[i], inputTypes[i], ArrayCodec.shape(inputNC[i], job.from, job.to)));
-                        data.add(ArrayCodec.encode(inputNC[i], job.from, job.to, inputTypes[i], job.flipXYZ));
-                    }
-                    JSONObject header = new JSONObject();
-                    header.put("cmd", "predict");
-                    header.put("id", job.id);
-                    header.put("out_dtype", outType);
-                    server.send(header, specs, data);
-                }
-            } catch (Throwable t) {
-                sendError.set(t);
-            }
-        }, "WSLEngine-sender");
-        sender.setDaemon(true);
-        sender.start();
-        Image[][][] res = new Image[outputNames.length][nSamples][];
-        long t0 = System.currentTimeMillis();
-        try {
-            for (Job job : jobs) {
-                WSLPredictionServer.Message m;
-                try {
-                    m = server.receive(processTimeout.getDoubleValue(), "predicting samples [" + job.from + "; " + job.to + ")");
-                } catch (RuntimeException e) {
-                    Throwable se = sendError.get();
-                    if (se != null) throw new RuntimeException("Error sending images to the WSL prediction server: " + se.getMessage(), se);
-                    throw e;
-                }
-                Object id = m.header.get("id");
-                if (id == null || ((Number) id).intValue() != job.id) throw new RuntimeException("Unexpected response from the WSL prediction server: id " + id + " instead of " + job.id);
-                if (m.data.size() != outputNames.length) throw new RuntimeException("WSL prediction server returned " + m.data.size() + " outputs instead of " + outputNames.length);
-                for (int o = 0; o < outputNames.length; ++o) {
-                    ArraySpec spec = m.specs.get(o);
-                    if (job.flipXYZ == null) {
-                        Image[][] imNC = ArrayCodec.decode(m.data.get(o), spec);
-                        if (imNC.length != job.to - job.from) throw new RuntimeException("output " + outputNames[o] + ": " + imNC.length + " samples instead of " + (job.to - job.from));
-                        for (int i = job.from; i < job.to; ++i) res[o][i] = imNC[i - job.from];
-                    } else {
-                        Image[][] target = new Image[job.to - job.from][];
-                        for (int i = job.from; i < job.to; ++i) target[i - job.from] = res[o][i];
-                        ArrayCodec.addTo(target, m.data.get(o), spec, job.flipXYZ);
-                    }
-                    m.data.set(o, null); // release memory
-                }
-                if (job.lastOfBatch) {
-                    if (flips.size() > 1) { // average of summed flipped predictions
-                        double norm = flips.size();
-                        for (int o = 0; o < res.length; ++o) {
-                            for (int i = job.from; i < job.to; ++i) {
-                                for (Image im : res[o][i]) ImageOperations.affineOpMulAdd(im, im, 1 / norm, 0);
-                            }
-                        }
-                    }
-                    if (progress != null) progress.increment(steps * (job.to - job.from) / nSamples);
-                }
-            }
-        } catch (RuntimeException e) {
-            sender.interrupt();
-            close(); // stops the server and unblocks the sender; it is restarted at next call
-            throw e;
-        }
-        try {
-            sender.join(10000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        logger.debug("WSL engine: {} samples predicted in {}ms ({} requests)", nSamples, System.currentTimeMillis() - t0, jobs.size());
-        return res;
-    }
-
-    /**
-     * @return null (no flip) followed by the flips to average, as in TF2Engine
-     */
-    List<boolean[]> getFlipVariants() {
-        boolean[] f = new boolean[flip.getChildCount()];
-        for (int i = 0; i < f.length; ++i) f[i] = flip.getChildAt(i).getValue().intValue() == 1;
-        List<boolean[]> res = new ArrayList<>();
-        res.add(null);
-        if (f.length > 0 && f[0]) res.add(new boolean[]{true, false, false});
-        if (f.length > 1 && f[1]) res.add(new boolean[]{false, true, false});
-        if (f.length > 1 && f[0] && f[1]) res.add(new boolean[]{true, true, false});
-        if (f.length > 2 && f[2]) res.add(new boolean[]{false, false, true});
-        return Collections.unmodifiableList(res);
+        return ServerPrediction.process(server, inputNames, outputNames, inputNC, zAxis.getSelectedEnum(), channelIdx.getValue().intValue(),
+                batchSize.getValue().intValue(), ServerPrediction.getFlipVariants(flip), halfPrecision.getSelected(),
+                processTimeout.getDoubleValue(), progress, steps, this::close); // on error the server is stopped; it is restarted at next call
     }
 
     @Override
@@ -450,7 +300,9 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
 
     @Override
     public String getHintText() {
-        return "Deep Learning engine for Windows: predictions run on the GPU with Tensorflow, in a dedicated WSL (Windows Subsystem for Linux) distribution. Does not require Docker. <br/>" +
-                "At first use, the WSL distribution is installed automatically (right-click on the engine to check, install or update it). Requires an NVIDIA GPU and a recent NVIDIA driver installed on Windows. See BACMMAN wiki, Installation page.";
+        return "Runs neural network predictions on the NVIDIA graphics processor (GPU) of a Windows computer, without Docker. Requires an NVIDIA GPU and a recent NVIDIA driver installed on Windows.<br/>" +
+                "Everything it needs is installed automatically the first time it is used: a small Linux system (WSL distribution) in which TensorFlow runs (about 6 GB downloaded, several minutes, done once). Several TensorFlow versions can be installed side by side.<br/>" +
+                "Right-click on the engine to see what is installed (Installation Status), to install or update it. See BACMMAN wiki, Installation page.<br/>" +
+                "Technical: TensorFlow runs in a python process inside WSL (Windows Subsystem for Linux), which receives the images directly in memory (no temporary files); the next batch is sent while the current one is processed.";
     }
 }

@@ -8,6 +8,7 @@ import bacmman.ui.PropertyUtils;
 import bacmman.utils.UnaryPair;
 import bacmman.utils.Utils;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.*;
 import com.github.dockerjava.api.exception.ConflictException;
 import com.github.dockerjava.api.exception.NotFoundException;
@@ -240,6 +241,12 @@ public class DockerGatewayImpl implements DockerGateway {
     @SafeVarargs
     @Override
     public final String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, List<UnaryPair<String>> environmentVariables, UnaryPair<String>... mountDirs) {
+        return createContainer(image, shmSizeGb, gpuIds, portBindingHostToContainer, false, environmentVariables, null, mountDirs);
+    }
+
+    @SafeVarargs
+    @Override
+    public final String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, boolean portsOnLoopback, List<UnaryPair<String>> environmentVariables, String[] command, UnaryPair<String>... mountDirs) {
         ensureEndpointExists();
         HostConfig hostConfig = HostConfig.newHostConfig()
                 .withAutoRemove(true)
@@ -262,7 +269,7 @@ public class DockerGatewayImpl implements DockerGateway {
             Ports portBindings = new Ports();
             for (UnaryPair<Integer> ports : portBindingHostToContainer) {
                 ExposedPort exposedPort = ExposedPort.tcp(ports.value);
-                portBindings.bind(exposedPort, Ports.Binding.bindPort(ports.key));
+                portBindings.bind(exposedPort, portsOnLoopback ? Ports.Binding.bindIpAndPort("127.0.0.1", ports.key) : Ports.Binding.bindPort(ports.key));
                 exposedPorts.add(exposedPort);
             }
             hostConfig = hostConfig.withPortBindings(portBindings);
@@ -277,6 +284,7 @@ public class DockerGatewayImpl implements DockerGateway {
         CreateContainerCmd cmd = dockerClient.createContainerCmd(image)
            .withHostConfig(hostConfig)
            .withTty(true);
+        if (command != null && command.length > 0) cmd = cmd.withCmd(command);
         if (!exposedPorts.isEmpty()) cmd = cmd.withExposedPorts(exposedPorts); // as docker run -p: a binding is only published if the port is exposed (not declared by all images)
         int defUID = -1;
         int defGID = -1;
@@ -324,6 +332,21 @@ public class DockerGatewayImpl implements DockerGateway {
         } finally {
             if (remove) stopContainer(containerId);
         }
+    }
+
+    @Override
+    public java.io.Closeable followContainerLogs(String containerId, Consumer<String> lines) {
+        return dockerClient.logContainerCmd(containerId).withStdOut(true).withStdErr(true).withFollowStream(true)
+                .exec(new ResultCallback.Adapter<Frame>() {
+                    @Override
+                    public void onNext(Frame frame) {
+                        try {
+                            lines.accept(new String(frame.getPayload(), java.nio.charset.StandardCharsets.UTF_8));
+                        } catch (RuntimeException e) {
+                            logger.debug("error handling container log", e);
+                        }
+                    }
+                });
     }
 
     public List<String> logContainer(String containerId, BiPredicate<List<String>, String> stopLogging, boolean stdOut, boolean stdErr) throws InterruptedException {
