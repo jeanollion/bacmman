@@ -913,7 +913,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         if (DockerGateway.hasShm()) {
             return Paths.get("/dev/shm");
         } else {
-            Path dataTemp = DiskBackedImageManagerProvider.getTempParent(Paths.get(workingDirPanel.getCurrentWorkingDirectory())).resolve("dockerData"); // local directory for temporary files if set
+            Path dataTemp = dockerGateway.getDataDirectory(Paths.get(workingDirPanel.getCurrentWorkingDirectory())); // local directory for temporary files if set
             if (!Files.exists(dataTemp)) {
                 try {
                     Files.createDirectories(dataTemp);

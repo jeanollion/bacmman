@@ -76,6 +76,7 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     DockerGateway dockerGateway;
     String containerID;
     Path dataDir;
+    DiskBackedImageManagerProvider.OwnedDirectory ownedDataDir;
     SocketPredictionServer server;
     Closeable containerLogs;
 
@@ -476,6 +477,10 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
             } catch (Exception e) {}
         }
         this.containerID = null;
+        if (ownedDataDir != null) {
+            ownedDataDir.close();
+            ownedDataDir = null;
+        }
         if (dataDir != null) {
             deleteSilently(dataDir.resolve(PredictionServer.SCRIPT_NAME));
             deleteSilently(dataDir);
@@ -559,19 +564,19 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     }
 
     protected Path getDataDirectory() throws IOException {
-        Path dir;
-        if (DockerGateway.hasShm()) {
-            dir = Paths.get("/dev/shm");
-        } else dir = getLocalDirectory();
-        dir = dir.resolve(UUID.get().toHexString());
-        Files.createDirectories(dir);
-        return dir;
+        if (ownedDataDir != null) ownedDataDir.close();
+        ownedDataDir = dockerGateway.createDataDirectory(getOutputImageDirectory()); // in use until closed: leftovers can be removed safely
+        return ownedDataDir.dir;
+    }
+
+    protected Path getOutputImageDirectory() {
+        Experiment xp = ParameterUtils.getExperiment(modelFile); // any parameter should be in Experiment tree
+        if (xp == null) throw new RuntimeException("No XP in parameter tree");
+        return Paths.get(xp.getOutputImageDirectory());
     }
 
     protected Path getLocalDirectory() {
-        Experiment xp = ParameterUtils.getExperiment(modelFile); // any parameter should be in Experiment tree
-        if (xp == null) throw new RuntimeException("No XP in parameter tree");
-        Path dataDir = DiskBackedImageManagerProvider.getDockerDataDirectory(Paths.get(xp.getOutputImageDirectory())); // in the local directory for temporary files if set
+        Path dataDir = dockerGateway.getDataDirectory(getOutputImageDirectory()); // in the local directory for temporary files if set
         if (!Files.exists(dataDir)) {
             try {
                 Files.createDirectories(dataDir);

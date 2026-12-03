@@ -491,6 +491,7 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 Core.clearDiskBackedImageManagers();
                 logger.debug("disk backed image manager cleared!");
                 String outputImageDir = db.getExperiment().getOutputImageDirectory();
+                if (outputImageDir != null && Core.getCore().getDockerGateway() != null) Core.getCore().getDockerGateway().removeEmptyDataDirectory(Paths.get(outputImageDir));
                 if (outputImageDir != null) DiskBackedImageManagerProvider.removeEmptyTempDirectories(Paths.get(outputImageDir), Arrays.asList(db.getExperiment().getPositionsAsString()));
             }
         }

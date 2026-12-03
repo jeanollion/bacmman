@@ -19,6 +19,19 @@ import java.util.stream.Stream;
 public interface DockerGateway {
     Logger logger = LoggerFactory.getLogger(DockerGateway.class);
     boolean dockerStarted();
+    /**
+     * @return directory where containers exchange data with bacmman when shared memory is not available (in the temporary directory of the dataset)
+     */
+    java.nio.file.Path getDataDirectory(java.nio.file.Path outputImageDir);
+    /**
+     * Creates a directory to exchange data with a container, in use until the returned object is closed: in shared memory if available, otherwise in {@link #getDataDirectory(java.nio.file.Path)}
+     */
+    bacmman.data_structure.DiskBackedImageManagerProvider.OwnedDirectory createDataDirectory(java.nio.file.Path outputImageDir) throws java.io.IOException;
+    /**
+     * Removes data directories left over (e.g. after a crash) in shared memory and in the data directory of the dataset. Directories in use (by any process) are kept.
+     */
+    void deleteDataLeftovers(java.nio.file.Path outputImageDir);
+    void removeEmptyDataDirectory(java.nio.file.Path outputImageDir);
     boolean isContainerRunning(String containerId);
     Stream<String[]> listImages();
     String buildImage(String tag, File dockerFile, Consumer<String> stdOut, Consumer<String> stdErr, BiConsumer<Integer, Integer> stepProgress);

@@ -9,7 +9,16 @@ import bacmman.utils.HashMapGetCreate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.Closeable;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.StandardOpenOption;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -138,23 +147,100 @@ public class DiskBackedImageManagerProvider {
             DiskBackedImageManager.clearDiskBackedImageFiles(getTempDirectory(outputImageDir.resolve(p), false));
             DiskBackedImageManager.clearDiskBackedImageFiles(getPreProcessingTempDirectory(outputImageDir, p, false));
         }
-        // leftovers of docker engine predictions: one sub-directory per engine instance
-        Path dockerData = getDockerDataDirectory(outputImageDir);
-        if (Files.isDirectory(dockerData)) {
-            try (Stream<Path> s = Files.list(dockerData)) {
-                s.filter(Files::isDirectory).forEach(DiskBackedImageManagerProvider::deleteRecursively);
-            } catch (IOException e) {
-                logger.debug("Error cleaning docker data directory: {}", dockerData, e);
-            }
-        }
         removeEmptyTempDirectories(outputImageDir, positions);
     }
 
+    static final String OWNER_LOCK_FILE = ".bacmman_owner.lock";
+    static final Set<Path> OWNED_DIRS = Collections.synchronizedSet(new HashSet<>());
+
     /**
-     * @return directory where docker engines exchange data with containers when shared memory is not available
+     * Directory in use by this process: a lock is held on a file inside the directory until {@link #close()}, so that {@link #deleteUnusedDirectories(Path, Predicate, Predicate)} never removes it, even when called from another process.
+     * The lock is released by the system if the process ends without closing.
      */
-    public static Path getDockerDataDirectory(Path outputImageDir) {
-        return getTempParent(outputImageDir).resolve("dockerData");
+    public static class OwnedDirectory implements Closeable {
+        public final Path dir;
+        final FileChannel channel;
+        final FileLock lock;
+        OwnedDirectory(Path dir) throws IOException {
+            this.dir = dir.toAbsolutePath().normalize();
+            OWNED_DIRS.add(this.dir);
+            Files.createDirectories(this.dir);
+            FileChannel ch = null;
+            FileLock l = null;
+            try {
+                ch = FileChannel.open(this.dir.resolve(OWNER_LOCK_FILE), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                l = ch.tryLock();
+            } catch (IOException | UnsupportedOperationException e) { // e.g. file system without lock support: the directory is then only protected by its age (see deleteUnusedDirectories)
+                logger.debug("Could not lock directory: {}", this.dir, e);
+                if (ch != null) try {ch.close();} catch (IOException ignored) {}
+                ch = null;
+                try {Files.deleteIfExists(this.dir.resolve(OWNER_LOCK_FILE));} catch (IOException ignored) {}
+            }
+            this.channel = ch;
+            this.lock = l;
+        }
+        @Override
+        public void close() {
+            if (lock != null) try {lock.release();} catch (IOException ignored) {}
+            if (channel != null) {
+                try {channel.close();} catch (IOException ignored) {}
+                try {Files.deleteIfExists(dir.resolve(OWNER_LOCK_FILE));} catch (IOException ignored) {}
+            }
+            OWNED_DIRS.remove(dir);
+        }
+    }
+
+    /**
+     * Creates a uniquely named directory in {@param parent}, in use by this process until the returned object is closed
+     * @param prefix prefix of the directory name, allowing to identify directories created by a given component (see {@link #deleteUnusedDirectories(Path, Predicate, Predicate)})
+     */
+    public static OwnedDirectory createOwnedDirectory(Path parent, String prefix) throws IOException {
+        return new OwnedDirectory(parent.resolve(prefix + bacmman.data_structure.dao.UUID.get().toHexString()));
+    }
+
+    /**
+     * Removes leftover directories (e.g. after a crash) among the sub-directories of {@param parent}. Directories in use by a running process (see {@link OwnedDirectory}) are never removed.
+     * @param candidate sub-directories to consider (e.g. selection by name prefix)
+     * @param isLeftoverIfNoLock decides for directories without lock file (e.g. lock not supported by the file system, or created by a previous version): removed only if it returns true
+     */
+    public static void deleteUnusedDirectories(Path parent, Predicate<Path> candidate, Predicate<Path> isLeftoverIfNoLock) {
+        if (parent == null || !Files.isDirectory(parent)) return;
+        try (Stream<Path> s = Files.list(parent)) {
+            s.filter(Files::isDirectory).filter(candidate).forEach(dir -> {
+                if (OWNED_DIRS.contains(dir.toAbsolutePath().normalize())) return; // in use by this process
+                if (Files.exists(dir.resolve(OWNER_LOCK_FILE))) {
+                    if (isLocked(dir)) return;
+                } else if (!isLeftoverIfNoLock.test(dir)) return;
+                logger.debug("removing leftover directory: {}", dir);
+                deleteRecursively(dir);
+            });
+        } catch (IOException | SecurityException e) {
+            logger.debug("Error removing leftover directories in: {}", parent, e);
+        }
+    }
+
+    private static boolean isLocked(Path dir) { // directories locked by this process must be excluded beforehand: closing a channel may release all locks held by the process on the file
+        try (FileChannel ch = FileChannel.open(dir.resolve(OWNER_LOCK_FILE), StandardOpenOption.WRITE)) {
+            FileLock l = ch.tryLock();
+            if (l == null) return true; // locked by another process
+            l.release();
+            return false;
+        } catch (OverlappingFileLockException e) { // locked by this process
+            return true;
+        } catch (IOException | UnsupportedOperationException e) {
+            return true; // cannot check: keep
+        }
+    }
+
+    /**
+     * @return time in ms since last modification of {@param path}, 0 if it cannot be read
+     */
+    public static long getTimeSinceModification(Path path) {
+        try {
+            return System.currentTimeMillis() - Files.getLastModifiedTime(path).toMillis();
+        } catch (IOException e) {
+            return 0;
+        }
     }
 
     /**
@@ -171,7 +257,6 @@ public class DiskBackedImageManagerProvider {
         }
         Path parent = getTempParent(outputImageDir);
         deleteIfEmpty(parent.resolve("tmp"));
-        deleteIfEmpty(parent.resolve("dockerData"));
         if (local) deleteIfEmpty(parent); // sub-directory of the local temp directory specific to the dataset
     }
 
@@ -179,7 +264,7 @@ public class DiskBackedImageManagerProvider {
         return getTempParent(outputImageDir).resolve("tmp").resolve("preprocessing_" + position);
     }
 
-    private static void deleteIfEmpty(Path dir) {
+    public static void deleteIfEmpty(Path dir) {
         if (!Files.isDirectory(dir)) return;
         try (Stream<Path> s = Files.list(dir)) {
             if (s.findAny().isPresent()) return;

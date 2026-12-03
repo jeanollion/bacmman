@@ -1716,6 +1716,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             logger.debug("Config file could be locked");
             setMessage("Dataset: "+db.getDBName()+" open");
             String outputImageDir = db.getExperiment().getOutputImageDirectory();
+            if (outputImageDir != null && Core.getCore().getDockerGateway() != null) Core.getCore().getDockerGateway().deleteDataLeftovers(Paths.get(outputImageDir));
             if (outputImageDir != null) DiskBackedImageManagerProvider.clearTempFiles(Paths.get(outputImageDir), Arrays.asList(db.getExperiment().getPositionsAsString())); // leftover temporary files (e.g. after a crash)
         }
         if (safeMode.getSelected()) db.setSafeMode(true);
