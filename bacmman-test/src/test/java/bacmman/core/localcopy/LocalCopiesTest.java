@@ -448,6 +448,8 @@ public class LocalCopiesTest {
     @Test
     public void forceRelease() throws Exception {
         LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        long t = System.currentTimeMillis() + 10000;
+        touch(copy.local.resolve("Output/Selections/fromCopy.json"), "c", t); // not sent yet
         System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-B");
         try {
             LocalCopies.create(original, new Options(), null, null);
@@ -456,17 +458,58 @@ public class LocalCopiesTest {
             assertTrue(e.getMessage(), e.getMessage().contains("in use") || e.getMessage().contains("already exists"));
         }
         LocalCopies.forceRelease(original);
+        // modified on computer B meanwhile
+        touch(original.resolve("Output/Selections/fromB.json"), "b", t);
+        touch(original.resolve("Output/xy01/objectbox/data.mdb"), "db-B", t);
         System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-A");
-        assertEquals("the local copy is no longer marked in the original", State.ORPHAN, LocalCopies.getStatus(original).state);
+        // released: the exclusive copy becomes shared, its changes are merged
+        LocalCopies.Status s = LocalCopies.getStatus(original);
+        assertEquals(State.HERE, s.state);
+        assertTrue("released exclusive copy becomes shared", s.copy.isShared());
+        assertTrue(LocalCopies.readLocalCopy(copy.local).isShared());
+        LocalCopies.send(s.copy, false, null, null);
+        assertEquals("unsent changes of the copy are sent", "c", read(original.resolve("Output/Selections/fromCopy.json")));
+        assertEquals("changes made on B are kept", "b", read(original.resolve("Output/Selections/fromB.json")));
+        assertEquals("db-B", read(original.resolve("Output/xy01/objectbox/data.mdb")));
+        LocalCopies.update(s.copy, false, null, null);
+        assertEquals("db-B", read(copy.local.resolve("Output/xy01/objectbox/data.mdb")));
+        LocalCopies.discard(s.copy);
+        assertFalse(Files.exists(copy.local));
+        assertEquals(State.NONE, LocalCopies.getStatus(original).state);
+    }
+
+    @Test
+    public void releasedThenHeldByAnotherComputer() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        write(copy.local.resolve("Output/Selections/fromCopy.json"), "c");
+        System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-B");
+        LocalCopies.forceRelease(original);
+        workingDir = root.resolve("localWorkingDirB");
+        System.setProperty("bacmman." + LocalCopies.LOCAL_WORKING_DIRECTORY, workingDir.toString());
+        LocalCopy copyB = LocalCopies.create(original, new Options(), null, null); // exclusive on B
+        // back on A
+        System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-A");
+        System.setProperty("bacmman." + LocalCopies.LOCAL_WORKING_DIRECTORY, root.resolve("localWorkingDir").toString());
+        LocalCopies.Status s = LocalCopies.getStatus(original);
+        assertEquals(State.HERE, s.state);
+        assertTrue(s.copy.isShared());
+        assertNotNull(s.mark);
         try {
-            LocalCopies.send(copy, false, null, null);
-            fail("orphan local copy cannot be sent");
+            LocalCopies.send(s.copy, false, null, null);
+            fail("held by B");
+        } catch (IOException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("exclusive"));
+        }
+        LocalCopies.update(s.copy, false, null, null); // retrieving is allowed
+        // discarding or switching the copy of A never removes the mark of B
+        try {
+            LocalCopies.setShared(s.copy, false);
+            fail("held by B");
         } catch (IOException e) {
             // expected
         }
-        LocalCopies.discard(copy);
-        assertFalse(Files.exists(copy.local));
-        assertEquals(State.NONE, LocalCopies.getStatus(original).state);
+        LocalCopies.discard(s.copy);
+        assertEquals("computer-B", LocalCopies.readMark(original).computerId);
     }
 
     static void touch(Path p, String content, long mtime) throws IOException {
@@ -585,5 +628,96 @@ public class LocalCopiesTest {
         for (Path p : new Path[]{original.resolve("config.json.lock"), copy.local.resolve("config.json.lock"), original.resolve("Output/xy01/.lock"), copy.local.resolve("Output/xy01/.lock")}) {
             assertFalse("lock released and deleted: " + p, Files.exists(p));
         }
+    }
+
+    @Test
+    public void userSettingsNotModified() throws Exception {
+        String before = bacmman.ui.PropertyUtils.get(LocalCopies.LOCAL_WORKING_DIRECTORY);
+        LocalCopies.create(original, new Options(), null, null);
+        LocalCopies.moveLocalCopies(root.resolve("anotherWorkingDir"), null, null);
+        assertEquals(root.resolve("anotherWorkingDir"), LocalCopies.getLocalWorkingDirectory());
+        assertEquals("settings of the user not modified by tests", before, bacmman.ui.PropertyUtils.get(LocalCopies.LOCAL_WORKING_DIRECTORY));
+    }
+
+    @Test
+    public void markedCopyFoundOutsideLocalWorkingDirectory() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        System.setProperty("bacmman." + LocalCopies.LOCAL_WORKING_DIRECTORY, root.resolve("otherDir").toString()); // e.g. local working directory changed without moving the copies
+        LocalCopies.Status s = LocalCopies.getStatus(original);
+        assertEquals("the local copy designated by the mark of this computer is found", State.HERE, s.state);
+        assertEquals(copy.local, s.copy.local);
+        write(copy.local.resolve("Output/Selections/s.json"), "s");
+        LocalCopies.send(s.copy, false, null, null);
+        assertEquals("s", read(original.resolve("Output/Selections/s.json")));
+        // another computer: in use elsewhere
+        System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-B");
+        assertEquals(State.ELSEWHERE, LocalCopies.getStatus(original).state);
+    }
+
+    @Test
+    public void switchMode() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        assertNotNull(LocalCopies.readMark(original));
+        LocalCopies.setShared(copy, true);
+        assertNull("shared: mark removed", LocalCopies.readMark(original));
+        assertTrue(LocalCopies.readLocalCopy(copy.local).isShared());
+        assertEquals(State.HERE, LocalCopies.getStatus(original).state);
+        // original modified meanwhile: must be retrieved before becoming exclusive
+        long t = System.currentTimeMillis() + 10000;
+        touch(original.resolve("Output/Selections/o.json"), "o", t);
+        try {
+            LocalCopies.setShared(copy, false);
+            fail("changes of the original not retrieved");
+        } catch (IOException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("Update from Original"));
+        }
+        assertNull(LocalCopies.readMark(original));
+        assertTrue(copy.isShared());
+        LocalCopies.update(copy, false, null, null);
+        LocalCopies.setShared(copy, false);
+        assertNotNull("exclusive: original marked", LocalCopies.readMark(original));
+        assertFalse(LocalCopies.readLocalCopy(copy.local).isShared());
+        assertEquals(State.HERE, LocalCopies.getStatus(original).state);
+        // held by another exclusive copy: cannot become exclusive
+        LocalCopies.setShared(copy, true);
+        LocalCopies.writeMark(original, new LocalCopies.Mark("computer-B", "B", "user", "/b", 1));
+        try {
+            LocalCopies.setShared(copy, false);
+            fail("held by another computer");
+        } catch (IOException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("already held"));
+        }
+    }
+
+    @Test
+    public void computerIdInLocalWorkingDirectory() throws Exception {
+        System.clearProperty("bacmman." + LocalCopies.COMPUTER_ID); // identifier stored in the local working directory
+        String before = bacmman.ui.PropertyUtils.get(LocalCopies.COMPUTER_ID);
+        String id = LocalCopies.getComputerId();
+        assertEquals("stored in the local working directory", id, read(workingDir.resolve(LocalCopies.COMPUTER_ID_FILE)).trim());
+        assertEquals(id, LocalCopies.getComputerId());
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        assertEquals(id, LocalCopies.readMark(original).computerId);
+        // moved to an empty local working directory: the identifier follows
+        Path wd2 = root.resolve("wd2");
+        LocalCopies.moveLocalCopies(wd2, null, null);
+        assertEquals(id, read(wd2.resolve(LocalCopies.COMPUTER_ID_FILE)).trim());
+        assertEquals(id, LocalCopies.getComputerId());
+        LocalCopies.Status s = LocalCopies.getStatus(original);
+        assertEquals(State.HERE, s.state);
+        assertFalse(s.copy.isShared());
+        // moved to a local working directory with its own identifier: the local copy and the mark take it
+        Path wd3 = root.resolve("wd3");
+        write(wd3.resolve(LocalCopies.COMPUTER_ID_FILE), "id-of-wd3");
+        LocalCopies.moveLocalCopies(wd3, null, null);
+        assertEquals("id-of-wd3", LocalCopies.getComputerId());
+        assertEquals("id-of-wd3", LocalCopies.readMark(original).computerId);
+        s = LocalCopies.getStatus(original);
+        assertEquals(State.HERE, s.state);
+        assertFalse("still exclusive", s.copy.isShared());
+        write(s.copy.local.resolve("Output/Selections/s.json"), "s");
+        LocalCopies.send(s.copy, false, null, null);
+        assertEquals("s", read(original.resolve("Output/Selections/s.json")));
+        assertEquals("settings of the user not modified", before, bacmman.ui.PropertyUtils.get(LocalCopies.COMPUTER_ID));
     }
 }

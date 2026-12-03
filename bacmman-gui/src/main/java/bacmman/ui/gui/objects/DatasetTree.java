@@ -270,8 +270,6 @@ public class DatasetTree {
                         + "<br/>Last update from original: " + LocalCopies.formatDate(s.copy.lastUpdated);
             case ELSEWHERE:
                 return "<b>In use</b>: " + s.mark.describe() + "<br/>The dataset is opened in read-only mode";
-            case ORPHAN:
-                return "<b>Released local copy</b>: a local copy exists on this computer (" + s.copy.local + ") but the original is no longer marked as in use by it (released from another computer). It can be discarded";
             default:
                 return null;
         }
@@ -279,43 +277,54 @@ public class DatasetTree {
 
     static Icon getLocalCopyIcon(DatasetTreeNode n) {
         if (n.isFolder) return null;
-        if (n.getLocalCopyWithoutOriginal() != null) return LOCAL_COPY_ICON;
+        if (n.getLocalCopyWithoutOriginal() != null) return n.getLocalCopyWithoutOriginal().isShared() ? SHARED_COPY_ICON : LOCAL_COPY_ICON;
         LocalCopies.Status s = getLocalCopyStatus(n);
         if (s == null) return null;
         switch (s.state) {
-            case HERE: return LOCAL_COPY_ICON;
+            case HERE: return s.copy.isShared() ? SHARED_COPY_ICON : LOCAL_COPY_ICON;
             case ELSEWHERE: return PADLOCK_ICON;
-            case ORPHAN: return ORPHAN_ICON;
             default: return null;
         }
     }
 
-    static final Icon LOCAL_COPY_ICON = new StatusIcon(new java.awt.Color(46, 139, 87), false), ORPHAN_ICON = new StatusIcon(new java.awt.Color(230, 140, 20), false), PADLOCK_ICON = new StatusIcon(new java.awt.Color(120, 120, 120), true);
+    // local copies: "copy" symbol (two sheets). shared: blue. exclusive: purple. in use elsewhere: grey padlock
+    static final Icon SHARED_COPY_ICON = new StatusIcon(new java.awt.Color(30, 120, 230), StatusIcon.Kind.COPY);
+    static final Icon LOCAL_COPY_ICON = new StatusIcon(new java.awt.Color(140, 50, 170), StatusIcon.Kind.COPY),
+            PADLOCK_ICON = new StatusIcon(new java.awt.Color(110, 110, 110), StatusIcon.Kind.PADLOCK);
 
     /**
-     * Laptop (local copy) or padlock (in use elsewhere)
+     * Copy symbol (local copy) or padlock (in use elsewhere)
      */
     static class StatusIcon implements Icon {
+        enum Kind {COPY, PADLOCK}
         final java.awt.Color color;
-        final boolean padlock;
-        StatusIcon(java.awt.Color color, boolean padlock) {
+        final Kind kind;
+        StatusIcon(java.awt.Color color, Kind kind) {
             this.color = color;
-            this.padlock = padlock;
+            this.kind = kind;
         }
         @Override
         public void paintIcon(java.awt.Component c, java.awt.Graphics g, int x, int y) {
             java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
             g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setColor(color);
-            if (padlock) {
-                g2.setStroke(new java.awt.BasicStroke(1.6f));
-                g2.drawArc(x + 4, y + 1, 7, 8, 0, 180);
-                g2.drawLine(x + 4, y + 5, x + 4, y + 7);
-                g2.drawLine(x + 11, y + 5, x + 11, y + 7);
-                g2.fillRoundRect(x + 2, y + 7, 11, 8, 2, 2);
-            } else {
-                g2.fillRoundRect(x + 3, y + 3, 10, 7, 2, 2); // screen
-                g2.fillRect(x + 1, y + 11, 14, 2); // keyboard
+            g2.setStroke(new java.awt.BasicStroke(1.5f));
+            switch (kind) {
+                case PADLOCK:
+                    g2.drawArc(x + 4, y + 1, 7, 8, 0, 180);
+                    g2.drawLine(x + 4, y + 5, x + 4, y + 7);
+                    g2.drawLine(x + 11, y + 5, x + 11, y + 7);
+                    g2.fillRoundRect(x + 2, y + 7, 11, 8, 2, 2);
+                    break;
+                default: // back sheet then front sheet, shifted down-right
+                    g2.drawRoundRect(x + 1, y + 1, 8, 10, 2, 2);
+                    java.awt.Color bg = c != null && c.getBackground() != null ? c.getBackground() : java.awt.Color.WHITE;
+                    g2.setColor(bg); // hides the back sheet behind the front one
+                    g2.fillRoundRect(x + 6, y + 5, 9, 11, 2, 2);
+                    g2.setColor(color);
+                    g2.drawRoundRect(x + 6, y + 5, 8, 10, 2, 2);
+                    g2.drawLine(x + 8, y + 9, x + 12, y + 9); // lines of text
+                    g2.drawLine(x + 8, y + 12, x + 12, y + 12);
             }
             g2.dispose();
         }

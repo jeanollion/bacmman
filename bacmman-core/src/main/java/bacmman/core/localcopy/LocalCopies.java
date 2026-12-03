@@ -83,22 +83,78 @@ public class LocalCopies {
     }
 
     public static void setLocalWorkingDirectory(String dir) {
+        if (System.getProperty("bacmman." + LOCAL_WORKING_DIRECTORY) != null) { // overridden (e.g. tests): the settings of the user are not modified
+            if (dir == null || dir.isEmpty()) System.clearProperty("bacmman." + LOCAL_WORKING_DIRECTORY);
+            else System.setProperty("bacmman." + LOCAL_WORKING_DIRECTORY, dir);
+            return;
+        }
         if (dir == null || dir.isEmpty()) PropertyUtils.remove(LOCAL_WORKING_DIRECTORY);
         else PropertyUtils.set(LOCAL_WORKING_DIRECTORY, dir);
     }
 
+    public static final String COMPUTER_ID_FILE = ".bacmman_computer_id";
+    static final Map<Path, String> COMPUTER_IDS = new HashMap<>(); // local working directory -> identifier
+
     /**
-     * @return identifier of this computer, generated once and kept in the settings (host names may be shared by several computers)
+     * @return identifier of this computer: stored in the local working directory (a local disk), so that it identifies the machine where the local copies are, even if the settings are shared by several computers (e.g. home folder on a network drive).
+     * Host names are not used: they can be shared by several computers
      */
     public static synchronized String getComputerId() {
         String sys = System.getProperty("bacmman." + COMPUTER_ID); // e.g. tests: simulates another computer
         if (sys != null) return sys;
-        String id = PropertyUtils.get(COMPUTER_ID);
-        if (id == null || id.isEmpty()) {
-            id = java.util.UUID.randomUUID().toString();
-            PropertyUtils.set(COMPUTER_ID, id);
+        return getComputerId(getLocalWorkingDirectory());
+    }
+
+    /**
+     * @return identifier stored in the local working directory {@param wd}, created if necessary: a new identifier, or for a local working directory that already contains local copies, the identifier of the settings (previous versions)
+     */
+    static synchronized String getComputerId(Path wd) {
+        wd = norm(wd);
+        String id = COMPUTER_IDS.get(wd);
+        if (id != null) return id;
+        Path f = wd.resolve(COMPUTER_ID_FILE);
+        id = readComputerId(f);
+        if (id == null) {
+            String previous = PropertyUtils.get(COMPUTER_ID);
+            id = previous != null && !previous.isEmpty() && !readRegistry(wd.resolve(REGISTRY_FILE)).isEmpty() ? previous : java.util.UUID.randomUUID().toString();
+            try {
+                Files.createDirectories(wd);
+                Files.write(f, id.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            } catch (FileAlreadyExistsException e) { // created concurrently
+                String other = readComputerId(f);
+                if (other != null) id = other;
+            } catch (IOException e) {
+                logger.error("Could not store the identifier of this computer in the local working directory: {}", wd, e);
+            }
         }
+        COMPUTER_IDS.put(wd, id);
         return id;
+    }
+
+    static String readComputerId(Path f) {
+        try {
+            if (!Files.exists(f)) return null;
+            String id = new String(Files.readAllBytes(f), StandardCharsets.UTF_8).trim();
+            return id.isEmpty() ? null : id;
+        } catch (IOException e) {
+            logger.error("Could not read the identifier of this computer: {}", f, e);
+            return null;
+        }
+    }
+
+    /**
+     * Sets the identifier of the local working directory {@param wd} if it has none
+     */
+    static synchronized void setComputerIdIfAbsent(Path wd, String id) throws IOException {
+        Path f = norm(wd).resolve(COMPUTER_ID_FILE);
+        if (Files.exists(f)) return;
+        Files.createDirectories(f.getParent());
+        try {
+            Files.write(f, id.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        } catch (FileAlreadyExistsException e) {
+            return;
+        }
+        COMPUTER_IDS.remove(norm(wd));
     }
 
     public static String getComputerName() {
@@ -184,7 +240,7 @@ public class LocalCopies {
     }
 
     /**
-     * Removes the mark of the original: the dataset is no longer considered in use by a local copy
+     * Removes the mark of the original: the dataset is no longer considered in use by a local copy. The exclusive local copy that held it becomes a shared local copy (see {@link #checkReleased(LocalCopy, Mark)})
      */
     public static void forceRelease(Path originalDir) throws IOException {
         Files.deleteIfExists(originalDir.resolve(MARK_FILE));
@@ -214,6 +270,7 @@ public class LocalCopies {
         public final Path original, local;
         public final Options options;
         public long created, lastSent, lastUpdated;
+        String computerId; // computer that holds the local copy (null: created by a previous version, considered as this computer)
         final Map<String, String> inputFolders = new LinkedHashMap<>(); // external input image folder (original location) -> copy in the local copy
         final Set<String> localPreProcessed = new TreeSet<>(); // pre-processed images not copied: positions pre-processed in the local copy (their images are stored locally and synchronized)
         String originalImageDirectory; // output folder of pre-processed images of the original (recorded at each synchronization)
@@ -232,6 +289,12 @@ public class LocalCopies {
         public Path getManifestFile() {
             return local.resolve(DatasetSync.MANIFEST_FILE);
         }
+        /**
+         * @return true if the local copy belongs to this computer (a local working directory may be visible from several computers, e.g. on a network drive)
+         */
+        public boolean isThisComputer() {
+            return computerId == null || computerId.equals(getComputerId());
+        }
         public boolean isShared() {
             return options.shared;
         }
@@ -249,6 +312,7 @@ public class LocalCopies {
             o.put("copyPreProcessedImages", options.copyPreProcessedImages);
             o.put("shared", options.shared);
             o.put("created", created);
+            if (computerId != null) o.put("computerId", computerId);
             o.put("lastSent", lastSent);
             o.put("lastUpdated", lastUpdated);
             o.put("inputFolders", new JSONObject(inputFolders));
@@ -275,6 +339,7 @@ public class LocalCopies {
             LocalCopy res = new LocalCopy(Paths.get((String) o.get("original")), Paths.get((String) o.get("local")),
                     new Options(Boolean.TRUE.equals(o.get("copyInputImages")), !Boolean.FALSE.equals(o.get("copyPreProcessedImages")), Boolean.TRUE.equals(o.get("shared"))));
             res.created = getLong(o, "created");
+            res.computerId = (String) o.get("computerId");
             res.lastSent = getLong(o, "lastSent");
             res.lastUpdated = getLong(o, "lastUpdated");
             if (o.get("inputFolders") instanceof Map) ((Map<?, ?>) o.get("inputFolders")).forEach((k, v) -> res.inputFolders.put((String) k, (String) v));
@@ -411,8 +476,7 @@ public class LocalCopies {
     public enum State {
         NONE, // no local copy
         HERE, // local copy on this computer (shared local copy: the mark, if any, is the one of an exclusive local copy of another computer)
-        ELSEWHERE, // in use by a local copy on another computer (or by another local copy of this computer)
-        ORPHAN // local copy on this computer, but the original is no longer marked for it (released from another computer)
+        ELSEWHERE // in use by a local copy on another computer (or by another local copy of this computer)
     }
 
     public static class Status {
@@ -429,14 +493,79 @@ public class LocalCopies {
     public static Status getStatus(Path originalDir) {
         Mark mark = readMark(originalDir);
         LocalCopy copy = getLocalCopy(originalDir);
+        if (copy != null && !copy.isThisComputer()) copy = null; // registry visible from several computers
+        if (copy == null) copy = getMarkedLocalCopy(originalDir, mark);
+        if (copy != null) checkReleased(copy, mark);
         return getStatus(mark, copy);
+    }
+
+    /**
+     * @return true if {@param copy} is exclusive and the original is marked for it (by this computer, at its location)
+     */
+    static boolean isMarkedFor(LocalCopy copy, Mark mark) {
+        return mark != null && mark.isThisComputer() && mark.localDir != null && (norm(Paths.get(mark.localDir)).equals(copy.local) || isMoved(mark));
+    }
+
+    /**
+     * An exclusive local copy whose original is no longer marked for it (released from another computer with Force Release, possibly held since by another exclusive local copy) becomes a shared local copy:
+     * the original may have been modified elsewhere, its changes are merged at synchronization. Nothing is done if the original is not available
+     * @return true if the local copy was converted
+     */
+    static boolean checkReleased(LocalCopy copy, Mark mark) {
+        if (copy.isShared() || !copy.isThisComputer() || !copy.isOriginalAvailable() || isMarkedFor(copy, mark)) return false;
+        copy.options.shared = true;
+        try {
+            copy.save();
+        } catch (IOException e) {
+            logger.error("Could not save local copy: {}", copy.local, e);
+        }
+        logger.warn("Local copy of {} ({}) was released from another computer: it is now a shared local copy. Changes of both sides are merged at synchronization{}", copy.getName(), copy.local,
+                mark == null ? "" : ". The original is held by an exclusive local copy (" + mark.describe() + "): changes cannot be sent until it is returned");
+        return true;
+    }
+
+    /**
+     * @return the local copy of this computer designated by the mark of the original, if it exists, even if it is not registered in the current local working directory (e.g. the local working directory was changed). null otherwise
+     */
+    static LocalCopy getMarkedLocalCopy(Path originalDir, Mark mark) {
+        if (mark == null || !mark.isThisComputer() || mark.localDir == null) return null;
+        LocalCopy c = readLocalCopy(Paths.get(mark.localDir));
+        if (c == null || !c.original.equals(norm(originalDir))) return null;
+        logger.info("Local copy of {} found at {}: not registered in the local working directory {}", originalDir, c.local, getLocalWorkingDirectory());
+        return c;
+    }
+
+    /**
+     * Switches the local copy between shared and exclusive modes (see {@link Options#shared}).
+     * Exclusive -> shared: the mark of the original is removed. Shared -> exclusive: the original is marked; refused if it is held by another local copy, or if it has changes that were not retrieved (they would be conflicts when sending)
+     */
+    public static synchronized void setShared(LocalCopy copy, boolean shared) throws IOException {
+        if (copy.isShared() == shared) return;
+        if (!copy.isOriginalAvailable()) throw new IOException("The original is not available: " + copy.original);
+        Mark m = readMark(copy.original);
+        if (shared) {
+            if (checkReleased(copy, m)) return; // released from another computer: already shared
+            if (isMarkedFor(copy, m)) forceRelease(copy.original);
+        } else {
+            if (m != null) throw new IOException("The original is already held by an exclusive local copy: " + m.describe());
+            if (!getChanges(copy, true).isEmpty()) throw new IOException("The original has changes that are not in the local copy: use Update from Original first");
+            writeMark(copy.original, new Mark(getComputerId(), getComputerName(), getUserName(), copy.local.toString(), System.currentTimeMillis()));
+        }
+        copy.options.shared = shared;
+        try {
+            copy.save();
+        } catch (IOException | RuntimeException e) { // restores the mark
+            copy.options.shared = !shared;
+            if (shared && isMarkedFor(copy, m)) replaceMark(copy.original, m);
+            else if (!shared) forceRelease(copy.original);
+            throw e;
+        }
     }
 
     static Status getStatus(Mark mark, LocalCopy copy) {
         if (copy != null && copy.isShared()) return new Status(State.HERE, mark, copy);
-        if (copy != null && mark != null && mark.isThisComputer() && mark.localDir != null && (norm(Paths.get(mark.localDir)).equals(copy.local) || isMoved(mark))) return new Status(State.HERE, mark, copy);
-        if (mark != null) return new Status(State.ELSEWHERE, mark, copy);
-        if (copy != null) return new Status(State.ORPHAN, null, copy);
+        if (copy != null) return new Status(State.HERE, mark, copy); // exclusive: marked for it (otherwise converted to shared, see checkReleased), or original not available
+        if (mark != null) return new Status(State.ELSEWHERE, mark, null);
         return new Status(State.NONE, null, null);
     }
 
@@ -550,6 +679,12 @@ public class LocalCopies {
         if (oldWD.equals(newWD)) return errors;
         if (newWD.startsWith(oldWD) || oldWD.startsWith(newWD)) throw new IOException("The new local working directory must not contain the current one or be inside it");
         Files.createDirectories(newWD);
+        String oldId = getComputerId(), newId;
+        if (System.getProperty("bacmman." + COMPUTER_ID) != null) newId = oldId; // tests
+        else {
+            setComputerIdIfAbsent(newWD, oldId); // the identifier follows the local copies
+            newId = getComputerId(newWD); // differs if the new local working directory already has an identifier
+        }
         List<String[]> oldEntries = readRegistry(oldWD.resolve(REGISTRY_FILE));
         List<String[]> newEntries = readRegistry(newWD.resolve(REGISTRY_FILE));
         List<String[]> remaining = new ArrayList<>(oldEntries);
@@ -562,7 +697,7 @@ public class LocalCopies {
                 }
                 DatasetSync.checkCancel(cancel);
                 try {
-                    LocalCopy moved = move(c, getLocalDir(c.original, newWD), oldWD, pd, cancel);
+                    LocalCopy moved = move(c, getLocalDir(c.original, newWD), oldWD, oldId, newId, pd, cancel);
                     newEntries.removeIf(n -> norm(Paths.get(n[0])).equals(moved.original));
                     newEntries.add(new String[]{moved.original.toString(), moved.local.toString()});
                     remaining.remove(e);
@@ -582,7 +717,10 @@ public class LocalCopies {
     /**
      * Moves a local copy to {@param newLocal}: on the same disk the folder is renamed, otherwise it is copied then deleted. Paths of the configuration and of the description of the local copy are updated, as well as the mark of the original if it is available (otherwise at the next synchronization)
      */
-    static LocalCopy move(LocalCopy c, Path newLocal, Path oldWD, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
+    /**
+     * @param oldId identifier of this computer in the current local working directory, {@param newId} in the new one (see {@link #getComputerId(Path)}): the local copy and the mark of its original are updated
+     */
+    static LocalCopy move(LocalCopy c, Path newLocal, Path oldWD, String oldId, String newId, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
         Path oldLocal = c.local;
         newLocal = norm(newLocal);
         if (Files.exists(newLocal)) {
@@ -626,6 +764,7 @@ public class LocalCopies {
         };
         LocalCopy res = new LocalCopy(c.original, newLocal, c.options);
         res.created = c.created;
+        res.computerId = newId;
         res.lastSent = c.lastSent;
         res.lastUpdated = c.lastUpdated;
         res.originalImageDirectory = c.originalImageDirectory;
@@ -665,7 +804,7 @@ public class LocalCopies {
         // mark of the original
         if (res.isOriginalAvailable()) {
             Mark m = readMark(res.original);
-            if (m != null && m.isThisComputer() && m.localDir != null && norm(Paths.get(m.localDir)).equals(oldLocal)) replaceMark(res.original, new Mark(m.computerId, m.computerName, m.user, newLocal.toString(), m.created));
+            if (m != null && oldId.equals(m.computerId) && m.localDir != null && norm(Paths.get(m.localDir)).equals(oldLocal)) replaceMark(res.original, new Mark(newId, m.computerName, m.user, newLocal.toString(), m.created));
         }
         if (!renamed) DatasetSync.deleteRecursively(oldLocal);
         DatasetSync.deleteEmptyParents(oldLocal.getParent(), oldWD);
@@ -813,7 +952,7 @@ public class LocalCopies {
     public static LocalCopy create(Path originalDir, Options options, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
         Path orig = norm(originalDir);
         Status s = getStatus(orig);
-        if (s.state == State.HERE || s.state == State.ORPHAN) throw new IOException("A local copy of this dataset already exists on this computer: " + s.copy.local);
+        if (s.state == State.HERE) throw new IOException("A local copy of this dataset already exists on this computer: " + s.copy.local);
         if (s.state == State.ELSEWHERE && !options.shared) throw new IOException("The dataset is already in use: " + s.mark.describe());
         if (ConfigRelocation.getConfigFile(orig) == null) throw new IOException("No dataset configuration found in: " + orig);
         Path local = getLocalDir(orig);
@@ -825,6 +964,7 @@ public class LocalCopies {
         Files.createDirectories(local);
         LocalCopy copy = new LocalCopy(orig, local, options);
         copy.created = System.currentTimeMillis();
+        copy.computerId = getComputerId();
         if (!options.shared) writeMark(orig, new Mark(getComputerId(), getComputerName(), getUserName(), local.toString(), copy.created));
         try {
             copy.save();
@@ -1004,17 +1144,18 @@ public class LocalCopies {
      * Removes the local copy without sending its changes, and releases the original if it is marked for this local copy
      */
     public static void discard(LocalCopy copy) throws IOException {
-        Status s = getStatus(readMarkIfAvailable(copy), copy);
-        if (s.state == State.HERE && !copy.isShared()) forceRelease(copy.original);
-        release(copy, false);
+        release(copy, true);
     }
 
     static Mark readMarkIfAvailable(LocalCopy copy) {
         return copy.isOriginalAvailable() ? readMark(copy.original) : null;
     }
 
+    /**
+     * @param releaseMark if true, the mark of the original is removed if it is the one of this local copy (never the mark of another local copy)
+     */
     static void release(LocalCopy copy, boolean releaseMark) throws IOException {
-        if (releaseMark && !copy.isShared()) forceRelease(copy.original);
+        if (releaseMark && !copy.isShared() && isMarkedFor(copy, readMarkIfAvailable(copy))) forceRelease(copy.original);
         unregister(copy);
         DatasetSync.deleteRecursively(copy.local);
         DatasetSync.deleteEmptyParents(copy.local.getParent(), getLocalWorkingDirectory());
@@ -1029,14 +1170,12 @@ public class LocalCopies {
      */
     static void checkOwnership(LocalCopy copy, boolean sending) throws IOException {
         if (!copy.isOriginalAvailable()) throw new IOException("The original is not available: " + copy.original);
+        if (!copy.isThisComputer()) throw new IOException("This local copy belongs to another computer: " + copy.local);
+        Mark m = readMark(copy.original);
+        checkReleased(copy, m); // exclusive local copy released from another computer: becomes shared
         if (copy.isShared()) {
-            Mark m = readMark(copy.original);
             if (sending && m != null) throw new IOException("The original is held by an exclusive local copy (" + m.describe() + "): changes cannot be sent until it is returned");
-            return;
-        }
-        Status s = getStatus(readMark(copy.original), copy);
-        if (s.state == State.ELSEWHERE) throw new IOException("The original is in use by another local copy: " + s.mark.describe());
-        if (s.state == State.ORPHAN) throw new IOException("The original is no longer marked as in use by this local copy (it was released from another computer)");
+        } else if (!isMarkedFor(copy, m)) throw new IOException("The original is in use by another local copy" + (m == null ? "" : ": " + m.describe()));
     }
 
     /**

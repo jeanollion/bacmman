@@ -1858,9 +1858,6 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                         log("Dataset "+relPath+" is in use by a local copy: "+status.mark.describe()+". It is opened in read-only mode: modifications will not be saved.");
                         log("If this local copy no longer exists, use Force Release (right-click on the dataset)");
                         break;
-                    case ORPHAN:
-                        log("WARNING: a local copy of dataset "+relPath+" exists on this computer ("+status.copy.local+") but the original is no longer marked as in use by it (released from another computer). The original is opened. Discard the local copy if it is no longer needed (right-click on the dataset)");
-                        break;
                     default:
                 }
             }
@@ -6202,6 +6199,17 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                     runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));
             });
             boolean writableOriginal = c.isShared() && s!=null && s.mark==null;
+            addMenuItem(menu, c.isShared() ? "Switch to Exclusive" : "Switch to Shared", (c.isShared() ? "Marks the original as in use by this local copy: it is opened in read-only mode elsewhere until the local copy is returned (recommended for modifications).<br/>Changes of the original must be retrieved first (Update from Original)"
+                    : "Removes the mark of the original: it can be opened and modified elsewhere (recommended for read-only use). Changes of both sides are then reconciled at synchronization")+notAvailable, available, () -> {
+                try {
+                    LocalCopies.setShared(c, !c.isShared());
+                    setMessage("Local copy of "+c.getName()+" is now "+(c.isShared() ? "shared" : "exclusive"));
+                } catch (IOException e) {
+                    setMessage("Could not switch the local copy of "+c.getName()+": "+e.getMessage());
+                    JOptionPane.showMessageDialog(this, e.getMessage(), "Switch local copy mode", JOptionPane.ERROR_MESSAGE);
+                }
+                populateDatasetTree();
+            });
             if (n.getLocalCopyWithoutOriginal()==null && isDatasetOpen(n) && openLocalCopy==null) addMenuItem(menu, "Open Copy", "The original of the dataset is open: closes it and opens the local copy", true,
                     () -> openDataset(n.getRelativePath().toString(), null, false, false));
             else if (n.getLocalCopyWithoutOriginal()==null && writableOriginal) addMenuItem(menu, "Open Original", "Opens the original of the dataset (shared local copy: the original can be modified). Modifications are reconciled with those of the local copy at the next synchronization; files modified on both sides are conflicts, for which one side is chosen", true,
@@ -6216,8 +6224,8 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                     break;
                 case ELSEWHERE:
                     addMenuItem(menu, "Work on Local Copy (Shared)...", getLocalCopyHint(true)+"<br/><b>The dataset is held by an exclusive local copy</b> ("+s.mark.describe()+"): changes of the shared local copy cannot be sent until it is returned", true, () -> workOnLocalCopy(n, true));
-                    addMenuItem(menu, "Force Release", "The dataset is in use by a local copy: "+s.mark.describe()+".<br/>Removes the mark so that the dataset can be modified here. <b>Only if the local copy no longer exists or is not needed</b>: changes of the local copy that were not sent are lost (the local copy can no longer send them)", true, () -> {
-                        if (Utils.promptBoolean("Dataset "+n.getName()+" is in use by a local copy: "+s.mark.describe()+". Changes of this local copy that were not sent to the original will be lost. Force release?", this)) {
+                    addMenuItem(menu, "Force Release", "The dataset is in use by an exclusive local copy: "+s.mark.describe()+".<br/>Removes the mark so that the dataset can be modified here.<br/>The local copy then becomes a shared local copy: its changes can still be sent, and are merged with the changes made to the original meanwhile (files modified on both sides are conflicts, for which one side is chosen)", true, () -> {
+                        if (Utils.promptBoolean("Dataset "+n.getName()+" is in use by an exclusive local copy: "+s.mark.describe()+". It will become a shared local copy: its changes can still be sent, merged with the changes made to the original meanwhile. Force release?", this)) {
                             try {
                                 LocalCopies.forceRelease(n.getDir());
                                 setMessage("Dataset "+n.getName()+" released");
@@ -6227,12 +6235,6 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                             }
                             populateDatasetTree();
                         }
-                    });
-                    break;
-                case ORPHAN:
-                    LocalCopies.LocalCopy c = s.copy;
-                    addMenuItem(menu, "Discard Local Copy", "A local copy of this dataset exists on this computer ("+c.local+"), but the original was released from another computer: its changes can no longer be sent. Deletes the local copy", true, () -> {
-                        if (Utils.promptBoolean("Delete the local copy of "+c.getName()+" ("+c.local+") ?", this)) runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));
                     });
                     break;
                 default:
