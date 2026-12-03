@@ -129,6 +129,14 @@ public class MLModelFileParameter extends ContainerParameterImpl<MLModelFilePara
         return LocalLinks.isAbsolute(link) ? LocalLinks.relativize(link, getLinkRefPath()) : link;
     }
 
+    /**
+     * @param link link to the model (absolute for local repositories), stored relative to the dataset folder for local repositories
+     */
+    public MLModelFileParameter setID(String link) {
+        id.setValue(link == null ? "" : storedLink(link));
+        return this;
+    }
+
     public boolean needsToDownloadModel() throws IOException {
         String path = modelFile.getFirstSelectedFilePath();
         if (path == null) return true; // no folder to download the model to (e.g. configuration of a library)

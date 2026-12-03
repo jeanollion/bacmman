@@ -22,6 +22,8 @@ import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Position;
 import bacmman.configuration.parameters.ContainerParameter;
 import bacmman.configuration.parameters.FileChooser;
+import bacmman.configuration.parameters.MLModelFileParameter;
+import bacmman.configuration.parameters.Parameter;
 import bacmman.data_structure.dao.PersistentMasterDAOImpl;
 import bacmman.data_structure.image_container.MultipleImageContainer;
 import bacmman.ui.logger.ExperimentSearchUtils;
@@ -90,10 +92,45 @@ public class ConfigRelocation {
     }
 
     static void collect(ContainerParameter<?, ?> container, List<FileChooser> res) {
+        collect(container, FileChooser.class, res);
+    }
+
+    static <P> void collect(ContainerParameter<?, ?> container, Class<P> clazz, List<P> res) {
         for (Object o : container.getChildren()) {
-            if (o instanceof FileChooser) res.add((FileChooser) o);
-            else if (o instanceof ContainerParameter) collect((ContainerParameter<?, ?>) o, res);
+            if (clazz.isInstance(o)) res.add(clazz.cast(o));
+            if (o instanceof ContainerParameter) collect((ContainerParameter<?, ?>) o, clazz, res);
         }
+    }
+
+    /**
+     * @return model parameters of the configuration
+     */
+    public static List<MLModelFileParameter> getModelParameters(Experiment xp) {
+        List<MLModelFileParameter> res = new ArrayList<>();
+        collect(xp, MLModelFileParameter.class, res);
+        return res;
+    }
+
+    /**
+     * @return identifier of the parameter within the configuration: names of the parameter and its parents (with the rank among siblings of the same name), so that the same parameter can be found in two versions of a configuration
+     */
+    public static String getKey(Parameter p) {
+        Deque<String> parts = new ArrayDeque<>();
+        Object cur = p;
+        while (cur instanceof Parameter && !(cur instanceof Experiment)) {
+            Parameter cp = (Parameter) cur;
+            Object parent = cp.getParent();
+            int rank = 0;
+            if (parent instanceof ContainerParameter) {
+                for (Object c : ((ContainerParameter<?, ?>) parent).getChildren()) {
+                    if (c == cp) break;
+                    if (c instanceof Parameter && cp.getName().equals(((Parameter) c).getName())) ++rank;
+                }
+            }
+            parts.addFirst(rank == 0 ? cp.getName() : cp.getName() + "#" + rank);
+            cur = parent;
+        }
+        return String.join("/", parts);
     }
 
     /**
@@ -104,10 +141,19 @@ public class ConfigRelocation {
      * @return the configuration for {@param toDir}
      */
     public static JSONObject relocate(JSONObject config, Path fromDir, Path toDir, BiFunction<FileChooser, String, String> fileMapping, UnaryOperator<String> inputFolderMapping) {
+        return relocate(config, fromDir, toDir, fileMapping, inputFolderMapping, null);
+    }
+
+    /**
+     * @param modelLinkMapping (model parameter, link to the model) -> new link, null: same link. Links to local repositories are stored relative to the dataset folder: they are re-written for the new folder. Applied after {@param fileMapping}. Can be null
+     */
+    public static JSONObject relocate(JSONObject config, Path fromDir, Path toDir, BiFunction<FileChooser, String, String> fileMapping, UnaryOperator<String> inputFolderMapping, BiFunction<MLModelFileParameter, String, String> modelLinkMapping) {
         Experiment xp = load(config, fromDir);
         // record absolute paths before the dataset folder changes
         Map<FileChooser, String[]> files = new LinkedHashMap<>();
         for (FileChooser fc : getFileParameters(xp)) files.put(fc, fc.getSelectedFilePath());
+        Map<MLModelFileParameter, String> links = new LinkedHashMap<>(); // resolved links (local repositories: absolute)
+        for (MLModelFileParameter m : getModelParameters(xp)) links.put(m, m.getID());
         List<Position> positions = new ArrayList<>(xp.getPositionParameter().getChildren());
         for (Position p : positions) {
             MultipleImageContainer images = p.getSourceImages();
@@ -123,6 +169,12 @@ public class ConfigRelocation {
                 newPaths[i] = m == null ? paths[i] : m;
             }
             e.getKey().setSelectedFilePath(newPaths); // stored relative to the new folder if the parameter uses relative paths
+        }
+        for (Map.Entry<MLModelFileParameter, String> e : links.entrySet()) {
+            String link = e.getValue();
+            if (link == null || link.isEmpty()) continue;
+            String m = modelLinkMapping == null ? null : modelLinkMapping.apply(e.getKey(), link);
+            e.getKey().setID(m == null ? link : m);
         }
         // positions
         JSONArray positionsJSON = new JSONArray();

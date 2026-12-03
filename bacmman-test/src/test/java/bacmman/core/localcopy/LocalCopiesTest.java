@@ -293,6 +293,56 @@ public class LocalCopiesTest {
         assertFalse(Files.exists(copy.local));
     }
 
+    static void selectFileInLocalCopy(LocalCopy copy, String parameterName, String newPath) throws Exception { // as if selected in the configuration of the local copy
+        Path cf = copy.local.resolve("config.json");
+        JSONObject c = ConfigRelocation.relocate(ConfigRelocation.readConfig(cf), copy.local, copy.local, (fc, path) -> fc.getName().equals(parameterName) ? newPath : null, f -> null);
+        ConfigRelocation.writeConfig(cf, c);
+    }
+
+    @Test
+    public void externalFiles() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        // same file name at another location (e.g. models of this computer): the original keeps its path
+        Path localModels = root.resolve("localModels");
+        write(localModels.resolve("flat.tif"), "same model, local");
+        selectFileInLocalCopy(copy, "Flat-field image", localModels.resolve("flat.tif").toString());
+        assertEquals(localModels.resolve("flat.tif").toString(), flatField(loadConfig(copy.local)));
+        LocalCopies.send(copy, false, null, null);
+        assertTrue("path of the original unchanged (stored relative to the dataset folder): " + flatFieldParameterJSON(original), flatFieldParameterJSON(original).startsWith("Flat-field image\":[\"..\\/..\\/calibration\\/flat.tif\"]"));
+        assertEquals(flat.toString(), flatField(loadConfig(original)));
+        // another file: copied next to the file of the original
+        write(localModels.resolve("flat2.tif"), "other model");
+        selectFileInLocalCopy(copy, "Flat-field image", localModels.resolve("flat2.tif").toString());
+        LocalCopies.send(copy, false, null, null);
+        assertEquals(flat.resolveSibling("flat2.tif").toString(), flatField(loadConfig(original)));
+        assertEquals("other model", read(flat.resolveSibling("flat2.tif")));
+        assertEquals("local copy unchanged", localModels.resolve("flat2.tif").toString(), flatField(loadConfig(copy.local)));
+        // already present next to the file of the original: not copied again
+        write(localModels.resolve("flat2.tif"), "other model, modified");
+        write(localModels.resolve("flat3.tif"), "x");
+        selectFileInLocalCopy(copy, "Flat-field image", localModels.resolve("flat3.tif").toString());
+        selectFileInLocalCopy(copy, "Flat-field image", localModels.resolve("flat2.tif").toString());
+        LocalCopies.send(copy, false, null, null);
+        assertEquals("other model", read(flat.resolveSibling("flat2.tif")));
+        // folders (e.g. tensorflow models)
+        Path model2 = localModels.resolve("model2");
+        write(model2.resolve("saved_model.pb"), "pb");
+        write(model2.resolve("variables/variables.index"), "index");
+        Path model1 = root.resolve("share/DLModels/model1");
+        write(model1.resolve("saved_model.pb"), "pb1");
+        String mapped = LocalCopies.mapExternalFile(model2.toString(), new String[]{model1.toString()}, null, null);
+        assertEquals(root.resolve("share/DLModels/model2").toString(), mapped);
+        assertEquals("index", read(root.resolve("share/DLModels/model2/variables/variables.index")));
+        assertEquals(model1.toString(), LocalCopies.mapExternalFile(localModels.resolve("model1").toString(), new String[]{model1.toString()}, null, null));
+        LocalCopies.discard(copy);
+    }
+
+    static String flatFieldParameterJSON(Path datasetDir) throws Exception { // stored form of the parameter (relative path)
+        String c = read(datasetDir.resolve("config.json"));
+        int i = c.indexOf("Flat-field");
+        return i < 0 ? c : c.substring(i, Math.min(c.length(), i + 200));
+    }
+
     @Test
     public void preProcessedLocallyThenUpdated() throws Exception {
         // position pre-processed locally but not sent: updating the local copy reports the local images as conflicts

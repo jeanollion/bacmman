@@ -20,6 +20,7 @@ package bacmman.core.localcopy;
 
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.parameters.FileChooser;
+import bacmman.configuration.parameters.MLModelFileParameter;
 import bacmman.core.localcopy.DatasetSync.FileState;
 import bacmman.core.localcopy.DatasetSync.Manifest;
 import bacmman.core.localcopy.DatasetSync.Plan;
@@ -33,6 +34,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -611,6 +613,50 @@ public class LocalCopies {
         return res;
     }
 
+    /**
+     * @param path file outside of the synchronized folders, selected in the local copy
+     * @param original files selected by the same parameter in the original (null: no such parameter)
+     * @return path for the original: file of the original with the same name, otherwise copy of the file next to the first file of the original. null: same path
+     */
+    static String mapExternalFile(String path, String[] original, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
+        if (original == null) return null;
+        Path p = norm(Paths.get(path));
+        Path ref = null;
+        for (String o : original) {
+            if (o == null) continue;
+            Path op = norm(Paths.get(o));
+            if (op.getFileName() != null && op.getFileName().equals(p.getFileName())) return op.toString(); // same model: location of the original kept
+            if (ref == null) ref = op;
+        }
+        if (ref == null || ref.getParent() == null) return null; // no file in the original: same path
+        Path dest = ref.getParent().resolve(p.getFileName());
+        if (dest.equals(p) || Files.exists(dest)) return dest.toString();
+        if (!Files.exists(p)) {
+            logger.warn("File selected in the local copy not found: {}: not copied to the original", p);
+            return null;
+        }
+        DatasetSync.message(pd, "Copying " + p.getFileName() + " to " + dest.getParent());
+        Path staging = dest.resolveSibling(dest.getFileName() + DatasetSync.SYNCING_SUFFIX);
+        try {
+            if (Files.exists(staging)) DatasetSync.deleteRecursively(staging);
+            Files.createDirectories(dest.getParent());
+            if (Files.isDirectory(p)) copyTree(p, staging, new HashMap<>(), null, cancel);
+            else {
+                DatasetSync.checkCancel(cancel);
+                Files.copy(p, staging, StandardCopyOption.COPY_ATTRIBUTES);
+            }
+            Files.move(staging, dest);
+        } catch (IOException | RuntimeException e) {
+            try {
+                DatasetSync.deleteRecursively(staging);
+            } catch (IOException e2) {
+                logger.error("Could not delete partial copy: {}", staging, e2);
+            }
+            throw e;
+        }
+        return dest.toString();
+    }
+
     static boolean COPY_ON_MOVE = false; // tests: simulates a move to another disk
 
     static void copyTree(Path src, Path dst, Map<Path, FileState[]> copied, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
@@ -1097,7 +1143,7 @@ public class LocalCopies {
             // configuration
             if (writeConfig) {
                 if (toLocal) ConfigRelocation.writeConfig(localConfigFile, relocateToLocal(copy, origConfig, roots));
-                else ConfigRelocation.writeConfig(origConfigFile, relocateToOriginal(copy, localConfig, origConfig, roots));
+                else ConfigRelocation.writeConfig(origConfigFile, relocateToOriginal(copy, localConfig, origConfig, roots, pd, cancel));
                 manifest.set(DATASET_ROOT, CONFIG_KEY, FileState.ofOrNull(origConfigFile), FileState.ofOrNull(localConfigFile));
             }
             if (toLocal) copy.lastUpdated = System.currentTimeMillis();
@@ -1127,16 +1173,50 @@ public class LocalCopies {
         return res;
     }
 
-    static JSONObject relocateToOriginal(LocalCopy copy, JSONObject localConfig, JSONObject origConfig, List<Root> roots) {
+    static JSONObject relocateToOriginal(LocalCopy copy, JSONObject localConfig, JSONObject origConfig, List<Root> roots) throws IOException {
+        return relocateToOriginal(copy, localConfig, origConfig, roots, null, null);
+    }
+
+    /**
+     * Files located outside of the synchronized folders (e.g. deep-learning models) are matched with the same parameter of the configuration of the original:
+     * if the file (or folder) has the same name, the path of the original is kept (same model at another location, e.g. a folder of models of this computer).
+     * Otherwise, the file is copied next to the file of the original (unless a file with this name already exists there), and the configuration of the original designates the copy.
+     */
+    static JSONObject relocateToOriginal(LocalCopy copy, JSONObject localConfig, JSONObject origConfig, List<Root> roots, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
         Map<String, String> inverseFolders = new HashMap<>();
         copy.inputFolders.forEach((o, l) -> inverseFolders.put(norm(Paths.get(l)).toString(), o));
-        BiFunction<FileChooser, String, String> fileMapping = (fc, path) -> mapPath(roots, path, false);
+        // files and model links of the original, by parameter
+        Experiment origXP = ConfigRelocation.load(origConfig, copy.original);
+        Map<String, String[]> origFiles = new HashMap<>();
+        for (FileChooser fc : ConfigRelocation.getFileParameters(origXP)) origFiles.put(ConfigRelocation.getKey(fc), fc.getSelectedFilePath());
+        Map<String, String[]> origModels = new HashMap<>(); // key -> {model file, link}
+        for (MLModelFileParameter m : ConfigRelocation.getModelParameters(origXP)) origModels.put(ConfigRelocation.getKey(m), new String[]{m.getModelFilePath(), m.getID()});
+        BiFunction<FileChooser, String, String> fileMapping = (fc, path) -> {
+            String m = mapPath(roots, path, false);
+            if (m != null || ConfigRelocation.isOutputParameter(fc, false) || ConfigRelocation.isOutputParameter(fc, true)) return m;
+            if (isInside(Paths.get(path), copy.local)) return null; // excluded file of the local copy
+            try {
+                return mapExternalFile(path, origFiles.get(ConfigRelocation.getKey(fc)), pd, cancel);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        };
         UnaryOperator<String> folderMapping = folder -> {
             String o = inverseFolders.get(norm(Paths.get(folder)).toString());
             if (o != null) return o;
             return mapPath(roots, folder, false);
         };
-        JSONObject res = ConfigRelocation.relocate(localConfig, copy.local, copy.original, fileMapping, folderMapping);
+        BiFunction<MLModelFileParameter, String, String> linkMapping = (model, link) -> { // same model file as the original: same link
+            String[] o = origModels.get(ConfigRelocation.getKey(model));
+            if (o == null || o[0] == null || model.getModelFilePath() == null) return null;
+            return norm(Paths.get(o[0])).equals(norm(Paths.get(model.getModelFilePath()))) ? o[1] : null;
+        };
+        JSONObject res;
+        try {
+            res = ConfigRelocation.relocate(localConfig, copy.local, copy.original, fileMapping, folderMapping, linkMapping);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
         for (String key : new String[]{"outputPath", "imagePath"}) { // the original keeps its own output folders
             if (origConfig.get(key) == null) res.remove(key);
             else res.put(key, origConfig.get(key));
