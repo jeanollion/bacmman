@@ -207,7 +207,13 @@ import numpy as np
 import tensorflow as tf
 gpus = tf.config.list_physical_devices("GPU")
 print(f"TENSORFLOW={tf.__version__}")
-print(f"GPUS={len(gpus)} {', '.join(g.name for g in gpus)}")
+def gpu_name(g):
+    try:
+        name = tf.config.experimental.get_device_details(g).get("device_name")
+    except Exception:
+        name = None
+    return name or ("Apple GPU (Metal)" if sys.platform == "darwin" else g.name)
+print(f"GPUS={len(gpus)} {', '.join(gpu_name(g) for g in gpus)}")
 if os.environ.get("BACMMAN_PLATFORM") == "mac-arm64":
     if not gpus:
         print("ERROR: the tensorflow-metal plugin could not be loaded: TensorFlow does not see the GPU of the Apple processor (see the messages above)")

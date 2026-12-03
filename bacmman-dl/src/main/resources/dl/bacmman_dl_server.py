@@ -200,10 +200,22 @@ class Server:
                     tf.config.experimental.set_memory_growth(gpu, True)
         except Exception as e:
             print(f"GPU configuration error: {e}", file=sys.stderr, flush=True)
+        self.gpu_names = self.get_gpu_names()
         if self.gpus:
-            user_log(f"TensorFlow {tf.__version__}{self.where()}: GPU(s) {', '.join(g.name for g in self.gpus)}")
+            user_log(f"TensorFlow {tf.__version__}{self.where()}: GPU(s) {', '.join(self.gpu_names)}")
         else:
             user_log(f"TensorFlow {tf.__version__}{self.where()}: no GPU visible, running on CPU")
+
+    def get_gpu_names(self):
+        """names of the visible GPUs (e.g. "NVIDIA RTX A6000")"""
+        names = []
+        for gpu in self.gpus:
+            try:
+                name = self.tf.config.experimental.get_device_details(gpu).get("device_name")
+            except Exception:
+                name = None
+            names.append(name or ("Apple GPU (Metal)" if sys.platform == "darwin" else gpu.name))
+        return names
 
     def where(self):
         return f" ({self.args.label})" if self.args.label else ""
@@ -231,7 +243,7 @@ class Server:
             pass
         return {"status": "ok", "inputs": self.input_names, "outputs": self.output_names,
                 "input_shapes": [list(input_specs[n].shape.as_list()) if input_specs[n].shape.rank is not None else None for n in self.input_names],
-                "tf_version": tf.__version__, "gpus": [g.name for g in self.gpus],
+                "tf_version": tf.__version__, "gpus": self.gpu_names,
                 "protocol": PROTOCOL_VERSION, "env_version": env_version}
 
     def predict(self, request, arrays):
