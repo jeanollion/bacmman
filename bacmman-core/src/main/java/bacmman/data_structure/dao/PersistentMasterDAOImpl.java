@@ -14,7 +14,10 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
@@ -33,7 +36,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
     protected volatile Experiment xp;
     java.nio.channels.FileLock xpFileLock;
     private FileChannel xpLockChannel;
-    RandomAccessFile cfg;
+    Path cfg; // configuration file. Not kept open: read and written at once (see writeConfigurationFile), so that an interrupted process never leaves it open (e.g. on network drives)
     S selectionDAO;
     boolean readOnly = true; // default is read only
     boolean safeMode;
@@ -274,6 +277,8 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
         unlockAndCloseXP();
         Path cfg = getConfigFile(true, false);
         if (Files.exists(cfg)) Files.delete(cfg);
+        Files.deleteIfExists(getBackupFile(cfg));
+        Files.deleteIfExists(getTempFile(cfg));
     }
 
     private synchronized void accessConfigFileAndLockXP() {
@@ -286,14 +291,14 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
             }
             if (!lock) readOnly = true;
             Path f = getConfigFile(true, false);
-            cfg = new RandomAccessFile(f.toFile(), readOnly?"r":"rw");
+            if (readOnly && !Files.exists(f) && !Files.exists(getBackupFile(f)) && !Files.exists(getTempFile(f))) {
+                logger.debug("no config file found!");
+                return;
+            }
+            cfg = f;
             logger.debug("lock at creation: {}, for file: {}", xpFileLock, f);
-        } catch (FileNotFoundException ex) {
-            logger.debug("no config file found!");
         } catch (OverlappingFileLockException e) {
             logger.debug("file already locked", e);
-        } catch (IOException ex) {
-            logger.debug("File could not be locked", ex);
         }
     }
     private Path getLockedFilePath() {
@@ -348,14 +353,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
     }
     private synchronized void unlockAndCloseXP() {
         unlock();
-        if (cfg!=null) {
-            try {
-                cfg.close();
-                cfg=null;
-            } catch (IOException ex) {
-                logger.debug("could not close config file", ex);
-            }
-        }
+        cfg = null;
 
     }
 
@@ -406,10 +404,12 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
             synchronized(this) {
                 if (xp==null) {
                     if (!readOnly && xpFileLock==null || cfg==null) this.accessConfigFileAndLockXP();
-                    xp = getXPFromFile();
+                    boolean[] restored = new boolean[1];
+                    xp = getXPFromFile(restored);
                     if (xp!=null) {
                         // check output dir & set default if necessary
-                        boolean modified = checkOutputDirectories(false);
+                        boolean modified = restored[0];
+                        modified = checkOutputDirectories(false) || modified;
                         modified = checkOutputDirectories(true) || modified;
                         if (modified) storeExperiment();
                         MasterDAO.configureExperiment(this, xp);
@@ -421,13 +421,38 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
     }
 
     private Experiment getXPFromFile()  {
+        return getXPFromFile(null);
+    }
+
+    /**
+     * Reads the configuration file. If it is missing, empty or invalid (e.g. a save was interrupted), the most recent valid version among the file being written ({@link #getTempFile(Path)}) and the backup ({@link #getBackupFile(Path)}) is used.
+     * @param restored if not null, restored[0] is set to true when a backup was used: the configuration file should then be re-written
+     */
+    private Experiment getXPFromFile(boolean[] restored)  {
         if (cfg==null) return null;
+        Experiment res = parseConfigurationFile(cfg, true);
+        if (res != null || restored == null) return res;
+        for (Path f : new Path[]{getTempFile(cfg), getBackupFile(cfg)}) {
+            if (!Files.exists(f)) continue;
+            res = parseConfigurationFile(f, false);
+            if (res != null) {
+                String message = "Configuration file "+cfg+" is missing, empty or invalid: configuration restored from "+f.getFileName();
+                logger.warn(message);
+                Core.userLog(message);
+                if (getLogger()!=null) getLogger().setMessage(message);
+                restored[0] = true;
+                return res;
+            }
+        }
+        return null;
+    }
+
+    private Experiment parseConfigurationFile(Path f, boolean logError) {
         String xpString;
         try {
-            cfg.seek(0);
-            xpString = cfg.readLine();
+            xpString = readConfigurationFile(f);
         } catch (IOException ex) {
-            logger.debug("could not read config file: ", ex);
+            logger.debug("could not read config file: {}", f, ex);
             return null;
         }
         if (xpString==null || xpString.isEmpty()) return null;
@@ -435,11 +460,70 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
         try {
             xp.initFromJSONEntry(JSONUtils.parse(xpString));
         } catch (ParseException e) {
-            logger.error("Error parsing configuration file: {}", e.toString());
-            if (getLogger()!=null) getLogger().setMessage("Error parsing configuration file: "+ e);
+            logger.error("Error parsing configuration file: {} : {}", f, e.toString());
+            if (logError && getLogger()!=null) getLogger().setMessage("Error parsing configuration file: "+ e);
             return null;
         }
         return xp;
+    }
+
+    // configuration is stored on a single line, one byte per character (same as the former RandomAccessFile based storage)
+    public static String readConfigurationFile(Path f) throws IOException {
+        if (!Files.exists(f)) return null;
+        String content = new String(Files.readAllBytes(f), StandardCharsets.ISO_8859_1);
+        int nl = content.indexOf('\n');
+        if (nl >= 0) content = content.substring(0, nl);
+        if (content.endsWith("\r")) content = content.substring(0, content.length()-1);
+        return content;
+    }
+
+    public static Path getBackupFile(Path configFile) {
+        return configFile.resolveSibling(configFile.getFileName() + ".bak");
+    }
+
+    public static Path getTempFile(Path configFile) {
+        return configFile.resolveSibling(configFile.getFileName() + ".tmp");
+    }
+
+    /**
+     * Writes the configuration so that an interruption never leaves an empty or partial configuration file:
+     * content is written to a temporary file and checked, the current file is copied to a backup, then the temporary file replaces the current file.
+     */
+    public static void writeConfigurationFile(Path f, String content) throws IOException {
+        byte[] bytes = content.getBytes(StandardCharsets.ISO_8859_1);
+        Path tmp = getTempFile(f);
+        try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) ch.write(buf);
+            ch.force(true);
+        }
+        if (Files.size(tmp) != bytes.length) throw new IOException("Configuration could not be written: "+tmp);
+        try { // keep last version, only if valid (an invalid file must not replace a valid backup)
+            String current = readConfigurationFile(f);
+            if (current != null && !current.isEmpty()) {
+                JSONUtils.parse(current);
+                Files.copy(f, getBackupFile(f), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (ParseException e) {
+            logger.debug("Configuration file: {} is invalid: not backed up", f);
+        } catch (IOException e) {
+            logger.warn("Could not back up configuration file: {}", f, e);
+        }
+        try {
+            try {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) { // e.g. file opened by another program (Windows): write in place. The backup allows recovery if interrupted
+            logger.debug("Could not replace configuration file: {}, writing in place", f, e);
+            try (FileChannel ch = FileChannel.open(f, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) ch.write(buf);
+                ch.force(true);
+            }
+            Files.deleteIfExists(tmp);
+        }
     }
 
     public boolean checkOutputDirectories(boolean image) {
@@ -486,7 +570,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
         if (xp!=null && cfg!=null) {
             try {
                 //logger.debug("updating xp: {}", xp.toJSONEntry().toJSONString());
-                FileIO.write(cfg, xp.toJSONEntry().toJSONString(), false);
+                writeConfigurationFile(cfg, xp.toJSONEntry().toJSONString());
                 if (this.experimentChangedFromFile()) {
                     Core.userLog("Could not save configuration");
                     logger.debug("update not done!");

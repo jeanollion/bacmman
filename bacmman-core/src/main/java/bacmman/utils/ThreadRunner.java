@@ -302,6 +302,8 @@ public class ThreadRunner<T> {
         stream.forEach(t -> {
             try {
                 action.accept(t);
+            } catch (bacmman.core.Core.StopException se) { // stop requested: remaining items are not processed
+                throw se;
             } catch (MultipleException me) {
                 synchronized(e) {e.addExceptions(me.getExceptions());}
             } catch(Throwable ex) {

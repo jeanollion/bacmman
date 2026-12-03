@@ -29,6 +29,7 @@ import bacmman.configuration.parameters.ui.MultipleChoiceParameterUI;
 import bacmman.configuration.parameters.ui.ParameterUI;
 import bacmman.configuration.parameters.ui.ParameterUIBinder;
 import bacmman.core.*;
+import bacmman.core.localcopy.LocalCopies;
 import bacmman.data_structure.image_container.TimePointsJSON;
 import bacmman.data_structure.*;
 import bacmman.data_structure.dao.*;
@@ -173,6 +174,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     private NumberParameter pyGatewayPort = new BoundedNumberParameter("Gateway Port", 0, 25333, 1, null);
     private NumberParameter pyGatewayPythonPort = new BoundedNumberParameter("Gateway Python Port", 0, 25334, 1, null);
     private TextParameter pyGatewayAddress = new TextParameter("Gateway Address", "localhost", true, false).setHint("address the python gateway server listens on. localhost (default): all network interfaces, so that python can connect locally and from docker containers. Connections require the token displayed in the log when the gateway is started");
+    private static final String LOCAL_WD_HINT = "Directory on a local disk where local copies of datasets are stored (see <em>Work on Local Copy</em> in the right-click menu of the dataset list). Applies to all datasets and is kept between sessions." +
+            "<br/>A dataset stored on a network drive (e.g. NAS) can be copied to this directory to be processed at the speed of a local disk; changes are then sent back to the original." +
+            "<br/>The disk should have enough free space for the copied datasets.";
     private static final String TEMP_DIR_HINT = "Directory where BACMMAN stores temporary files. Applies to all datasets and is kept between sessions." +
             "<br/>Temporary files include: intermediate images of pre-processing, images kept on disk to save memory during processing and display (e.g. predictions of deep-learning models), and data exchanged with Docker containers when shared memory (/dev/shm) is not available." +
             "<br/>When not set, temporary files are stored in the output directory of each dataset (sub-directories <em>tmp</em> and <em>dockerData</em>), and in the working directory for Docker training." +
@@ -252,6 +256,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         logger.info("Creating GUI instance...");
         this.INSTANCE=this;
         initComponents();
+        addStopButton();
         dsTree = new DatasetTree(datasetTree);
 
         this.testStepJCBItemStateChanged(null);
@@ -288,6 +293,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                     return;
                 }
                 setDefaultCloseOperation(confirmedCloseOperation);
+                closingWindow = true;
                 if (db!=null) closeDataset();
                 if (pyGtw!=null) pyGtw.stopGateway();
                 Core.getCore().getGithubGateway().clear();
@@ -404,7 +410,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 if (!MasterDAOFactory.isType(db, targetType)) {
                     if (Utils.promptBoolean("Convert Database from "+MasterDAOFactory.getType(db)+" to "+targetType+" ?", this)) {
                         Path dbDir = db.getDatasetDir();
-                        Path relPath = getWorkingDirectory() == null ? dbDir : getWorkdingDirectoryAsPath().relativize(dbDir);
+                        Path relPath = getOpenDatasetRelativePath();
                         DefaultWorker.executeSingleTask(() -> {
                             closeDataset();
                             MasterDAO source = null;
@@ -635,6 +641,35 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         updateTempDirItems.run();
         memoryMenu.add(tempDirItem);
         memoryMenu.add(resetTempDirItem);
+        // local working directory (local copies of datasets)
+        JMenuItem localWDItem = new JMenuItem();
+        JMenuItem resetLocalWDItem = new JMenuItem("Default Local Working Directory");
+        Runnable updateLocalWDItems = () -> {
+            localWDItem.setText("Local Working Directory: " + LocalCopies.getLocalWorkingDirectory());
+            resetLocalWDItem.setEnabled(!LocalCopies.getLocalWorkingDirectory().equals(LocalCopies.getDefaultLocalWorkingDirectory()));
+        };
+        Consumer<String> setLocalWD = dir -> {
+            if (!LocalCopies.list().isEmpty() && !Utils.promptBoolean("Existing local copies stay in the current local working directory and will no longer be listed. Return them to their original first. Change the local working directory anyway?", INSTANCE)) return;
+            LocalCopies.setLocalWorkingDirectory(dir);
+            updateLocalWDItems.run();
+            setMessage("Local copies of datasets will be stored in: " + LocalCopies.getLocalWorkingDirectory());
+            populateDatasetTree();
+        };
+        localWDItem.setToolTipText(formatHint(LOCAL_WD_HINT, true));
+        localWDItem.addActionListener(evt -> {
+            File f = FileChooser.chooseFile("Choose a directory on a local disk for local copies of datasets", LocalCopies.getLocalWorkingDirectory().toString(), FileChooser.FileChooserOption.DIRECTORIES_ONLY, INSTANCE);
+            if (f == null) return;
+            if (!f.isDirectory() || !Files.isWritable(f.toPath())) {
+                setMessage("Directory: " + f.getAbsolutePath() + " is not writable: local working directory not modified");
+                return;
+            }
+            setLocalWD.accept(f.getAbsolutePath());
+        });
+        resetLocalWDItem.setToolTipText(formatHint("Local copies of datasets are stored in: " + LocalCopies.getDefaultLocalWorkingDirectory() + " (default)", true));
+        resetLocalWDItem.addActionListener(evt -> setLocalWD.accept(null));
+        updateLocalWDItems.run();
+        memoryMenu.add(localWDItem);
+        memoryMenu.add(resetLocalWDItem);
 
         // tensorflow
         PropertyUtils.setPersistent(tfPerProcessGpuMemoryFraction, PropertyUtils.TF_GPU_MEM);
@@ -1479,7 +1514,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     boolean running = false;
     @Override
     public void setRunning(boolean running) {
+        if (running != this.running) Core.resetStopRequest(); // new tasks, or end of tasks: a stop request only applies to the tasks that were running
         this.running=running;
+        onEDT(() -> stopButton.setEnabled(running));
         logger.debug("set running: {}", running);
         onEDT(() -> {
             progressText = "";
@@ -1674,6 +1711,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     }
 
     public void openDataset(String relPath, String workingDirectory, boolean readOnly) {
+        openDataset(relPath, workingDirectory, readOnly, false);
+    }
+
+    /**
+     * @param original if true and the dataset has a local copy on this computer, the original is opened (in read-only mode) instead of the local copy
+     */
+    public void openDataset(String relPath, String workingDirectory, boolean readOnly, boolean original) {
         if (db!=null) closeDataset();
         //long t0 = System.currentTimeMillis();
         if (workingDirectory==null) {
@@ -1689,10 +1733,51 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         DatasetTree.DatasetTreeNode n = dsTree.getDatasetNode(relPath);
         if (n==null) return;
         this.setSelectedExperiment(relPath);
+        // local copies
+        Path datasetDir = n.getDir();
+        LocalCopies.LocalCopy localCopy = null;
+        if (n.getLocalCopyWithoutOriginal()!=null) {
+            localCopy = n.getLocalCopyWithoutOriginal();
+            datasetDir = localCopy.local;
+        } else if (!n.isFolder()) {
+            LocalCopies.Status status = null;
+            try {
+                status = LocalCopies.getStatus(n.getDir()); // not cached: may have been modified from another computer
+            } catch (RuntimeException e) {
+                logger.error("Error reading local copy status of {}", n.getDir(), e);
+            }
+            if (status!=null) {
+                switch (status.state) {
+                    case HERE:
+                        if (original) {
+                            readOnly = true;
+                            log("Original of dataset "+relPath+" opened in read-only mode (a local copy exists on this computer: "+status.copy.local+")");
+                        } else {
+                            localCopy = status.copy;
+                            datasetDir = localCopy.local;
+                        }
+                        break;
+                    case ELSEWHERE:
+                        readOnly = true;
+                        log("Dataset "+relPath+" is in use by a local copy: "+status.mark.describe()+". It is opened in read-only mode: modifications will not be saved.");
+                        log("If this local copy no longer exists, use Force Release (right-click on the dataset)");
+                        break;
+                    case ORPHAN:
+                        log("WARNING: a local copy of dataset "+relPath+" exists on this computer ("+status.copy.local+") but the original is no longer marked as in use by it (released from another computer). The original is opened. Discard the local copy if it is no longer needed (right-click on the dataset)");
+                        break;
+                    default:
+                }
+            }
+        }
+        if (localCopy!=null && !Files.isDirectory(localCopy.local)) {
+            setMessage("Local copy not found: "+localCopy.local);
+            return;
+        }
 
         long tOpen = System.currentTimeMillis();
         try {
-            db = MasterDAOFactory.getDAO(n.getDir());
+            db = MasterDAOFactory.getDAO(datasetDir);
+            openLocalCopy = db == null ? null : localCopy;
             logger.debug("open dataset: get DAO in {}ms", System.currentTimeMillis() - tOpen);
         } catch (NoSuchMethodException | InvocationTargetException | InstantiationException | IllegalAccessException e) {
             if (configurationLibrary!=null) configurationLibrary.setDB(null);
@@ -1845,6 +1930,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     public void closeDataset(boolean silently) {
         if (!silently) promptSaveUnsavedChanges();
+        LocalCopies.LocalCopy toSend = null;
+        if (!silently && openLocalCopy!=null) toSend = promptSendUnsentChanges(openLocalCopy);
+        openLocalCopy = null;
         ImageWindowManagerFactory.getImageManager().stopAllRunningWorkers();
         Core.clearDiskBackedImageManagers();
         this.trackSubPanel.removeAll(); // this must be called before releasing locks because this methods somehow calls db.getExperiment() and thus re-lock(toString method)
@@ -1888,11 +1976,15 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         if (Core.getCore().getOmeroGateway()!=null) Core.getCore().getOmeroGateway().close();
         String defaultDBType = PropertyUtils.get(PropertyUtils.DATABASE_TYPE);
         if (defaultDBType!=null) dbType.setSelectedItem(defaultDBType);
+        if (toSend!=null) {
+            LocalCopies.LocalCopy c = toSend;
+            runLocalCopyTask("Send to original", null, force -> LocalCopies.send(c, force, this, Core::isStopRequested));
+        }
     }
     
     private void updateDisplayRelatedToXPSet() {
         final boolean enable = db!=null;
-        String xp = db==null ? "" : " - Dataset: "+db.getDBName();
+        String xp = db==null ? "" : " - Dataset: "+db.getDBName() + (openLocalCopy!=null ? " (local copy)" : (db.isConfigurationReadOnly() ? " (read-only)" : ""));
         String v = Utils.getVersion(this);
         if (v!=null && v.length()>0) v = "- Version: "+v;
         setTitle("**BACMMAN**"+v+xp);
@@ -4081,7 +4173,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     private void move(DatasetTree.DatasetTreeNode dataset) throws IOException {
         if (dataset==null) return;
-        boolean wasOpen = db!=null && db.getDatasetDir().equals(dataset.getDir());
+        boolean wasOpen = isDatasetOpen(dataset);
         logger.debug("was open: {} current={}@{} to move={}@{}", wasOpen, db==null?"null":db.getDBName(), db==null?"null":db.getDatasetDir().toFile(), dataset.getName(), dataset.getDir());
         Path newDir = promptNewDatasetPath();
         if (newDir == null) return;
@@ -4119,7 +4211,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     private void setSelectedExperimentMenuItemActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_setSelectedExperimentMenuItemActionPerformed
         DatasetTree.DatasetTreeNode n = dsTree.getSelectedDatasetIfOnlyOneSelected();
-        if (n==null || (this.db!=null && db.getDatasetDir().equals(n.getDir()))) {
+        if (n==null || isDatasetOpen(n)) {
             closeDataset();
         }
         else {
@@ -4173,7 +4265,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         List<DatasetTree.DatasetTreeNode> xps = dsTree.getSelectedDatasetNames();
         if (xps==null || xps.isEmpty()) return;
         if (Utils.promptBoolean( "Delete Selected Dataset"+(xps.size()>1?"s":"")+" (all data will be lost)", this)) {
-            if (db!=null && xps.stream().map(DatasetTree.DatasetTreeNode::getDir).anyMatch(f->f.equals(db.getDatasetDir()))) closeDataset();
+            if (xps.stream().anyMatch(this::isDatasetOpen)) closeDataset();
             List<DatasetTree.DatasetTreeNode> deleted = new ArrayList<>();
             for (DatasetTree.DatasetTreeNode n : xps) {
                 try {
@@ -5361,7 +5453,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             else setSelectedExperimentMenuItem.setText("--");
         } else {
             DatasetTree.DatasetTreeNode n = dsTree.getDatasetNode(sel);
-            if (n!=null && !n.getDir().equals(db.getDatasetDir())) setSelectedExperimentMenuItem.setText("Open Dataset: "+sel);
+            if (n!=null && !isDatasetOpen(n)) setSelectedExperimentMenuItem.setText("Open Dataset: "+sel);
             else setSelectedExperimentMenuItem.setText("Close Dataset: "+db.getDBName());
         }
     }//GEN-LAST:event_datasetListValueChanged
@@ -5589,7 +5681,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             DatasetTree.DatasetTreeNode selectedDataset = dsTree.getSelectedDatasetIfOnlyOneSelected();
             List<DatasetTree.DatasetTreeNode> selectedDatasets = dsTree.getSelectedDatasetNames();
             Path openDatasetDir = db!=null ? db.getDatasetDir() : null;
-            boolean openMode = selectedDataset==null || !selectedDataset.getDir().equals(openDatasetDir);
+            boolean openMode = selectedDataset==null || !isDatasetOpen(selectedDataset);
             Action openDatasetA = new AbstractAction(openMode ? "Open Dataset" : "Close Dataset") {
                 @Override
                 public void actionPerformed(ActionEvent e) {
@@ -5646,8 +5738,17 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                     }
                 }
             };
-            menu.add(move);
-            move.setEnabled(selectedDataset!=null);
+            JMenuItem moveItem = menu.add(move);
+            move.setEnabled(selectedDataset!=null && !isCheckedOut(selectedDataset));
+            // datasets used by a local copy are not deleted / moved: the local copy designates the original by its path
+            if (selectedDatasets.stream().anyMatch(this::isCheckedOut)) {
+                delete.setEnabled(false);
+                String reason = formatHint("Not available for datasets that have a local copy (return or discard the local copy first, or force release if the local copy no longer exists)", true);
+                for (Component c : menu.getComponents()) if (c instanceof JMenuItem && ((JMenuItem)c).getAction()==delete) ((JMenuItem)c).setToolTipText(reason);
+                moveItem.setToolTipText(reason);
+            }
+            if (selectedDataset!=null && selectedDataset.getLocalCopyWithoutOriginal()!=null) duplicate.setEnabled(false); // original not available
+            addLocalCopyMenuItems(menu, selectedDataset);
             menu.show(datasetTree, evt.getX(), evt.getY());
         }
     }//GEN-LAST:event_datasetListMouseClicked
@@ -5788,6 +5889,397 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         GUI.updateRoiDisplayForSelections();
         if (GUI.getInstance()!=null) GUI.getInstance().updateSelectionListUI();
     }
+    private final JButton stopButton = new JButton("Stop");
+    private static final String STOP_HINT = "Running tasks stop at the next stop point, and leave a clean state:<ul>" +
+            "<li>Processing: stops during the current step of the current position (e.g. after the current batch of deep-learning predictions). The results of the interrupted step are not stored: interrupted pre-processing leaves the position without pre-processed images, interrupted segmentation leaves the object classes that were being processed without objects, interrupted tracking leaves tracking links unchanged, interrupted measurements are not stored. The console tells what must be run again. Steps already completed are kept. Remaining positions and tasks are not processed</li>" +
+            "<li>Local copy operations (copy, send, update): stop at the next file; files already in place are not modified (an interrupted creation of a local copy leaves an incomplete local copy, which can be completed with Update from Original)</li>" +
+            "<li>Other tasks (e.g. export, training) are not interrupted: tasks that have not started are not run</li></ul>";
+
+    /**
+     * Stop button next to the progress bars (the layout of the panel is generated: it is re-built here)
+     */
+    private void addStopButton() {
+        stopButton.setEnabled(false);
+        stopButton.setMargin(new Insets(1, 6, 1, 6));
+        stopButton.setToolTipText(formatHint(STOP_HINT, true));
+        stopButton.addActionListener(e -> {
+            if (!running) return;
+            if (!Utils.promptBoolean("<html><body style='width: 450px'><b>Stop the running tasks?</b><br/><br/>"+STOP_HINT+"</body></html>", this)) return;
+            if (!running) return; // finished meanwhile
+            Core.requestStop();
+            stopButton.setEnabled(false);
+            setMessage("Stop requested: running tasks stop at the next stop point (e.g. after the current batch of predictions)");
+        });
+        GroupLayout l = new GroupLayout(progressAndConsolPanel);
+        progressAndConsolPanel.setLayout(l);
+        l.setHorizontalGroup(l.createParallelGroup(GroupLayout.Alignment.LEADING)
+                .addComponent(consoleJSP, GroupLayout.Alignment.TRAILING, GroupLayout.DEFAULT_SIZE, 826, Short.MAX_VALUE)
+                .addGroup(l.createSequentialGroup()
+                        .addGroup(l.createParallelGroup(GroupLayout.Alignment.LEADING)
+                                .addComponent(progressBar, GroupLayout.DEFAULT_SIZE, 760, Short.MAX_VALUE)
+                                .addComponent(subProgressBar, GroupLayout.DEFAULT_SIZE, 760, Short.MAX_VALUE))
+                        .addComponent(stopButton)));
+        l.setVerticalGroup(l.createSequentialGroup()
+                .addGroup(l.createParallelGroup(GroupLayout.Alignment.CENTER)
+                        .addGroup(l.createSequentialGroup()
+                                .addComponent(progressBar, GroupLayout.PREFERRED_SIZE, GroupLayout.DEFAULT_SIZE, GroupLayout.PREFERRED_SIZE)
+                                .addComponent(subProgressBar, GroupLayout.PREFERRED_SIZE, GroupLayout.DEFAULT_SIZE, GroupLayout.PREFERRED_SIZE))
+                        .addComponent(stopButton))
+                .addComponent(consoleJSP, GroupLayout.DEFAULT_SIZE, 184, Short.MAX_VALUE));
+    }
+
+    // ---------------------------------------------------------------- local copies of datasets
+    LocalCopies.LocalCopy openLocalCopy; // local copy of the open dataset, if any
+    boolean closingWindow = false;
+
+    /**
+     * @return true if the dataset {@param n} is open (its original, or its local copy)
+     */
+    private boolean isDatasetOpen(DatasetTree.DatasetTreeNode n) {
+        if (db==null || n==null) return false;
+        Path dir = n.getDir().toAbsolutePath().normalize();
+        if (db.getDatasetDir().toAbsolutePath().normalize().equals(dir)) return true;
+        return openLocalCopy!=null && openLocalCopy.original.equals(dir);
+    }
+
+    /**
+     * @return path of the open dataset in the dataset list (for a local copy: path of its original, or path in the group of local copies)
+     */
+    private Path getOpenDatasetRelativePath() {
+        if (db == null) return null;
+        Path dir = openLocalCopy != null ? openLocalCopy.original : db.getDatasetDir().toAbsolutePath().normalize();
+        Path wd = getWorkingDirectory() == null ? null : getWorkdingDirectoryAsPath().toAbsolutePath().normalize();
+        if (openLocalCopy != null && (wd == null || !dir.startsWith(wd) || !openLocalCopy.isOriginalAvailable())) return Paths.get(DatasetTree.LOCAL_COPY_GROUP, openLocalCopy.getName());
+        return wd == null ? dir : wd.relativize(dir);
+    }
+
+    /**
+     * @return true if the dataset is used by a local copy (on this computer or on another one)
+     */
+    private boolean isCheckedOut(DatasetTree.DatasetTreeNode n) {
+        if (n==null) return false;
+        if (n.getLocalCopyWithoutOriginal()!=null) return true;
+        LocalCopies.Status s = n.getLocalCopyStatus();
+        return s!=null && (s.state==LocalCopies.State.HERE || s.state==LocalCopies.State.ELSEWHERE);
+    }
+
+    /**
+     * When closing a local copy with changes that were not sent: asks whether to send them
+     * @return the local copy to send, or null
+     */
+    private LocalCopies.LocalCopy promptSendUnsentChanges(LocalCopies.LocalCopy copy) {
+        boolean unsent;
+        try {
+            unsent = LocalCopies.hasUnsentChanges(copy);
+        } catch (RuntimeException e) {
+            logger.error("Error checking unsent changes of local copy {}", copy.local, e);
+            return null;
+        }
+        if (!unsent) return null;
+        if (closingWindow) {
+            log("The local copy of "+copy.getName()+" has changes that were not sent to the original. They are kept in the local copy: "+copy.local);
+            return null;
+        }
+        if (!copy.isOriginalAvailable()) {
+            log("The local copy of "+copy.getName()+" has changes that were not sent to the original (original not available: "+copy.original+"). They are kept in the local copy");
+            return null;
+        }
+        if (Utils.promptBoolean("The local copy of "+copy.getName()+" has changes that were not sent to the original. Send them now?", this)) return copy;
+        log("Changes of the local copy of "+copy.getName()+" were not sent to the original. They are kept in the local copy (right-click on the dataset > Send to Original)");
+        return null;
+    }
+
+    @FunctionalInterface
+    private interface LocalCopyTask {
+        void run(boolean force) throws IOException;
+    }
+
+    /**
+     * Runs an operation on a local copy in the background. The dataset is closed during the operation and re-opened afterwards.
+     * If files were modified on both sides, the conflicting files are listed and the user is asked whether to overwrite them
+     * @param n dataset node (null: no dataset to close / reopen)
+     */
+    private void runLocalCopyTask(String name, DatasetTree.DatasetTreeNode n, LocalCopyTask task) {
+        runLocalCopyTask(name, n, task, false, null);
+    }
+
+    /**
+     * @param openOnSuccess if true the dataset is opened after the operation succeeded, even if it was not open before
+     */
+    private void runLocalCopyTask(String name, DatasetTree.DatasetTreeNode n, LocalCopyTask task, boolean openOnSuccess, String stopMessage) {
+        boolean wasOpen = n!=null && isDatasetOpen(n);
+        String relPath = n==null ? null : n.getRelativePath().toString();
+        if (wasOpen) {
+            promptSaveUnsavedChanges();
+            closeDataset(true);
+        }
+        setRunning(true);
+        setMessage(name+"...");
+        Thread t = new Thread(() -> {
+            boolean success = false;
+            try {
+                boolean force = false;
+                while (true) {
+                    try {
+                        task.run(force);
+                        success = true;
+                        break;
+                    } catch (java.util.concurrent.CancellationException e) {
+                        setMessage(name+": stopped. "+(stopMessage==null ? "Nothing was modified" : stopMessage));
+                        break;
+                    } catch (LocalCopies.ConflictException e) {
+                        if (force) throw e;
+                        boolean[] overwrite = new boolean[1];
+                        SwingUtilities.invokeAndWait(() -> overwrite[0] = promptConflicts(name, e));
+                        if (!overwrite[0]) {
+                            setMessage(name+": cancelled, nothing was modified");
+                            break;
+                        }
+                        force = true;
+                    }
+                }
+                if (success) setMessage(name+": done");
+            } catch (Throwable e) {
+                setMessage(name+" failed: "+e.getMessage());
+                logger.error(name+" failed", e);
+            } finally {
+                boolean open = wasOpen || (success && openOnSuccess);
+                SwingUtilities.invokeLater(() -> {
+                    setRunning(false);
+                    setProgress(0);
+                    populateDatasetTree();
+                    if (relPath!=null) {
+                        dsTree.setSelectedDatasetByRelativePath(relPath);
+                        if (open && db==null) openDataset(relPath, null, false);
+                    }
+                });
+            }
+        }, "BACMMAN local copy: "+name);
+        t.setDaemon(false);
+        t.start();
+    }
+
+    private boolean promptConflicts(String name, LocalCopies.ConflictException e) {
+        int max = 30;
+        String files = e.conflicts.stream().limit(max).collect(Collectors.joining("\n")) + (e.conflicts.size()>max ? "\n... ("+(e.conflicts.size()-max)+" more)" : "");
+        JTextArea area = new JTextArea(files, Math.min(12, e.conflicts.size()+1), 60);
+        area.setEditable(false);
+        JPanel panel = new JPanel(new BorderLayout(5, 5));
+        panel.add(new JLabel("<html>"+e.getMessage()+":</html>"), BorderLayout.NORTH);
+        panel.add(new JScrollPane(area), BorderLayout.CENTER);
+        panel.add(new JLabel("<html>Overwrite them "+(e.toLocal ? "with the version of the original" : "with the version of the local copy")+"?</html>"), BorderLayout.SOUTH);
+        return JOptionPane.showConfirmDialog(this, panel, name+": conflicts", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.OK_OPTION;
+    }
+
+    private void addLocalCopyMenuItems(JPopupMenu menu, DatasetTree.DatasetTreeNode n) {
+        if (n==null) return;
+        LocalCopies.LocalCopy copy = n.getLocalCopyWithoutOriginal();
+        LocalCopies.Status s = copy!=null ? null : n.getLocalCopyStatus();
+        if (copy==null && s==null) return;
+        if (copy==null && s.state == LocalCopies.State.HERE) copy = s.copy;
+        menu.addSeparator();
+        if (copy!=null) {
+            LocalCopies.LocalCopy c = copy;
+            boolean available = c.isOriginalAvailable();
+            String notAvailable = available ? "" : "<br/><b>Not available: the original cannot be accessed</b> ("+c.original+")";
+            addMenuItem(menu, "Send to Original...", "Lists the changes of the local copy (all selected), and copies the selected ones to the original. The dataset remains in use by the local copy.<br/>Files of the original that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are kept in the local copy and listed again the next time"+notAvailable, available,
+                    () -> runSelectiveSync("Send to original", n, c, false));
+            addMenuItem(menu, "Update from Original...", "Lists the changes of the original (e.g. files modified with Open Original; all selected), and copies the selected ones to the local copy.<br/>Files of the local copy that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are listed again the next time"+notAvailable, available,
+                    () -> runSelectiveSync("Update from original", n, c, true));
+            addMenuItem(menu, "Return to Original", "Sends the changes of the local copy to the original, then deletes the local copy: the dataset can be used again from any computer"+notAvailable, available, () -> {
+                if (Utils.promptBoolean("Send the changes of "+c.getName()+" to the original and delete the local copy?", this))
+                    runLocalCopyTask("Return to original", n, force -> LocalCopies.returnToOriginal(c, force, this, Core::isStopRequested));
+            });
+            addMenuItem(menu, "Discard Local Copy", "Deletes the local copy <b>without sending its changes</b> to the original, and releases the original", true, () -> {
+                boolean unsent = LocalCopies.hasUnsentChanges(c);
+                if (Utils.promptBoolean("Delete the local copy of "+c.getName()+(unsent ? " ? Changes that were not sent to the original will be LOST" : " ?"), this))
+                    runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));
+            });
+            if (n.getLocalCopyWithoutOriginal()==null && isDatasetOpen(n) && openLocalCopy==null) addMenuItem(menu, "Open Copy", "The original of the dataset is open (read-only mode): closes it and opens the local copy", true,
+                    () -> openDataset(n.getRelativePath().toString(), null, false, false));
+            else if (n.getLocalCopyWithoutOriginal()==null) addMenuItem(menu, "Open Original (Read-Only)", "Opens the original of the dataset in read-only mode, e.g. to compare it with the local copy", true,
+                    () -> openDataset(n.getRelativePath().toString(), null, true, true));
+        } else {
+            switch (s.state) {
+                case NONE:
+                    addMenuItem(menu, "Work on Local Copy...", "Copies the dataset to the local working directory ("+LocalCopies.getLocalWorkingDirectory()+") and marks the original as in use.<br/>Opening the dataset then opens the local copy: processing runs at the speed of the local disk. Changes are sent back with <em>Send to Original</em> or <em>Return to Original</em>.<br/>On other computers the dataset is opened in read-only mode until the local copy is returned.<br/>Useful for datasets stored on a network drive (NAS)", true,
+                            () -> workOnLocalCopy(n));
+                    break;
+                case ELSEWHERE:
+                    addMenuItem(menu, "Force Release", "The dataset is in use by a local copy: "+s.mark.describe()+".<br/>Removes the mark so that the dataset can be modified here. <b>Only if the local copy no longer exists or is not needed</b>: changes of the local copy that were not sent are lost (the local copy can no longer send them)", true, () -> {
+                        if (Utils.promptBoolean("Dataset "+n.getName()+" is in use by a local copy: "+s.mark.describe()+". Changes of this local copy that were not sent to the original will be lost. Force release?", this)) {
+                            try {
+                                LocalCopies.forceRelease(n.getDir());
+                                setMessage("Dataset "+n.getName()+" released");
+                            } catch (IOException e) {
+                                setMessage("Could not release dataset: "+e.getMessage());
+                                logger.error("Error releasing dataset", e);
+                            }
+                            populateDatasetTree();
+                        }
+                    });
+                    break;
+                case ORPHAN:
+                    LocalCopies.LocalCopy c = s.copy;
+                    addMenuItem(menu, "Discard Local Copy", "A local copy of this dataset exists on this computer ("+c.local+"), but the original was released from another computer: its changes can no longer be sent. Deletes the local copy", true, () -> {
+                        if (Utils.promptBoolean("Delete the local copy of "+c.getName()+" ("+c.local+") ?", this)) runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));
+                    });
+                    break;
+                default:
+            }
+        }
+    }
+
+    /**
+     * Lists the changes to synchronize (in the background), lets the user choose them, then synchronizes the selected ones
+     */
+    private void runSelectiveSync(String name, DatasetTree.DatasetTreeNode n, LocalCopies.LocalCopy c, boolean toLocal) {
+        LocalCopies.Selection[] selection = new LocalCopies.Selection[1];
+        runLocalCopyTask(name, n, force -> {
+            if (selection[0] == null) { // not when the synchronization is retried after a new conflict
+                setMessage(name+": listing changes...");
+                List<LocalCopies.Change> changes = LocalCopies.getChanges(c, toLocal);
+                if (changes.isEmpty()) {
+                    setMessage(name+": nothing to do, "+(toLocal ? "the local copy is up to date" : "the original is up to date"));
+                    return;
+                }
+                try {
+                    SwingUtilities.invokeAndWait(() -> selection[0] = promptChanges(name, changes, toLocal));
+                } catch (InterruptedException | java.lang.reflect.InvocationTargetException e) {
+                    throw new IOException(e);
+                }
+                if (selection[0] == null) {
+                    setMessage(name+": cancelled, nothing was modified");
+                    return;
+                }
+            }
+            if (toLocal) LocalCopies.update(c, force, selection[0], this, Core::isStopRequested);
+            else LocalCopies.send(c, force, selection[0], this, Core::isStopRequested);
+        });
+    }
+
+    /**
+     * @return selected changes, null if cancelled
+     */
+    private LocalCopies.Selection promptChanges(String name, List<LocalCopies.Change> changes, boolean toLocal) {
+        boolean[] selected = new boolean[changes.size()];
+        Arrays.fill(selected, true);
+        String[] columns = {"", "Change", "File", "Size"};
+        javax.swing.table.AbstractTableModel model = new javax.swing.table.AbstractTableModel() {
+            @Override public int getRowCount() { return changes.size(); }
+            @Override public int getColumnCount() { return columns.length; }
+            @Override public String getColumnName(int c) { return columns[c]; }
+            @Override public Class<?> getColumnClass(int c) { return c == 0 ? Boolean.class : String.class; }
+            @Override public boolean isCellEditable(int r, int c) { return c == 0; }
+            @Override public Object getValueAt(int r, int c) {
+                LocalCopies.Change ch = changes.get(r);
+                switch (c) {
+                    case 0: return selected[r];
+                    case 1: {
+                        String k = ch.kind == LocalCopies.Change.Kind.NEW ? "New" : (ch.kind == LocalCopies.Change.Kind.DELETED ? "Deleted" : "Modified");
+                        return ch.conflict ? k + " (conflict)" : k;
+                    }
+                    case 2: return ch.getDisplayPath();
+                    default: return ch.kind == LocalCopies.Change.Kind.DELETED || ch.isConfiguration() ? "" : bacmman.core.localcopy.DatasetSync.formatSize(ch.size);
+                }
+            }
+            @Override public void setValueAt(Object v, int r, int c) {
+                if (c == 0) {
+                    selected[r] = Boolean.TRUE.equals(v);
+                    fireTableRowsUpdated(r, r);
+                }
+            }
+        };
+        JTable table = new JTable(model);
+        table.setAutoCreateRowSorter(true);
+        table.getColumnModel().getColumn(0).setMaxWidth(30);
+        table.getColumnModel().getColumn(1).setPreferredWidth(130);
+        table.getColumnModel().getColumn(1).setMaxWidth(170);
+        table.getColumnModel().getColumn(2).setPreferredWidth(480);
+        table.getColumnModel().getColumn(3).setPreferredWidth(80);
+        table.getColumnModel().getColumn(3).setMaxWidth(110);
+        String conflictTip = toLocal ? "Modified in the local copy since the last synchronization: the modification of the local copy is lost if selected" : "Modified in the original since the last synchronization: the modification of the original is lost if selected";
+        javax.swing.table.DefaultTableCellRenderer renderer = new javax.swing.table.DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable t, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
+                Component comp = super.getTableCellRendererComponent(t, value, isSelected, hasFocus, row, column);
+                LocalCopies.Change ch = changes.get(t.convertRowIndexToModel(row));
+                if (!isSelected) comp.setForeground(ch.conflict ? new Color(190, 30, 30) : t.getForeground());
+                setToolTipText(ch.conflict ? conflictTip : (ch.isConfiguration() ? "Configuration of the dataset. Usually sent with the files it describes (e.g. new object classes)" : null));
+                return comp;
+            }
+        };
+        for (int c = 1; c < columns.length; ++c) table.getColumnModel().getColumn(c).setCellRenderer(renderer);
+        JLabel summary = new JLabel();
+        Runnable updateSummary = () -> {
+            long n = 0, bytes = 0, conflicts = 0;
+            for (int i = 0; i < selected.length; ++i) {
+                if (!selected[i]) continue;
+                ++n;
+                bytes += changes.get(i).size;
+                if (changes.get(i).conflict) ++conflicts;
+            }
+            summary.setText("<html>"+n+" / "+changes.size()+" selected ("+bacmman.core.localcopy.DatasetSync.formatSize(bytes)+" to copy)"+(conflicts > 0 ? ". <font color='#be1e1e'>"+conflicts+" selected conflict(s) will be overwritten</font>" : "")+"</html>");
+        };
+        model.addTableModelListener(e -> updateSummary.run());
+        updateSummary.run();
+        JButton all = new JButton("Select All"), none = new JButton("Select None"), selectedRows = new JButton("Toggle Highlighted Rows");
+        all.addActionListener(e -> { Arrays.fill(selected, true); model.fireTableDataChanged(); });
+        none.addActionListener(e -> { Arrays.fill(selected, false); model.fireTableDataChanged(); });
+        selectedRows.setToolTipText("Selects or unselects the rows highlighted in the table (e.g. all files of a position: click on the first row, then shift-click on the last row)");
+        selectedRows.addActionListener(e -> {
+            int[] rows = table.getSelectedRows();
+            if (rows.length == 0) return;
+            boolean value = !selected[table.convertRowIndexToModel(rows[0])];
+            for (int r : rows) selected[table.convertRowIndexToModel(r)] = value;
+            model.fireTableDataChanged();
+        });
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        buttons.add(all);
+        buttons.add(none);
+        buttons.add(selectedRows);
+        JPanel south = new JPanel(new BorderLayout(4, 4));
+        south.add(buttons, BorderLayout.NORTH);
+        south.add(summary, BorderLayout.SOUTH);
+        JLabel header = new JLabel("<html>"+(toLocal ? "Changes of the original to copy to the local copy:" : "Changes of the local copy to send to the original:")
+                +"<br/>Unselected changes are left as they are and listed again the next time. Files of a position that are partially selected may be inconsistent (e.g. objects without their measurements).</html>");
+        JScrollPane sp = new JScrollPane(table);
+        sp.setPreferredSize(new Dimension(800, Math.min(420, 60 + 18 * changes.size())));
+        JPanel panel = new JPanel(new BorderLayout(5, 5));
+        panel.add(header, BorderLayout.NORTH);
+        panel.add(sp, BorderLayout.CENTER);
+        panel.add(south, BorderLayout.SOUTH);
+        if (JOptionPane.showConfirmDialog(this, panel, name, JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return null;
+        if (table.isEditing()) table.getCellEditor().stopCellEditing();
+        List<LocalCopies.Change> res = new ArrayList<>();
+        for (int i = 0; i < selected.length; ++i) if (selected[i]) res.add(changes.get(i));
+        if (res.isEmpty()) return null;
+        return LocalCopies.Selection.of(res);
+    }
+
+    private void addMenuItem(JPopupMenu menu, String name, String hint, boolean enabled, Runnable action) {
+        JMenuItem item = new JMenuItem(name);
+        item.setToolTipText(formatHint(hint, true));
+        item.setEnabled(enabled);
+        item.addActionListener(e -> action.run());
+        menu.add(item);
+    }
+
+    private void workOnLocalCopy(DatasetTree.DatasetTreeNode n) {
+        JCheckBox copyPP = new JCheckBox("Copy pre-processed images", false);
+        copyPP.setToolTipText(formatHint("If not selected, pre-processed images are read from the original (network drive) and written there by pre-processing", true));
+        JCheckBox copyInput = new JCheckBox("Copy input images", false);
+        copyInput.setToolTipText(formatHint("If not selected, input (raw) images are read from their location (e.g. network drive): they are only read by pre-processing", true));
+        JPanel panel = new JPanel(new GridLayout(0, 1, 2, 2));
+        panel.add(new JLabel("<html>Copy dataset <b>"+n.getName()+"</b> to the local working directory:<br/>"+LocalCopies.getLocalWorkingDirectory()+"</html>"));
+        panel.add(copyPP);
+        panel.add(copyInput);
+        if (JOptionPane.showConfirmDialog(this, panel, "Work on Local Copy", JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) return;
+        LocalCopies.Options options = new LocalCopies.Options(copyInput.isSelected(), copyPP.isSelected());
+        runLocalCopyTask("Copy to local working directory", n, force -> LocalCopies.create(n.getDir(), options, this, Core::isStopRequested), true,
+                "The local copy is incomplete: use Update from Original to complete it, or Discard Local Copy");
+    }
+
     private void populateDatasetTree() {
         dsTree.setWorkingDirectory(getWorkdingDirectoryAsPath(), ProgressCallback.get(this));
     }

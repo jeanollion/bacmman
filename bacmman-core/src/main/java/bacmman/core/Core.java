@@ -55,6 +55,42 @@ public class Core {
     public static final Logger logger = LoggerFactory.getLogger(Core.class);
     public static boolean enableTrackMate = true;
     public static int PRE_PROCESSING_WINDOW = 100;
+    private static volatile boolean stopRequested;
+
+    /**
+     * Asks running tasks to stop at the next point where they can stop safely (e.g. processing: after the current position; queued tasks are not run)
+     */
+    public static void requestStop() {
+        stopRequested = true;
+    }
+
+    public static boolean isStopRequested() {
+        return stopRequested;
+    }
+
+    /**
+     * Stop point of long computations (e.g. between batches of deep-learning predictions): throws a {@link StopException} if a stop was requested.
+     * Code that catches exceptions to continue with the next items must let {@link StopException} through, and must not store partial results
+     */
+    public static void checkStop() {
+        if (stopRequested) throw new StopException();
+    }
+
+    /**
+     * Thrown at stop points when the user asked to stop running tasks
+     */
+    public static class StopException extends RuntimeException {
+        public StopException() {
+            super("Stopped by user");
+        }
+    }
+
+    /**
+     * Called when new tasks start
+     */
+    public static void resetStopRequest() {
+        stopRequested = false;
+    }
     private static ImageJ ij;
     private static OpService opService;
     private static volatile Core core;

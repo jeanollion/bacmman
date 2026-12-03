@@ -460,9 +460,18 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
         publish("number of subtasks: "+countSubtasks());
         if (processing) {
             try {
-                for (String position : positionsToProcess) {
+                for (int pIdx = 0; pIdx < positionsToProcess.size(); ++pIdx) {
+                    String position = positionsToProcess.get(pIdx);
+                    if (Core.isStopRequested()) { // stops between positions, so that no position is partially processed
+                        publish("Stopped by user: "+(positionsToProcess.size()-pIdx)+" position(s) not processed: "+positionsToProcess.subList(pIdx, positionsToProcess.size()));
+                        break;
+                    }
                     try {
                         process(position, deleteAllPosition, selection, preProcessingMemoryThreshold);
+                    } catch (Core.StopException e) {
+                        publish("Stopped by user during position "+position+": "+(stopState==null ? "" : stopState));
+                        if (pIdx+1 < positionsToProcess.size()) publish("Positions not processed: "+positionsToProcess.subList(pIdx+1, positionsToProcess.size()));
+                        break;
                     } catch (MultipleException e) {
                         errors.addExceptions(e.getExceptions());
                     } catch (Throwable e) {
@@ -511,7 +520,10 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
     }
 
 
+    private String stopState; // state of the position if processing is stopped during the current step
+
     private void process(String position, boolean deleteAllPosition, Selection selection, double preProcessingMemoryThreshold) {
+        stopState = null;
         publish("Dataset" + getDBName()+ " Position: "+position);
         String positionLabel = "Position #"+db.getExperiment().getPositionIdx(position); // progress messages: index is shorter than name
         logger.debug("position: {} delete all position: {}", position, deleteAllPosition);
@@ -522,9 +534,13 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
             setProgressMessage(positionLabel+" · Pre-Processing");
             logger.info("Pre-Processing: DB: {}, Position: {}", getDBName(), position);
             try {
+                stopState = "pre-processing was interrupted: the position has no pre-processed images and no objects (pre-processing must be run again)";
                 Processor.preProcessImages(db.getExperiment().getPosition(position), db.getDao(position), !deleteAllPosition, preProcessingMemoryThreshold, this);
                 boolean createRoot = true; //segmentAndTrack || trackOnly || generateTrackImages;
                 if (createRoot) Processor.getOrCreateRootTrack(db.getDao(position)); // will set opened pre-processed images to root -> no need to open them once again in further steps
+            } catch (Core.StopException e) { // clean state: no partial pre-processed images
+                if (db.getExperiment().getPosition(position).inputImagesInstantiated()) db.getExperiment().getPosition(position).getInputImages().deleteFromDAO();
+                throw e;
             } catch (IOException e) {
                 if (db.getExperiment().getPosition(position).inputImagesInstantiated()) db.getExperiment().getPosition(position).getInputImages().deleteFromDAO(); // erase pre-processed images that where temporarily saved
                 throw new RuntimeException(e);
@@ -549,11 +565,17 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
-            for (int s : structures) { // TODO take code from processor
+            for (int sIdx = 0; sIdx<structures.length; ++sIdx) { // TODO take code from processor
+                int s = structures[sIdx];
+                String ocNames = IntStream.of(structures).skip(sIdx).mapToObj(oc -> db.getExperiment().getStructure(oc).getName()).collect(Collectors.joining(", "));
+                stopState = trackOnly ? "tracking of object class(es): "+ocNames+" was not done: their tracking links are unchanged"
+                        : "processing of object class(es): "+ocNames+" was not done: they have no objects in this position (processing must be run again)";
                 publish("Processing object class: "+s);
                 setProgressMessage(positionLabel+" · "+(trackOnly ? "Tracking" : "Processing")+" of: "+db.getExperiment().getStructure(s).getName());
                 try {
                     executeProcessingScheme(root, s, trackOnly, selection!=null, selection, this);
+                } catch (Core.StopException e) {
+                    throw e;
                 } catch (MultipleException e) {
                     ok = false;
                     errors.addExceptions(e.getExceptions());
@@ -606,6 +628,7 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
             publish("Measurements...");
             setProgressMessage(positionLabel+" · Measurements");
             logger.info("Measurements: DB: {}, Position: {}", getDBName(), position);
+            stopState = "measurements were interrupted: they are not stored for this position"+(measurementMode== Processor.MEASUREMENT_MODE.ERASE_ALL ? " (previous measurements were erased)" : " (previous measurements are kept)")+": measurements must be run again";
             Processor.performMeasurements(db.getDao(position), measurementMode, selection, this); // increments progress once per call object class + once for storing
             //publishMemoryUsage("After Measurements");
         }

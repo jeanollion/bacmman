@@ -101,6 +101,10 @@ public interface Task<T extends Task<T>> {
         for (Task t : tasks) t.setProgressTracker(progress);
         for (int i = 0; i<tasks.size(); ++i) {
             //if (ui!=null && i==0) ui.setRunning(true);
+            if (Core.isStopRequested()) {
+                if (ui!=null) ui.setMessage("Stopped: "+(tasks.size()-i)+" task(s) not run");
+                break;
+            }
             tasks.get(i).initDB();
             final int ii = i;
             Consumer<FileProgressLogger> setLF = l->{if (l.getLogFile()==null) l.setLogFile(Paths.get(tasks.get(ii).getDir(),"Log.txt").toString());};
@@ -142,6 +146,11 @@ public interface Task<T extends Task<T>> {
         for (Task t : tasks) t.setProgressTracker(progress);
         DefaultWorker.execute(i -> {
             //if (ui!=null && i==0) ui.setRunning(true);
+            if (Core.isStopRequested()) { // stop requested: remaining tasks are not run
+                if (ui!=null) ui.setMessage("Stopped: task not run: "+tasks.get(i));
+                if (ui!=null && i==tasks.size()-1) ui.setRunning(false);
+                return "";
+            }
             tasks.get(i).initDB();
             Consumer<FileProgressLogger> setLF = l->{if (l.getLogFile()==null) l.setLogFile(Paths.get(tasks.get(i).getDir(),"Log.txt").toString());};
             Consumer<FileProgressLogger> unsetLF = l->l.setLogFile(null);
