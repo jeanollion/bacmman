@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -89,8 +90,10 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
                 if (!Files.exists(dir)) {
                     try {
                         Files.createDirectories(dir);
+                    } catch (FileAlreadyExistsException e) { // reported as non-existing, but cannot be created because it exists
+                        throw new RuntimeException("Cannot access object folder: "+dir+" : it exists but cannot be read as a folder. On a network drive this indicates a connection problem (e.g. stale file handle after a process was interrupted, or server not responding): check the connection to the drive or remount it. On Windows: the folder may be pending deletion because a file is still in use by another program", e);
                     } catch (IOException e) {
-                        throw new RuntimeException("Cannot create object folder: "+dir+" (on Windows: the folder may be pending deletion because a file is still in use by another program, or access is denied)", e);
+                        throw new RuntimeException("Cannot create object folder: "+dir+" (access denied, or on Windows: the folder may be pending deletion because a file is still in use by another program)", e);
                     }
                 }
             }

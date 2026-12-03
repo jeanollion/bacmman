@@ -1664,6 +1664,15 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         });
     }
 
+    private static void timed(String step, Runnable r) {
+        long t0 = System.currentTimeMillis();
+        try {
+            r.run();
+        } finally {
+            logger.debug("open dataset: {} in {}ms", step, System.currentTimeMillis() - t0);
+        }
+    }
+
     public void openDataset(String relPath, String workingDirectory, boolean readOnly) {
         if (db!=null) closeDataset();
         //long t0 = System.currentTimeMillis();
@@ -1681,8 +1690,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         if (n==null) return;
         this.setSelectedExperiment(relPath);
 
+        long tOpen = System.currentTimeMillis();
         try {
             db = MasterDAOFactory.getDAO(n.getDir());
+            logger.debug("open dataset: get DAO in {}ms", System.currentTimeMillis() - tOpen);
         } catch (NoSuchMethodException | InvocationTargetException | InstantiationException | IllegalAccessException e) {
             if (configurationLibrary!=null) configurationLibrary.setDB(null);
             setMessage("Error while instantiating database: "+e.getMessage());
@@ -1704,8 +1715,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             return;
         }
         if (!readOnly) { // locks all positions
-            db.lockPositions();
-            for (String p : db.getExperiment().getPositionsAsString()) if (db.getDao(p).isReadOnly()) setMessage("Position: "+p+" could not be locked. it may be used by another process. All changes on segmented objects of this position won't be saved");
+            timed("lock positions", () -> {
+                db.lockPositions();
+                for (String p : db.getExperiment().getPositionsAsString()) if (db.getDao(p).isReadOnly()) setMessage("Position: "+p+" could not be locked. it may be used by another process. All changes on segmented objects of this position won't be saved");
+            });
         }
         logger.info("Dataset found in db: {} ", db.getDBName());
         if (db.isConfigurationReadOnly()) {
@@ -1716,21 +1729,33 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             logger.debug("Config file could be locked");
             setMessage("Dataset: "+db.getDBName()+" open");
             String outputImageDir = db.getExperiment().getOutputImageDirectory();
-            if (outputImageDir != null && Core.getCore().getDockerGateway() != null) Core.getCore().getDockerGateway().deleteDataLeftovers(Paths.get(outputImageDir));
-            if (outputImageDir != null) DiskBackedImageManagerProvider.clearTempFiles(Paths.get(outputImageDir), Arrays.asList(db.getExperiment().getPositionsAsString())); // leftover temporary files (e.g. after a crash)
+            if (outputImageDir != null) { // leftover temporary files (e.g. after a crash). in background: may be slow on network drives
+                Path outDir = Paths.get(outputImageDir);
+                List<String> positions = Arrays.asList(db.getExperiment().getPositionsAsString());
+                DockerGateway dockerGateway = Core.getCore().getDockerGateway();
+                DiskBackedImageManagerProvider.runCleanupInBackground("temporary files of " + db.getDBName(), () -> {
+                    if (dockerGateway != null) timed("cleanup: docker data leftovers", () -> dockerGateway.deleteDataLeftovers(outDir));
+                    timed("cleanup: temporary files", () -> DiskBackedImageManagerProvider.clearTempFiles(outDir, positions));
+                });
+            }
         }
         if (safeMode.getSelected()) db.setSafeMode(true);
-        updateConfigurationTree();
-        populateActionStructureList();
-        populateActionPositionList();
-        populateTestPositionJCB();
+        timed("update configuration tree", this::updateConfigurationTree);
+        timed("populate action lists", () -> {
+            populateActionStructureList();
+            populateActionPositionList();
+            populateTestPositionJCB();
+        });
         reloadObjectTrees=true;
-        populateSelections();
-        updateDisplayRelatedToXPSet();
-        datasetListValueChanged(null);
-        setObjectClassJCB(interactiveStructure, true);
-        populateTestObjectClassJCB();
+        timed("populate selections", this::populateSelections);
+        timed("update display", () -> {
+            updateDisplayRelatedToXPSet();
+            datasetListValueChanged(null);
+            setObjectClassJCB(interactiveStructure, true);
+        });
+        timed("populate test object classes", this::populateTestObjectClassJCB);
         if (configurationLibrary!=null) configurationLibrary.setDB(db);
+        logger.debug("open dataset: total {}ms", System.currentTimeMillis() - tOpen);
         // in case Output path is modified in configuration -> need some reload
         FileChooser outputPath = (FileChooser)db.getExperiment().getChildren().stream().filter(p->p.getName().equals("Output Path")).findAny().get();
         outputPath.addListener((FileChooser source) -> {

@@ -18,6 +18,8 @@ import java.nio.file.StandardOpenOption;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +30,49 @@ import java.util.stream.Stream;
 
 public class DiskBackedImageManagerProvider {
     static final Logger logger = LoggerFactory.getLogger(DiskBackedImageManagerProvider.class);
+    /**
+     * Cleanup of temporary files (write lock) and creation of temporary directories (read lock) are mutually exclusive, so that a cleanup running in background never removes files or directories being created
+     */
+    static final ReentrantReadWriteLock CLEANUP_LOCK = new ReentrantReadWriteLock();
+
+    /**
+     * Runs {@param cleanup} in a background thread, so that a slow file system (e.g. network drive) does not block the caller.
+     * Until it ends, creation of temporary directories (see {@link #getTempDirectory(Path, boolean)}, {@link #createOwnedDirectory(Path, String)}) waits.
+     * Returns once the cleanup holds the lock.
+     */
+    public static void runCleanupInBackground(String name, Runnable cleanup) {
+        CountDownLatch locked = new CountDownLatch(1);
+        Thread t = new Thread(() -> {
+            CLEANUP_LOCK.writeLock().lock();
+            locked.countDown();
+            long t0 = System.currentTimeMillis();
+            try {
+                cleanup.run();
+            } catch (Throwable e) {
+                logger.error("Error during cleanup: {}", name, e);
+            } finally {
+                CLEANUP_LOCK.writeLock().unlock();
+                logger.debug("cleanup: {} done in {}ms", name, System.currentTimeMillis() - t0);
+            }
+        }, "cleanup: " + name);
+        t.setDaemon(true);
+        t.start();
+        try {
+            locked.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    static void lockForCreation() {
+        if (CLEANUP_LOCK.isWriteLocked() && !CLEANUP_LOCK.isWriteLockedByCurrentThread()) logger.debug("waiting for cleanup of temporary files to end...");
+        CLEANUP_LOCK.readLock().lock();
+    }
+
+    static void unlockForCreation() {
+        CLEANUP_LOCK.readLock().unlock();
+    }
+
     final Map<String, DiskBackedImageManager> managers = new HashMapGetCreate.HashMapGetCreateRedirected<>(DiskBackedImageManagerImpl::new);
 
     public synchronized boolean waitFreeMemory() {
@@ -121,6 +166,16 @@ public class DiskBackedImageManagerProvider {
      * @return directory of the temporary images of pre-processing of position {@param position} (see {@link bacmman.data_structure.dao.DiskBackedTempImageDAO})
      */
     public static String getPreProcessingTempDirectory(Path outputImageDir, String position, boolean createIfNotExisting) {
+        if (!createIfNotExisting) return getPreProcessingTempDirectoryImpl(outputImageDir, position, false);
+        lockForCreation();
+        try {
+            return getPreProcessingTempDirectoryImpl(outputImageDir, position, true);
+        } finally {
+            unlockForCreation();
+        }
+    }
+
+    private static String getPreProcessingTempDirectoryImpl(Path outputImageDir, String position, boolean createIfNotExisting) {
         String tmp = getTempDirectory(outputImageDir, createIfNotExisting);
         if (tmp == null) return null;
         Path dir = Paths.get(tmp, "preprocessing_" + position);
@@ -142,6 +197,15 @@ public class DiskBackedImageManagerProvider {
      */
     public static void clearTempFiles(Path outputImageDir, Iterable<String> positions) {
         if (outputImageDir == null) return;
+        CLEANUP_LOCK.writeLock().lock();
+        try {
+            clearTempFilesImpl(outputImageDir, positions);
+        } finally {
+            CLEANUP_LOCK.writeLock().unlock();
+        }
+    }
+
+    private static void clearTempFilesImpl(Path outputImageDir, Iterable<String> positions) {
         DiskBackedImageManager.clearDiskBackedImageFiles(getTempDirectory(outputImageDir, false));
         for (String p : positions) {
             DiskBackedImageManager.clearDiskBackedImageFiles(getTempDirectory(outputImageDir.resolve(p), false));
@@ -195,7 +259,12 @@ public class DiskBackedImageManagerProvider {
      * @param prefix prefix of the directory name, allowing to identify directories created by a given component (see {@link #deleteUnusedDirectories(Path, Predicate, Predicate)})
      */
     public static OwnedDirectory createOwnedDirectory(Path parent, String prefix) throws IOException {
-        return new OwnedDirectory(parent.resolve(prefix + bacmman.data_structure.dao.UUID.get().toHexString()));
+        lockForCreation();
+        try {
+            return new OwnedDirectory(parent.resolve(prefix + bacmman.data_structure.dao.UUID.get().toHexString()));
+        } finally {
+            unlockForCreation();
+        }
     }
 
     /**
@@ -204,7 +273,17 @@ public class DiskBackedImageManagerProvider {
      * @param isLeftoverIfNoLock decides for directories without lock file (e.g. lock not supported by the file system, or created by a previous version): removed only if it returns true
      */
     public static void deleteUnusedDirectories(Path parent, Predicate<Path> candidate, Predicate<Path> isLeftoverIfNoLock) {
-        if (parent == null || !Files.isDirectory(parent)) return;
+        if (parent == null) return;
+        CLEANUP_LOCK.writeLock().lock();
+        try {
+            deleteUnusedDirectoriesImpl(parent, candidate, isLeftoverIfNoLock);
+        } finally {
+            CLEANUP_LOCK.writeLock().unlock();
+        }
+    }
+
+    private static void deleteUnusedDirectoriesImpl(Path parent, Predicate<Path> candidate, Predicate<Path> isLeftoverIfNoLock) {
+        if (!Files.isDirectory(parent)) return;
         try (Stream<Path> s = Files.list(parent)) {
             s.filter(Files::isDirectory).filter(candidate).forEach(dir -> {
                 if (OWNED_DIRS.contains(dir.toAbsolutePath().normalize())) return; // in use by this process
@@ -248,6 +327,15 @@ public class DiskBackedImageManagerProvider {
      */
     public static void removeEmptyTempDirectories(Path outputImageDir, Iterable<String> positions) {
         if (outputImageDir == null) return;
+        CLEANUP_LOCK.writeLock().lock();
+        try {
+            removeEmptyTempDirectoriesImpl(outputImageDir, positions);
+        } finally {
+            CLEANUP_LOCK.writeLock().unlock();
+        }
+    }
+
+    private static void removeEmptyTempDirectoriesImpl(Path outputImageDir, Iterable<String> positions) {
         boolean local = getLocalTempRoot() != null;
         for (String p : positions) {
             deleteIfEmpty(getPreProcessingTempDir(outputImageDir, p));
@@ -265,6 +353,15 @@ public class DiskBackedImageManagerProvider {
     }
 
     public static void deleteIfEmpty(Path dir) {
+        CLEANUP_LOCK.writeLock().lock();
+        try {
+            deleteIfEmptyImpl(dir);
+        } finally {
+            CLEANUP_LOCK.writeLock().unlock();
+        }
+    }
+
+    private static void deleteIfEmptyImpl(Path dir) {
         if (!Files.isDirectory(dir)) return;
         try (Stream<Path> s = Files.list(dir)) {
             if (s.findAny().isPresent()) return;
@@ -298,15 +395,19 @@ public class DiskBackedImageManagerProvider {
      */
     public static String getTempDirectory(Path parent, boolean createIfNotExisting) {
         Path tmp = getTempParent(parent).resolve("tmp");
-        if (!Files.exists(tmp)) {
-            if (createIfNotExisting) {
+        if (!createIfNotExisting) return Files.exists(tmp) ? tmp.toString() : null;
+        lockForCreation();
+        try {
+            if (!Files.exists(tmp)) {
                 try {
                     Files.createDirectories(tmp);
                 } catch (IOException e) {
                     throw new RuntimeException("Error creating temp directory for DiskBackedManager", e);
                 }
-            } else return null;
+            }
+            return tmp.toString();
+        } finally {
+            unlockForCreation();
         }
-        return tmp.toString();
     }
 }
