@@ -257,14 +257,16 @@ public class DatasetTree {
     static String getLocalCopyDescription(DatasetTreeNode n) {
         if (n.getLocalCopyWithoutOriginal() != null) {
             LocalCopies.LocalCopy c = n.getLocalCopyWithoutOriginal();
-            return "<b>Local copy</b>: " + c.local + "<br/>Original: " + c.original + (c.isOriginalAvailable() ? " (not in the working directory)" : " (<b>not available</b>)")
+            return "<b>" + (c.isShared() ? "Shared" : "Exclusive") + " local copy</b>: " + c.local + "<br/>Original: " + c.original + (c.isOriginalAvailable() ? " (not in the working directory)" : " (<b>not available</b>)")
                     + "<br/>Last synchronization: " + LocalCopies.formatDate(c.getLastSynchronization());
         }
         LocalCopies.Status s = getLocalCopyStatus(n);
         if (s == null) return null;
         switch (s.state) {
             case HERE:
-                return "<b>Local copy on this computer</b>: " + s.copy.local + "<br/>Opening the dataset opens the local copy. Last sent to original: " + LocalCopies.formatDate(s.copy.lastSent)
+                return "<b>" + (s.copy.isShared() ? "Shared" : "Exclusive") + " local copy on this computer</b>: " + s.copy.local
+                        + (s.copy.isShared() ? (s.mark == null ? "<br/>The original can be modified elsewhere: changes are reconciled at synchronization" : "<br/>The original is held by an exclusive local copy: " + s.mark.describe()) : "<br/>The original is read-only elsewhere")
+                        + "<br/>Opening the dataset opens the local copy. Last sent to original: " + LocalCopies.formatDate(s.copy.lastSent)
                         + "<br/>Last update from original: " + LocalCopies.formatDate(s.copy.lastUpdated);
             case ELSEWHERE:
                 return "<b>In use</b>: " + s.mark.describe() + "<br/>The dataset is opened in read-only mode";

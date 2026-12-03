@@ -168,4 +168,56 @@ public class DatasetSyncTest {
         assertEquals("old b", read(dir2.resolve("xy01/b.db")));
         assertFalse(Files.exists(dir2.resolve("xy01/b.db" + DatasetSync.SYNCING_SUFFIX)));
     }
+
+    static class RecordingDisplay implements bacmman.ui.logger.ProgressDisplay {
+        final java.util.List<Integer> progress = new java.util.ArrayList<>();
+        final java.util.List<String> texts = new java.util.ArrayList<>();
+        @Override public void setProgress(int i) { progress.add(i); }
+        @Override public void setMessage(String message) { }
+        @Override public void setRunning(boolean running) { }
+        @Override public boolean isGUI() { return false; }
+        @Override public void setProgressMessage(String text) { texts.add(text); }
+    }
+
+    @Test
+    public void largeFileProgressAndCancel() throws IOException {
+        Root r = makeRoot();
+        Path big = r.original.resolve("Output/xy01/pre_processed/big.tif");
+        byte[] content = new byte[(int) (5 * DatasetSync.CHUNK + 12345)];
+        new java.util.Random(1).nextBytes(content);
+        Files.write(big, content);
+        Files.setLastModifiedTime(big, FileTime.fromMillis(1_500_000_000_000L));
+        // cancelled in the middle of the large file: nothing is modified, no partial copy left
+        Manifest m = new Manifest();
+        Plan p = DatasetSync.plan(r, true, m);
+        RecordingDisplay d = new RecordingDisplay();
+        DatasetSync.Progress pr = new DatasetSync.Progress(d, p.getWork());
+        AtomicInteger calls = new AtomicInteger();
+        try {
+            DatasetSync.execute(p, m, pr, () -> {
+                if (d.texts.stream().anyMatch(t -> t != null && t.contains("big.tif ("))) return calls.incrementAndGet() > 2; // stops after 2 chunks of the large file
+                return false;
+            });
+            fail("should be cancelled");
+        } catch (CancellationException e) {
+            // expected
+        }
+        assertFalse(Files.exists(r.local.resolve("Output/xy01/pre_processed/big.tif")));
+        try (java.util.stream.Stream<Path> s = Files.walk(r.local)) {
+            assertFalse("no partial copy left", s.anyMatch(f -> f.toString().endsWith(DatasetSync.SYNCING_SUFFIX)));
+        }
+        // complete synchronization: progress is reported within the large file, content and modification time are kept
+        d.progress.clear();
+        d.texts.clear();
+        p = DatasetSync.plan(r, true, m);
+        pr = new DatasetSync.Progress(d, p.getWork());
+        DatasetSync.execute(p, m, pr, null);
+        Path copied = r.local.resolve("Output/xy01/pre_processed/big.tif");
+        assertArrayEquals(content, Files.readAllBytes(copied));
+        assertEquals(1_500_000_000_000L, Files.getLastModifiedTime(copied).toMillis());
+        assertEquals(100, (int) d.progress.get(d.progress.size() - 1));
+        assertTrue("progress within the large file: " + d.progress, d.progress.size() >= 5);
+        for (int i = 1; i < d.progress.size(); ++i) assertTrue("progress increases: " + d.progress, d.progress.get(i) >= d.progress.get(i - 1));
+        assertTrue(DatasetSync.plan(r, true, m).isEmpty());
+    }
 }

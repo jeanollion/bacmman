@@ -48,6 +48,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.util.stream.IntStream;
+import bacmman.utils.LockFile;
 import java.util.stream.Stream;
 
 /**
@@ -71,8 +72,7 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
     public final boolean readOnly;
     protected boolean safeMode;
     protected boolean pendingChanges; // safe mode: uncommitted modifications in object DBs
-    private java.nio.channels.FileLock lock;
-    private FileChannel lockChannel;
+    private LockFile lock;
     public MapDBObjectDAO(MasterDAO<String, ? extends ObjectDAO<String>> mDAO, String positionName, String outputDir, boolean readOnly) {
         this.mDAO=mDAO;
         this.positionName=positionName;
@@ -112,29 +112,15 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
         return p.resolve(".lock");
         //return FileSystems.getDefault().getPath(new File(dir).getParent(), ".lock");
     }
-    protected synchronized boolean lock() {
-        if (lock!=null) return true;
-        try {
-            Path p = getLockedFilePath();
-            //logger.debug("locking position: {}, lock file exists: {}", getPositionName(), Files.exists(p));
-            lockChannel = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            lock = lockChannel.tryLock();
-            //logger.debug("locking position: {}, locked: {}", getPositionName(), lock!=null);
-            if (Files.exists(p)) p.toFile().deleteOnExit(); // shutdown hook
-        } catch (IOException|OverlappingFileLockException ex) {
-            logger.debug("error locking position: "+getPositionName(), ex);
-            return false;
-        }
+    protected synchronized boolean lock() { // lock can only be called at creation to be consistent with readonly. to lock a readonly dao re-create it
+        if (lock!=null && lock.isHeld()) return true;
+        Path p = getLockedFilePath();
+        lock = LockFile.tryAcquire(p);
         if (lock==null) {
-            if (lockChannel!=null) {
-                try {
-                    lockChannel.close();
-                } catch (IOException ex) {
-                    return false;
-                } 
-            } 
-            return false;
-        } else return true;
+            String holder = LockFile.getHolder(p);
+            logger.info("position {} could not be locked{}", getPositionName(), holder==null ? "" : " (locked by: "+holder+")");
+        }
+        return lock!=null;
     }
     public synchronized void unlock() {
         clearCache();
@@ -143,29 +129,9 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
             closeAllObjectFiles(false);
             pendingChanges = false;
         }
-        if (this.lock!=null) {
-            try {
-                lock.release();
-                lock = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock", ex);
-            }
-        }
-        if (this.lockChannel!=null && lockChannel.isOpen()) {
-            try {
-                lockChannel.close();
-                lockChannel = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock channel", ex);
-            }
-        }
-        Path p = getLockedFilePath();
-        if (Files.exists(p)) {
-            try {
-                Files.delete(p);
-            } catch (IOException ex) {
-
-            }
+        if (this.lock!=null) { // the lock file is deleted only by the holder of the lock
+            lock.release();
+            lock = null;
         }
     }
     

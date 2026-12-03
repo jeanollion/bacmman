@@ -1841,8 +1841,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 switch (status.state) {
                     case HERE:
                         if (original) {
-                            readOnly = true;
-                            log("Original of dataset "+relPath+" opened in read-only mode (a local copy exists on this computer: "+status.copy.local+")");
+                            if (status.copy.isShared() && status.mark==null) {
+                                log("Original of dataset "+relPath+" opened (a shared local copy exists on this computer: "+status.copy.local+"). Modifications will be reconciled with those of the local copy at the next synchronization");
+                            } else {
+                                readOnly = true;
+                                if (status.mark!=null && status.copy.isShared()) log("Original of dataset "+relPath+" opened in read-only mode: it is held by an exclusive local copy: "+status.mark.describe());
+                                else log("Original of dataset "+relPath+" opened in read-only mode (an exclusive local copy exists on this computer: "+status.copy.local+")");
+                            }
                         } else {
                             localCopy = status.copy;
                             datasetDir = localCopy.local;
@@ -6123,6 +6128,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                     } catch (java.util.concurrent.CancellationException e) {
                         setMessage(name+": stopped. "+(stopMessage==null ? "Nothing was modified" : stopMessage));
                         break;
+                    } catch (LocalCopies.LockedException e) {
+                        setMessage(name+": "+e.getMessage()+". Nothing was modified");
+                        SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "<html>"+name+": "+e.getMessage()+".<br/>Nothing was modified.</html>", name+": dataset in use", JOptionPane.ERROR_MESSAGE));
+                        break;
                     } catch (LocalCopies.ConflictException e) {
                         if (force) throw e;
                         boolean[] overwrite = new boolean[1];
@@ -6142,6 +6151,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 boolean open = wasOpen || (success && openOnSuccess);
                 SwingUtilities.invokeLater(() -> {
                     setRunning(false);
+                    setProgressMessage(null);
                     setProgress(0);
                     populateDatasetTree();
                     if (relPath!=null) {
@@ -6178,7 +6188,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             LocalCopies.LocalCopy c = copy;
             boolean available = c.isOriginalAvailable();
             String notAvailable = available ? "" : "<br/><b>Not available: the original cannot be accessed</b> ("+c.original+")";
-            addMenuItem(menu, "Send to Original...", "Lists the changes of the local copy (all selected), and copies the selected ones to the original. The dataset remains in use by the local copy.<br/>Files of the original that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are kept in the local copy and listed again the next time"+notAvailable, available,
+            addMenuItem(menu, "Send to Original...", "Lists the changes of the local copy (all selected), and copies the selected ones to the original. "+(c.isShared() ? "The local copy is kept." : "The dataset remains in use by the local copy.")+"<br/>Files of the original that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are kept in the local copy and listed again the next time"+notAvailable, available,
                     () -> runSelectiveSync("Send to original", n, c, false));
             addMenuItem(menu, "Update from Original...", "Lists the changes of the original (e.g. files modified with Open Original; all selected), and copies the selected ones to the local copy.<br/>Files of the local copy that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are listed again the next time"+notAvailable, available,
                     () -> runSelectiveSync("Update from original", n, c, true));
@@ -6186,22 +6196,26 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 if (Utils.promptBoolean("Send the changes of "+c.getName()+" to the original and delete the local copy?", this))
                     runLocalCopyTask("Return to original", n, force -> LocalCopies.returnToOriginal(c, force, this, Core::isStopRequested));
             });
-            addMenuItem(menu, "Discard Local Copy", "Deletes the local copy <b>without sending its changes</b> to the original, and releases the original", true, () -> {
+            addMenuItem(menu, "Discard Local Copy", "Deletes the local copy <b>without sending its changes</b> to the original"+(c.isShared() ? "" : ", and releases the original"), true, () -> {
                 boolean unsent = LocalCopies.hasUnsentChanges(c);
                 if (Utils.promptBoolean("Delete the local copy of "+c.getName()+(unsent ? " ? Changes that were not sent to the original will be LOST" : " ?"), this))
                     runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));
             });
-            if (n.getLocalCopyWithoutOriginal()==null && isDatasetOpen(n) && openLocalCopy==null) addMenuItem(menu, "Open Copy", "The original of the dataset is open (read-only mode): closes it and opens the local copy", true,
+            boolean writableOriginal = c.isShared() && s!=null && s.mark==null;
+            if (n.getLocalCopyWithoutOriginal()==null && isDatasetOpen(n) && openLocalCopy==null) addMenuItem(menu, "Open Copy", "The original of the dataset is open: closes it and opens the local copy", true,
                     () -> openDataset(n.getRelativePath().toString(), null, false, false));
+            else if (n.getLocalCopyWithoutOriginal()==null && writableOriginal) addMenuItem(menu, "Open Original", "Opens the original of the dataset (shared local copy: the original can be modified). Modifications are reconciled with those of the local copy at the next synchronization; files modified on both sides are conflicts, for which one side is chosen", true,
+                    () -> openDataset(n.getRelativePath().toString(), null, false, true));
             else if (n.getLocalCopyWithoutOriginal()==null) addMenuItem(menu, "Open Original (Read-Only)", "Opens the original of the dataset in read-only mode, e.g. to compare it with the local copy", true,
                     () -> openDataset(n.getRelativePath().toString(), null, true, true));
         } else {
             switch (s.state) {
                 case NONE:
-                    addMenuItem(menu, "Work on Local Copy...", "Copies the dataset to the local working directory ("+LocalCopies.getLocalWorkingDirectory()+") and marks the original as in use.<br/>Opening the dataset then opens the local copy: processing runs at the speed of the local disk. Changes are sent back with <em>Send to Original</em> or <em>Return to Original</em>.<br/>On other computers the dataset is opened in read-only mode until the local copy is returned.<br/>Useful for datasets stored on a network drive (NAS)", true,
-                            () -> workOnLocalCopy(n));
+                    addMenuItem(menu, "Work on Local Copy (Shared)...", getLocalCopyHint(true), true, () -> workOnLocalCopy(n, true));
+                    addMenuItem(menu, "Work on Local Copy (Exclusive)...", getLocalCopyHint(false), true, () -> workOnLocalCopy(n, false));
                     break;
                 case ELSEWHERE:
+                    addMenuItem(menu, "Work on Local Copy (Shared)...", getLocalCopyHint(true)+"<br/><b>The dataset is held by an exclusive local copy</b> ("+s.mark.describe()+"): changes of the shared local copy cannot be sent until it is returned", true, () -> workOnLocalCopy(n, true));
                     addMenuItem(menu, "Force Release", "The dataset is in use by a local copy: "+s.mark.describe()+".<br/>Removes the mark so that the dataset can be modified here. <b>Only if the local copy no longer exists or is not needed</b>: changes of the local copy that were not sent are lost (the local copy can no longer send them)", true, () -> {
                         if (Utils.promptBoolean("Dataset "+n.getName()+" is in use by a local copy: "+s.mark.describe()+". Changes of this local copy that were not sent to the original will be lost. Force release?", this)) {
                             try {
@@ -6234,7 +6248,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         runLocalCopyTask(name, n, force -> {
             if (selection[0] == null) { // not when the synchronization is retried after a new conflict
                 setMessage(name+": listing changes...");
-                List<LocalCopies.Change> changes = LocalCopies.getChanges(c, toLocal);
+                List<LocalCopies.Change> changes = LocalCopies.getChanges(c, toLocal, this);
                 if (changes.isEmpty()) {
                     setMessage(name+": nothing to do, "+(toLocal ? "the local copy is up to date" : "the original is up to date"));
                     return;
@@ -6272,7 +6286,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 switch (c) {
                     case 0: return selected[r];
                     case 1: {
-                        String k = ch.kind == LocalCopies.Change.Kind.NEW ? "New" : (ch.kind == LocalCopies.Change.Kind.DELETED ? "Deleted" : "Modified");
+                        String k;
+                        switch (ch.kind) {
+                            case NEW: k = "New"; break;
+                            case DELETED: k = "Deleted"; break;
+                            case MIXED: k = "Mixed"; break;
+                            default: k = "Modified";
+                        }
                         return ch.conflict ? k + " (conflict)" : k;
                     }
                     case 2: return ch.getDisplayPath();
@@ -6301,7 +6321,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 Component comp = super.getTableCellRendererComponent(t, value, isSelected, hasFocus, row, column);
                 LocalCopies.Change ch = changes.get(t.convertRowIndexToModel(row));
                 if (!isSelected) comp.setForeground(ch.conflict ? new Color(190, 30, 30) : t.getForeground());
-                setToolTipText(ch.conflict ? conflictTip : (ch.isConfiguration() ? "Configuration of the dataset. Usually sent with the files it describes (e.g. new object classes)" : null));
+                String tip = ch.conflict ? (ch.isGroup() ? "At least one image: " + conflictTip.substring(0, 1).toLowerCase() + conflictTip.substring(1) : conflictTip) : (ch.isConfiguration() ? "Configuration of the dataset. Usually sent with the files it describes (e.g. new object classes)" : null);
+                if (ch.isGroup()) tip = (tip == null ? "" : tip + ". ") + "All pre-processed images of the position are selected together: " + ch.files.stream().filter(f -> f.kind == LocalCopies.Change.Kind.NEW).count() + " new, " + ch.files.stream().filter(f -> f.kind == LocalCopies.Change.Kind.MODIFIED).count() + " modified, " + ch.files.stream().filter(f -> f.kind == LocalCopies.Change.Kind.DELETED).count() + " deleted";
+                setToolTipText(tip);
                 return comp;
             }
         };
@@ -6322,7 +6344,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         JButton all = new JButton("Select All"), none = new JButton("Select None"), selectedRows = new JButton("Toggle Highlighted Rows");
         all.addActionListener(e -> { Arrays.fill(selected, true); model.fireTableDataChanged(); });
         none.addActionListener(e -> { Arrays.fill(selected, false); model.fireTableDataChanged(); });
-        selectedRows.setToolTipText("Selects or unselects the rows highlighted in the table (e.g. all files of a position: click on the first row, then shift-click on the last row)");
+        selectedRows.setToolTipText("Selects or unselects the rows highlighted in the table (e.g. all files of a position: click on the first row, then shift-click on the last row; pre-processed images of a position are on a single row)");
         selectedRows.addActionListener(e -> {
             int[] rows = table.getSelectedRows();
             if (rows.length == 0) return;
@@ -6361,17 +6383,26 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         menu.add(item);
     }
 
-    private void workOnLocalCopy(DatasetTree.DatasetTreeNode n) {
+    static String getLocalCopyHint(boolean shared) {
+        String common = "Copies the dataset to the local working directory ("+LocalCopies.getLocalWorkingDirectory()+").<br/>Opening the dataset then opens the local copy: processing runs at the speed of the local disk. Changes are sent back with <em>Send to Original</em> or <em>Return to Original</em>, and changes of the original are retrieved with <em>Update from Original</em>.<br/>Useful for datasets stored on a network drive (NAS).<br/>During a synchronization, the original and the local copy are locked: it fails if one of them is open elsewhere.<br/>";
+        if (shared) return "<b>Recommended for read-only use</b> (viewing, exporting, testing a configuration).<br/>" + common
+                + "The original is <b>not</b> marked as in use: it can still be opened and modified from other computers (or with <em>Open Original</em>). Changes of both sides are reconciled at synchronization: files modified on both sides are conflicts, for which one side is chosen (for the configuration as a whole)";
+        else return "<b>Recommended to modify the dataset</b> (processing, editing, configuration).<br/>" + common
+                + "The original is marked as in use: on other computers (and with <em>Open Original</em>) it is opened in read-only mode until the local copy is returned, so that changes cannot conflict";
+    }
+
+    private void workOnLocalCopy(DatasetTree.DatasetTreeNode n, boolean shared) {
         JCheckBox copyPP = new JCheckBox("Copy pre-processed images", false);
         copyPP.setToolTipText(formatHint("If not selected, pre-processed images are read from the original (network drive), except for positions that are pre-processed again in the local copy: their new images are stored in the local copy, and sent to the original with the other changes", true));
         JCheckBox copyInput = new JCheckBox("Copy input images", false);
         copyInput.setToolTipText(formatHint("If not selected, input (raw) images are read from their location (e.g. network drive): they are only read by pre-processing", true));
         JPanel panel = new JPanel(new GridLayout(0, 1, 2, 2));
-        panel.add(new JLabel("<html>Copy dataset <b>"+n.getName()+"</b> to the local working directory:<br/>"+LocalCopies.getLocalWorkingDirectory()+"</html>"));
+        panel.add(new JLabel("<html>"+(shared ? "Shared" : "Exclusive")+" copy of dataset <b>"+n.getName()+"</b> to the local working directory:<br/>"+LocalCopies.getLocalWorkingDirectory()+"<br/>"
+                +(shared ? "The original remains modifiable elsewhere (recommended for read-only use)" : "The original will be read-only elsewhere until the local copy is returned (recommended for modifications)")+"</html>"));
         panel.add(copyPP);
         panel.add(copyInput);
-        if (JOptionPane.showConfirmDialog(this, panel, "Work on Local Copy", JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) return;
-        LocalCopies.Options options = new LocalCopies.Options(copyInput.isSelected(), copyPP.isSelected());
+        if (JOptionPane.showConfirmDialog(this, panel, "Work on Local Copy ("+(shared ? "Shared" : "Exclusive")+")", JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE) != JOptionPane.OK_OPTION) return;
+        LocalCopies.Options options = new LocalCopies.Options(copyInput.isSelected(), copyPP.isSelected(), shared);
         runLocalCopyTask("Copy to local working directory", n, force -> LocalCopies.create(n.getDir(), options, this, Core::isStopRequested), true,
                 "The local copy is incomplete: use Update from Original to complete it, or Discard Local Copy");
     }

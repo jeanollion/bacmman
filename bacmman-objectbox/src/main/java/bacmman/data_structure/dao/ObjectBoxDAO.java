@@ -31,6 +31,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import bacmman.utils.LockFile;
 import java.util.stream.Stream;
 
 public class ObjectBoxDAO implements ObjectDAO<Long> {
@@ -51,8 +52,7 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
 
     public final boolean readOnly;
     protected boolean safeMode;
-    private java.nio.channels.FileLock lock;
-    private FileChannel lockChannel;
+    private LockFile lock;
     protected final HashMapGetCreate.HashMapGetCreateRedirectedSync<Integer, LongIDGenerator> idGenerator = new HashMapGetCreate.HashMapGetCreateRedirectedSync<>(this::makeGenerator);
 
     public ObjectBoxDAO(MasterDAO<Long, ? extends ObjectDAO<Long>> mDAO, String positionName, String outputDir, boolean readOnly) {
@@ -824,51 +824,20 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
         return p.resolve(".lock");
     }
     protected synchronized boolean lock() { // lock can only be called at creation to be consistent with readonly. to lock a readonly dao re-create it
-        if (lock!=null) return true;
-        try {
-            Path p = getLockedFilePath();
-            lockChannel = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            lock = lockChannel.tryLock();
-            if (Files.exists(p)) p.toFile().deleteOnExit(); // shutdown hook
-        } catch (IOException | OverlappingFileLockException ex) {
-            return false;
-        }
+        if (lock!=null && lock.isHeld()) return true;
+        Path p = getLockedFilePath();
+        lock = LockFile.tryAcquire(p);
         if (lock==null) {
-            if (lockChannel!=null) {
-                try {
-                    lockChannel.close();
-                } catch (IOException ex) {
-                    return false;
-                }
-            }
-            return false;
-        } else return true;
+            String holder = LockFile.getHolder(p);
+            logger.info("position {} could not be locked{}", getPositionName(), holder==null ? "" : " (locked by: "+holder+")");
+        }
+        return lock!=null;
     }
     @Override public synchronized void unlock() {
         clearCache();
-        if (this.lock!=null) {
-            try {
-                lock.release();
-                lock = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock", ex);
-            }
-        }
-        if (this.lockChannel!=null && lockChannel.isOpen()) {
-            try {
-                lockChannel.close();
-                lockChannel = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock channel", ex);
-            }
-        }
-        Path p = getLockedFilePath();
-        if (Files.exists(p)) {
-            try {
-                Files.delete(p);
-            } catch (IOException ex) {
-                logger.debug("error erasing lock file", ex);
-            }
+        if (this.lock!=null) { // the lock file is deleted only by the holder of the lock
+            lock.release();
+            lock = null;
         }
     }
 

@@ -6,6 +6,7 @@ import bacmman.data_structure.SegmentedObjectAccessor;
 import bacmman.ui.logger.ProgressDisplay;
 import bacmman.utils.FileIO;
 import bacmman.utils.JSONUtils;
+import bacmman.utils.LockFile;
 import bacmman.utils.Utils;
 import org.json.simple.parser.ParseException;
 import org.slf4j.Logger;
@@ -34,8 +35,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
     final LinkedList<T> openDAO = new LinkedList<>();
     final Set<String> positionLock = new HashSet<>();
     protected volatile Experiment xp;
-    java.nio.channels.FileLock xpFileLock;
-    private FileChannel xpLockChannel;
+    LockFile xpLock;
     Path cfg; // configuration file. Not kept open: read and written at once (see writeConfigurationFile), so that an interrupted process never leaves it open (e.g. on network drives)
     S selectionDAO;
     boolean readOnly = true; // default is read only
@@ -144,7 +144,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
             if (!this.readOnly) return true;
             this.readOnly=false;
             accessConfigFileAndLockXP();
-            if (xpFileLock!=null) {
+            if (xpLock!=null) {
                 this.readOnly=false;
                 clearCache(false, true, true); // selection DAO needs to be re-created
                 return true;
@@ -282,7 +282,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
     }
 
     private synchronized void accessConfigFileAndLockXP() {
-        if (xpFileLock!=null && cfg!=null) return;
+        if (xpLock!=null && cfg!=null) return;
         try {
             boolean lock = false;
             if (!readOnly) {
@@ -296,59 +296,45 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
                 return;
             }
             cfg = f;
-            logger.debug("lock at creation: {}, for file: {}", xpFileLock, f);
+            logger.debug("lock at creation: {}, for file: {}", xpLock, f);
         } catch (OverlappingFileLockException e) {
             logger.debug("file already locked", e);
         }
     }
     private Path getLockedFilePath() {
-        return dir.resolve("config.json.lock");
+        return getConfigLockFile(dir);
+    }
+
+    /**
+     * @return lock file of the configuration of the dataset {@param datasetDir}: held while the dataset is open in read-write mode
+     */
+    public static Path getConfigLockFile(Path datasetDir) {
+        return datasetDir.resolve("config.json.lock");
+    }
+
+    /**
+     * @return lock file of {@param position}, for all database types: held while the objects of the position can be modified
+     */
+    public static Path getPositionLockFile(Path outputDir, String position) {
+        return outputDir.resolve(position).resolve(".lock");
     }
 
     private synchronized boolean lock() {
-        try {
-            Path p = getLockedFilePath();
-            xpLockChannel = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            xpFileLock = xpLockChannel.tryLock();
-            p.toFile().deleteOnExit(); // shutdown hook
-        } catch (IOException|OverlappingFileLockException ex) {
-            return false;
+        if (xpLock!=null && xpLock.isHeld()) return true;
+        xpLock = LockFile.tryAcquire(getLockedFilePath());
+        if (xpLock==null) {
+            String holder = LockFile.getHolder(getLockedFilePath());
+            if (holder!=null) logger.info("configuration of dataset {} is locked by: {}", dir, holder);
         }
-        if (xpFileLock==null) {
-            if (xpLockChannel!=null) {
-                try {
-                    xpLockChannel.close();
-                } catch (IOException ex) {
-                    return false;
-                }
-            }
-            return false;
-        } else return true;
+        return xpLock!=null;
     }
+    /**
+     * Releases the lock of the configuration (if held by this DAO). The lock file is deleted only by the holder of the lock
+     */
     public synchronized void unlock() {
-        if (this.xpFileLock!=null) {
-            try {
-                xpFileLock.release();
-                xpFileLock = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock", ex);
-            }
-        }
-        if (this.xpLockChannel!=null && xpLockChannel.isOpen()) {
-            try {
-                xpLockChannel.close();
-                xpLockChannel = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock channel", ex);
-            }
-        }
-        Path p = getLockedFilePath();
-        if (Files.exists(p)) {
-            try {
-                Files.delete(p);
-            } catch (IOException ex) {
-                logger.debug("error deleting configuration lock", ex);
-            }
+        if (xpLock!=null) {
+            xpLock.release();
+            xpLock = null;
         }
     }
     private synchronized void unlockAndCloseXP() {
@@ -403,7 +389,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
         if (this.xp==null) {
             synchronized(this) {
                 if (xp==null) {
-                    if (!readOnly && xpFileLock==null || cfg==null) this.accessConfigFileAndLockXP();
+                    if (!readOnly && xpLock==null || cfg==null) this.accessConfigFileAndLockXP();
                     boolean[] restored = new boolean[1];
                     xp = getXPFromFile(restored);
                     if (xp!=null) {
@@ -562,7 +548,7 @@ public abstract class PersistentMasterDAOImpl<ID, T extends ObjectDAO<ID>, S ext
             logger.error("Cannot update configuration -> READ ONLY");
             return;
         }
-        if (this.xpFileLock==null) accessConfigFileAndLockXP();
+        if (this.xpLock==null) accessConfigFileAndLockXP();
         updateXPFile();
     }
     private void updateXPFile() {

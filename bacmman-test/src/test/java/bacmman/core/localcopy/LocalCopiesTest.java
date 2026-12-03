@@ -204,7 +204,10 @@ public class LocalCopiesTest {
         LocalCopies.Change modified = changes.stream().filter(c -> c.path.equals("Output/xy01/objectbox/data.mdb")).findFirst().get();
         assertEquals(LocalCopies.Change.Kind.MODIFIED, modified.kind);
         assertEquals(LocalCopies.Change.Kind.NEW, changes.stream().filter(c -> c.path.equals("Output/xy02/objectbox/data.mdb")).findFirst().get().kind);
-        assertEquals(LocalCopies.Change.Kind.DELETED, changes.stream().filter(c -> c.path.endsWith("t00000_c00.tif")).findFirst().get().kind);
+        LocalCopies.Change pp = changes.stream().filter(LocalCopies.Change::isGroup).findFirst().get();
+        assertEquals(LocalCopies.Change.Kind.DELETED, pp.kind);
+        assertEquals("xy01", pp.getPosition());
+        assertEquals(1, pp.files.size());
         // only the modified file is sent
         LocalCopies.send(copy, false, LocalCopies.Selection.of(java.util.Collections.singletonList(modified)), null, null);
         assertEquals("db-v2", read(original.resolve("Output/xy01/objectbox/data.mdb")));
@@ -279,8 +282,13 @@ public class LocalCopiesTest {
         write(copy.local.resolve("Output/xy01/objectbox/data.mdb"), "db-v2");
         // sent with the other changes, without conflict: the images of the original are replaced
         java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, false);
-        assertEquals(changes.toString(), 3, changes.size());
+        assertEquals("images of the position on a single line: " + changes, 2, changes.size());
         assertTrue(changes.toString(), changes.stream().noneMatch(c -> c.conflict));
+        LocalCopies.Change images = changes.stream().filter(LocalCopies.Change::isGroup).findFirst().get();
+        assertEquals("Output/xy01/pre_processed", images.path);
+        assertEquals(LocalCopies.Change.Kind.MIXED, images.kind); // one modified, one new
+        assertEquals(2, images.files.size());
+        assertEquals("re-pre-processed".length() + "new frame".length(), images.size);
         LocalCopies.send(copy, false, null, null);
         assertEquals("re-pre-processed", read(original.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
         assertEquals("new frame", read(original.resolve("Output/xy01/pre_processed/t00001_c00.tif")));
@@ -341,6 +349,32 @@ public class LocalCopiesTest {
         String c = read(datasetDir.resolve("config.json"));
         int i = c.indexOf("Flat-field");
         return i < 0 ? c : c.substring(i, Math.min(c.length(), i + 200));
+    }
+
+    @Test
+    public void preProcessedImagesSelectedTogether() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        write(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif"), "modified");
+        write(copy.local.resolve("Output/xy01/pre_processed/t00001_c00.tif"), "new");
+        write(copy.local.resolve("Output/xy02/pre_processed/t00000_c00.tif"), "other position");
+        write(copy.local.resolve("Output/xy01/objectbox/data.mdb"), "db-v2");
+        // conflict on one image of xy01
+        write(original.resolve("Output/xy01/pre_processed/t00000_c00.tif"), "modified at the original");
+        Files.setLastModifiedTime(original.resolve("Output/xy01/pre_processed/t00000_c00.tif"), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5000));
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, false);
+        assertEquals(changes.toString(), 3, changes.size()); // database + one line per position
+        LocalCopies.Change xy01 = changes.stream().filter(c -> "xy01".equals(c.getPosition())).findFirst().get();
+        assertTrue("conflict if any image conflicts", xy01.conflict);
+        assertEquals(LocalCopies.Change.Kind.MIXED, xy01.kind);
+        assertEquals(LocalCopies.Change.Kind.NEW, changes.stream().filter(c -> "xy02".equals(c.getPosition())).findFirst().get().kind);
+        // only the images of xy01 are selected: all of them are sent, the accepted conflict included
+        LocalCopies.send(copy, false, LocalCopies.Selection.of(java.util.Collections.singletonList(xy01)), null, null);
+        assertEquals("modified", read(original.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
+        assertEquals("new", read(original.resolve("Output/xy01/pre_processed/t00001_c00.tif")));
+        assertFalse(Files.exists(original.resolve("Output/xy02")));
+        assertEquals("db-v1", read(original.resolve("Output/xy01/objectbox/data.mdb")));
+        assertEquals(2, LocalCopies.getChanges(copy, false).size());
+        LocalCopies.discard(copy);
     }
 
     @Test
@@ -433,5 +467,123 @@ public class LocalCopiesTest {
         LocalCopies.discard(copy);
         assertFalse(Files.exists(copy.local));
         assertEquals(State.NONE, LocalCopies.getStatus(original).state);
+    }
+
+    static void touch(Path p, String content, long mtime) throws IOException {
+        write(p, content);
+        Files.setLastModifiedTime(p, java.nio.file.attribute.FileTime.fromMillis(mtime));
+    }
+
+    @Test
+    public void sharedLocalCopy() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(false, true, true), null, null);
+        assertTrue(copy.isShared());
+        assertFalse("the original is not marked", Files.exists(original.resolve(LocalCopies.MARK_FILE)));
+        assertEquals(State.HERE, LocalCopies.getStatus(original).state);
+        assertTrue(LocalCopies.readLocalCopy(copy.local).isShared());
+        long t = System.currentTimeMillis() + 10000;
+        // modified on both sides, in different files: nothing is a conflict, nothing is reverted
+        touch(original.resolve("Output/xy01/objectbox/data.mdb"), "db-original", t);
+        touch(original.resolve("Output/Selections/fromOriginal.json"), "o", t);
+        touch(copy.local.resolve("Output/Selections/fromCopy.json"), "c", t);
+        LocalCopies.send(copy, false, null, null);
+        assertEquals("modified only in the original: kept", "db-original", read(original.resolve("Output/xy01/objectbox/data.mdb")));
+        assertTrue("created in the original: kept", Files.exists(original.resolve("Output/Selections/fromOriginal.json")));
+        assertEquals("c", read(original.resolve("Output/Selections/fromCopy.json")));
+        LocalCopies.update(copy, false, null, null);
+        assertEquals("db-original", read(copy.local.resolve("Output/xy01/objectbox/data.mdb")));
+        assertTrue(Files.exists(copy.local.resolve("Output/Selections/fromOriginal.json")));
+        assertTrue("sent file kept", Files.exists(copy.local.resolve("Output/Selections/fromCopy.json")));
+        assertTrue(LocalCopies.getChanges(copy, true).isEmpty());
+        assertTrue(LocalCopies.getChanges(copy, false).isEmpty());
+        // configuration modified in the original only: not overwritten when sending
+        String conf = read(original.resolve("config.json"));
+        Experiment oxp = loadConfig(original);
+        oxp.getChannelImages().insert(oxp.getChannelImages().createChildInstance("fluo"));
+        ConfigRelocation.writeConfig(original.resolve("config.json"), oxp.toJSONEntry());
+        Files.setLastModifiedTime(original.resolve("config.json"), java.nio.file.attribute.FileTime.fromMillis(t + 1000));
+        LocalCopies.send(copy, false, null, null);
+        assertEquals("configuration of the original kept", 2, loadConfig(original).getChannelImageCount(false));
+        LocalCopies.update(copy, false, null, null);
+        assertEquals(2, loadConfig(copy.local).getChannelImageCount(false));
+        // modified on both sides: conflict, one side is chosen
+        touch(original.resolve("Output/Selections/fromCopy.json"), "original version", t + 2000);
+        touch(copy.local.resolve("Output/Selections/fromCopy.json"), "copy version!", t + 2000);
+        try {
+            LocalCopies.send(copy, false, null, null);
+            fail("conflict");
+        } catch (LocalCopies.ConflictException e) {
+            assertEquals(e.conflicts.toString(), 1, e.conflicts.size());
+        }
+        LocalCopies.send(copy, true, null, null);
+        assertEquals("copy version!", read(original.resolve("Output/Selections/fromCopy.json")));
+        // discarding a shared copy does not touch the original
+        LocalCopies.discard(copy);
+        assertFalse(Files.exists(copy.local));
+        assertEquals(State.NONE, LocalCopies.getStatus(original).state);
+        assertTrue(Files.exists(original.resolve("config.json")));
+    }
+
+    @Test
+    public void sharedLocalCopyOfExclusivelyHeldDataset() throws Exception {
+        System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-B");
+        LocalCopies.create(original, new Options(), null, null); // exclusive, on computer B
+        System.setProperty("bacmman." + LocalCopies.COMPUTER_ID, "computer-A");
+        workingDir = root.resolve("localWorkingDirA");
+        System.setProperty("bacmman." + LocalCopies.LOCAL_WORKING_DIRECTORY, workingDir.toString());
+        try {
+            LocalCopies.create(original, new Options(), null, null);
+            fail("exclusive copy of a dataset held elsewhere");
+        } catch (IOException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("in use"));
+        }
+        LocalCopy shared = LocalCopies.create(original, new Options(false, true, true), null, null);
+        assertEquals(State.HERE, LocalCopies.getStatus(original).state);
+        assertNotNull("mark of the exclusive copy kept", LocalCopies.readMark(original));
+        LocalCopies.update(shared, false, null, null);
+        write(shared.local.resolve("Output/Selections/s.json"), "s");
+        try {
+            LocalCopies.send(shared, false, null, null);
+            fail("the original is held by an exclusive local copy");
+        } catch (IOException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("exclusive"));
+        }
+        LocalCopies.discard(shared);
+        assertNotNull("discarding the shared copy does not release the exclusive copy", LocalCopies.readMark(original));
+    }
+
+    @Test
+    public void lockedDuringSynchronization() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        write(copy.local.resolve("Output/Selections/s.json"), "s");
+        // original open elsewhere (configuration locked)
+        bacmman.utils.LockFile l = bacmman.utils.LockFile.tryAcquire(original.resolve("config.json.lock"));
+        assertNotNull(l);
+        try {
+            LocalCopies.send(copy, false, null, null);
+            fail("original locked");
+        } catch (LocalCopies.LockedException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("original"));
+        } finally {
+            l.release();
+        }
+        assertFalse("nothing sent", Files.exists(original.resolve("Output/Selections/s.json")));
+        // position of the local copy locked (e.g. being processed)
+        l = bacmman.utils.LockFile.tryAcquire(copy.local.resolve("Output/xy01/.lock"));
+        assertNotNull(l);
+        try {
+            LocalCopies.update(copy, true, null, null);
+            fail("position of the local copy locked");
+        } catch (LocalCopies.LockedException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("local copy") && e.getMessage().contains("xy01"));
+        } finally {
+            l.release();
+        }
+        assertFalse("locks of the configurations released after a failure", Files.exists(original.resolve("config.json.lock")) || Files.exists(copy.local.resolve("config.json.lock")));
+        LocalCopies.send(copy, false, null, null);
+        assertEquals("s", read(original.resolve("Output/Selections/s.json")));
+        for (Path p : new Path[]{original.resolve("config.json.lock"), copy.local.resolve("config.json.lock"), original.resolve("Output/xy01/.lock"), copy.local.resolve("Output/xy01/.lock")}) {
+            assertFalse("lock released and deleted: " + p, Files.exists(p));
+        }
     }
 }

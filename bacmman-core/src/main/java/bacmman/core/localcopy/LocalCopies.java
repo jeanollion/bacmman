@@ -28,6 +28,8 @@ import bacmman.core.localcopy.DatasetSync.Root;
 import bacmman.ui.PropertyUtils;
 import bacmman.ui.logger.ProgressDisplay;
 import bacmman.utils.JSONUtils;
+import bacmman.utils.LockFile;
+import bacmman.data_structure.dao.PersistentMasterDAOImpl;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.slf4j.Logger;
@@ -47,7 +49,9 @@ import java.util.stream.Stream;
 /**
  * Local copies of datasets: a dataset (the original, e.g. on a network drive) is copied into a local working directory, processed there, and the changes are sent back to the original.
  * <ul>
- *     <li>While a local copy exists, a mark file ({@link #MARK_FILE}) in the original folder records which computer and user hold it: the original is opened read-only elsewhere</li>
+ *     <li>Exclusive local copy: while it exists, a mark file ({@link #MARK_FILE}) in the original folder records which computer and user hold it: the original is opened read-only elsewhere</li>
+ *     <li>Shared local copy: the original is not marked, it can be modified elsewhere meanwhile. Modifications of both sides are reconciled at synchronization (conflicts: one side is chosen)</li>
+ *     <li>During a synchronization, the configuration and the positions of both sides are locked (same locks as datasets opened in BACMMAN): it fails if one of them is open elsewhere</li>
  *     <li>Local copies of this computer are listed in a registry ({@link #REGISTRY_FILE}) in the local working directory. Each local copy holds its description ({@link #INFO_FILE}) and the state of the files at the last synchronization ({@link DatasetSync#MANIFEST_FILE})</li>
  *     <li>The configuration of the local copy is relocated (see {@link ConfigRelocation}): input images stay at their original location by default, output folders are local. The configuration of the original keeps its own paths when changes are sent</li>
  * </ul>
@@ -191,10 +195,15 @@ public class LocalCopies {
     public static class Options {
         public boolean copyInputImages = false;
         public boolean copyPreProcessedImages = true;
+        public boolean shared = false; // the original is not marked as in use: it can be modified elsewhere
         public Options() {}
         public Options(boolean copyInputImages, boolean copyPreProcessedImages) {
             this.copyInputImages = copyInputImages;
             this.copyPreProcessedImages = copyPreProcessedImages;
+        }
+        public Options(boolean copyInputImages, boolean copyPreProcessedImages, boolean shared) {
+            this(copyInputImages, copyPreProcessedImages);
+            this.shared = shared;
         }
     }
 
@@ -223,6 +232,9 @@ public class LocalCopies {
         public Path getManifestFile() {
             return local.resolve(DatasetSync.MANIFEST_FILE);
         }
+        public boolean isShared() {
+            return options.shared;
+        }
         public boolean isOriginalAvailable() {
             return Files.isDirectory(original);
         }
@@ -235,6 +247,7 @@ public class LocalCopies {
             o.put("local", local.toString());
             o.put("copyInputImages", options.copyInputImages);
             o.put("copyPreProcessedImages", options.copyPreProcessedImages);
+            o.put("shared", options.shared);
             o.put("created", created);
             o.put("lastSent", lastSent);
             o.put("lastUpdated", lastUpdated);
@@ -260,7 +273,7 @@ public class LocalCopies {
         }
         static LocalCopy fromJSON(JSONObject o) {
             LocalCopy res = new LocalCopy(Paths.get((String) o.get("original")), Paths.get((String) o.get("local")),
-                    new Options(Boolean.TRUE.equals(o.get("copyInputImages")), !Boolean.FALSE.equals(o.get("copyPreProcessedImages"))));
+                    new Options(Boolean.TRUE.equals(o.get("copyInputImages")), !Boolean.FALSE.equals(o.get("copyPreProcessedImages")), Boolean.TRUE.equals(o.get("shared"))));
             res.created = getLong(o, "created");
             res.lastSent = getLong(o, "lastSent");
             res.lastUpdated = getLong(o, "lastUpdated");
@@ -397,7 +410,7 @@ public class LocalCopies {
 
     public enum State {
         NONE, // no local copy
-        HERE, // local copy on this computer
+        HERE, // local copy on this computer (shared local copy: the mark, if any, is the one of an exclusive local copy of another computer)
         ELSEWHERE, // in use by a local copy on another computer (or by another local copy of this computer)
         ORPHAN // local copy on this computer, but the original is no longer marked for it (released from another computer)
     }
@@ -420,6 +433,7 @@ public class LocalCopies {
     }
 
     static Status getStatus(Mark mark, LocalCopy copy) {
+        if (copy != null && copy.isShared()) return new Status(State.HERE, mark, copy);
         if (copy != null && mark != null && mark.isThisComputer() && mark.localDir != null && (norm(Paths.get(mark.localDir)).equals(copy.local) || isMoved(mark))) return new Status(State.HERE, mark, copy);
         if (mark != null) return new Status(State.ELSEWHERE, mark, copy);
         if (copy != null) return new Status(State.ORPHAN, null, copy);
@@ -438,7 +452,7 @@ public class LocalCopies {
      * Updates the folder recorded in the mark of the original if the local copy was moved while the original was not available
      */
     static void refreshMark(LocalCopy copy) throws IOException {
-        if (!copy.isOriginalAvailable()) return;
+        if (copy.isShared() || !copy.isOriginalAvailable()) return;
         Mark m = readMark(copy.original);
         if (m == null || !m.isThisComputer() || m.localDir == null || norm(Paths.get(m.localDir)).equals(copy.local)) return;
         if (!isMoved(m)) return; // another local copy of this computer
@@ -451,6 +465,51 @@ public class LocalCopies {
 
     static boolean isMoved(Mark mark) {
         return !Files.exists(Paths.get(mark.localDir).resolve(INFO_FILE));
+    }
+
+    /**
+     * Thrown when a dataset cannot be synchronized because it is open elsewhere (its configuration or a position is locked)
+     */
+    public static class LockedException extends IOException {
+        public final String holder;
+        LockedException(String what, String holder) {
+            super("The " + what + " is in use" + (holder == null ? " (open in BACMMAN or being processed)" : " by: " + holder) + ". Close it and retry");
+            this.holder = holder;
+        }
+    }
+
+    /**
+     * Locks of datasets held during a synchronization: same locks as datasets opened in BACMMAN (configuration and positions, see {@link PersistentMasterDAOImpl#getConfigLockFile(Path)} and {@link PersistentMasterDAOImpl#getPositionLockFile(Path, String)})
+     */
+    static class DatasetLocks implements AutoCloseable {
+        final List<LockFile> locks = new ArrayList<>();
+        void lock(Path lockFile, String what) throws LockedException {
+            LockFile l = LockFile.tryAcquire(lockFile);
+            if (l == null) {
+                String holder = LockFile.isHeldByThisProcess(lockFile) ? "this BACMMAN (dataset open or task running)" : LockFile.getHolder(lockFile);
+                close();
+                throw new LockedException(what, holder);
+            }
+            locks.add(l);
+        }
+        void lockConfiguration(Path datasetDir, String what) throws LockedException {
+            if (!Files.isDirectory(datasetDir)) return;
+            lock(PersistentMasterDAOImpl.getConfigLockFile(datasetDir), what);
+        }
+        /**
+         * Locks the positions of {@param xp} whose folder exists
+         */
+        void lockPositions(Experiment xp, String what) throws LockedException {
+            Path out = ConfigRelocation.getOutputDirectory(xp, false);
+            for (String p : xp.getPositionsAsString()) {
+                if (Files.isDirectory(out.resolve(p))) lock(PersistentMasterDAOImpl.getPositionLockFile(out, p), what + " (position " + p + ")");
+            }
+        }
+        @Override
+        public void close() {
+            for (int i = locks.size() - 1; i >= 0; --i) locks.get(i).release();
+            locks.clear();
+        }
     }
 
     public static class ConflictException extends IOException {
@@ -640,10 +699,12 @@ public class LocalCopies {
         try {
             if (Files.exists(staging)) DatasetSync.deleteRecursively(staging);
             Files.createDirectories(dest.getParent());
-            if (Files.isDirectory(p)) copyTree(p, staging, new HashMap<>(), null, cancel);
+            if (Files.isDirectory(p)) copyTree(p, staging, new HashMap<>(), pd, cancel);
             else {
                 DatasetSync.checkCancel(cancel);
-                Files.copy(p, staging, StandardCopyOption.COPY_ATTRIBUTES);
+                DatasetSync.Progress progress = new DatasetSync.Progress(pd, Files.size(p));
+                DatasetSync.copyFile(p, staging, progress, "Copying " + p.getFileName(), cancel);
+                progress.clearText();
             }
             Files.move(staging, dest);
         } catch (IOException | RuntimeException e) {
@@ -665,17 +726,23 @@ public class LocalCopies {
             files = st.filter(Files::isRegularFile).collect(Collectors.toList());
         }
         long total = 0;
-        for (Path f : files) total += Files.size(f);
-        long[] done = new long[1];
+        for (Path f : files) total += Files.size(f) + DatasetSync.FILE_WORK;
+        DatasetSync.Progress progress = new DatasetSync.Progress(pd, total);
         Files.createDirectories(dst);
-        for (Path f : files) {
-            DatasetSync.checkCancel(cancel);
-            Path d = dst.resolve(src.relativize(f));
-            Files.createDirectories(d.getParent());
-            FileState before = FileState.of(f);
-            Files.copy(f, d, StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
-            copied.put(f, new FileState[]{before, FileState.of(d)}); // the staging folder is renamed afterwards: modification times are kept
-            DatasetSync.progress(pd, done, before.size, total);
+        try {
+            for (Path f : files) {
+                DatasetSync.checkCancel(cancel);
+                Path r = src.relativize(f), d = dst.resolve(r);
+                Files.createDirectories(d.getParent());
+                FileState before = FileState.of(f);
+                String text = "Copying " + r.toString().replace('\\', '/');
+                progress.text(text, false);
+                long c = DatasetSync.copyFile(f, d, progress, text, cancel);
+                progress.add(DatasetSync.FILE_WORK + before.size - c);
+                copied.put(f, new FileState[]{before, FileState.of(d)}); // the staging folder is renamed afterwards: modification times are kept
+            }
+        } finally {
+            progress.clearText();
         }
     }
 
@@ -740,14 +807,14 @@ public class LocalCopies {
     }
 
     /**
-     * Creates the local copy of the dataset {@param originalDir}: the original is marked as in use, then the files are copied.
+     * Creates the local copy of the dataset {@param originalDir}: the original is marked as in use (exclusive local copy, see {@link Options#shared}), then the files are copied.
      * If the copy fails or is cancelled, the local copy exists (it can be updated from the original again, or discarded)
      */
     public static LocalCopy create(Path originalDir, Options options, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
         Path orig = norm(originalDir);
         Status s = getStatus(orig);
         if (s.state == State.HERE || s.state == State.ORPHAN) throw new IOException("A local copy of this dataset already exists on this computer: " + s.copy.local);
-        if (s.state == State.ELSEWHERE) throw new IOException("The dataset is already in use: " + s.mark.describe());
+        if (s.state == State.ELSEWHERE && !options.shared) throw new IOException("The dataset is already in use: " + s.mark.describe());
         if (ConfigRelocation.getConfigFile(orig) == null) throw new IOException("No dataset configuration found in: " + orig);
         Path local = getLocalDir(orig);
         if (Files.exists(local)) {
@@ -758,12 +825,12 @@ public class LocalCopies {
         Files.createDirectories(local);
         LocalCopy copy = new LocalCopy(orig, local, options);
         copy.created = System.currentTimeMillis();
-        writeMark(orig, new Mark(getComputerId(), getComputerName(), getUserName(), local.toString(), copy.created));
+        if (!options.shared) writeMark(orig, new Mark(getComputerId(), getComputerName(), getUserName(), local.toString(), copy.created));
         try {
             copy.save();
             register(copy);
         } catch (IOException | RuntimeException e) {
-            forceRelease(orig);
+            if (!options.shared) forceRelease(orig);
             throw e;
         }
         update(copy, true, pd, cancel);
@@ -782,7 +849,7 @@ public class LocalCopies {
      * @param selection changes to apply (see {@link #getChanges(LocalCopy, boolean)}), null: all changes
      */
     public static void update(LocalCopy copy, boolean force, Selection selection, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
-        checkOwnership(copy);
+        checkOwnership(copy, false);
         sync(copy, true, force, selection, pd, cancel);
     }
 
@@ -808,20 +875,42 @@ public class LocalCopies {
      * A file to be copied or deleted by a synchronization
      */
     public static class Change implements Comparable<Change> {
-        public enum Kind {NEW, MODIFIED, DELETED}
-        public final String root, path; // path relative to the root ({@link #CONFIG_KEY} for the configuration)
+        public enum Kind {NEW, MODIFIED, DELETED, MIXED}
+        public final String root, path; // path relative to the root ({@link #CONFIG_KEY} for the configuration; folder for a group of files)
         public final Kind kind;
         public final long size; // bytes to copy
-        public final boolean conflict; // modified at the destination since the last synchronization: overwritten (or deleted)
+        public final boolean conflict; // modified at the destination since the last synchronization: overwritten (or deleted). Group: at least one file
+        public final List<Change> files; // group of files (pre-processed images of a position), selected together. Empty for a single file
         Change(String root, String path, Kind kind, long size, boolean conflict) {
             this.root = root;
             this.path = path;
             this.kind = kind;
             this.size = size;
             this.conflict = conflict;
+            this.files = Collections.emptyList();
+        }
+        Change(String root, String folder, List<Change> files) { // group
+            this.root = root;
+            this.path = folder;
+            this.files = Collections.unmodifiableList(new ArrayList<>(files));
+            Set<Kind> kinds = files.stream().map(c -> c.kind).collect(Collectors.toSet());
+            this.kind = kinds.size() == 1 ? kinds.iterator().next() : Kind.MIXED;
+            this.size = files.stream().mapToLong(c -> c.size).sum();
+            this.conflict = files.stream().anyMatch(c -> c.conflict);
+        }
+        public boolean isGroup() {
+            return !files.isEmpty();
         }
         public String getKey() {
             return root + "|" + path;
+        }
+        /**
+         * @return position of a group of pre-processed images, null otherwise
+         */
+        public String getPosition() {
+            if (!isGroup()) return null;
+            String[] seg = path.split("/");
+            return seg.length >= 2 ? seg[seg.length - 2] : path;
         }
         public boolean isConfiguration() {
             return DATASET_ROOT.equals(root) && CONFIG_KEY.equals(path);
@@ -831,6 +920,7 @@ public class LocalCopies {
          */
         public String getDisplayPath() {
             if (isConfiguration()) return "Configuration (config.json)";
+            if (isGroup()) return "Pre-processed images of position " + getPosition() + " (" + files.size() + " file" + (files.size() > 1 ? "s" : "") + ")";
             switch (root) {
                 case DATASET_ROOT: return path;
                 case OUTPUT_ROOT: return "[output folder]/" + path;
@@ -851,6 +941,17 @@ public class LocalCopies {
     }
 
     /**
+     * @return folder of pre-processed images containing the file {@param path} ({@code ...<position>/pre_processed}), null if it is not a pre-processed image
+     */
+    static String getPreProcessedFolder(String path) {
+        String[] seg = path.split("/");
+        for (int i = seg.length - 2; i >= 1; --i) {
+            if (seg[i].equals("pre_processed")) return String.join("/", Arrays.copyOfRange(seg, 0, i + 1));
+        }
+        return null;
+    }
+
+    /**
      * Changes to apply by a synchronization: selected files, and conflicts the user accepted to overwrite
      */
     public static class Selection {
@@ -858,8 +959,10 @@ public class LocalCopies {
         public static Selection of(Collection<Change> selected) {
             Selection s = new Selection();
             for (Change c : selected) {
-                s.files.add(c.getKey());
-                if (c.conflict) s.acceptedConflicts.add(c.getKey());
+                for (Change f : c.isGroup() ? c.files : Collections.singletonList(c)) {
+                    s.files.add(f.getKey());
+                    if (f.conflict) s.acceptedConflicts.add(f.getKey());
+                }
             }
             return s;
         }
@@ -873,8 +976,20 @@ public class LocalCopies {
      * @return files that a synchronization would copy or delete, sorted (configuration first)
      */
     public static List<Change> getChanges(LocalCopy copy, boolean toLocal) throws IOException {
-        checkOwnership(copy);
-        return prepare(copy, toLocal).getChanges();
+        return getChanges(copy, toLocal, null);
+    }
+
+    /**
+     * @param pd displays the progress of the listing of files (can be null)
+     */
+    public static List<Change> getChanges(LocalCopy copy, boolean toLocal, ProgressDisplay pd) throws IOException {
+        checkOwnership(copy, !toLocal);
+        DatasetSync.Progress progress = new DatasetSync.Progress(pd, 0);
+        try {
+            return prepare(copy, toLocal, progress).getChanges();
+        } finally {
+            progress.clearText();
+        }
     }
 
     /**
@@ -890,7 +1005,7 @@ public class LocalCopies {
      */
     public static void discard(LocalCopy copy) throws IOException {
         Status s = getStatus(readMarkIfAvailable(copy), copy);
-        if (s.state == State.HERE) forceRelease(copy.original);
+        if (s.state == State.HERE && !copy.isShared()) forceRelease(copy.original);
         release(copy, false);
     }
 
@@ -899,14 +1014,26 @@ public class LocalCopies {
     }
 
     static void release(LocalCopy copy, boolean releaseMark) throws IOException {
-        if (releaseMark) forceRelease(copy.original);
+        if (releaseMark && !copy.isShared()) forceRelease(copy.original);
         unregister(copy);
         DatasetSync.deleteRecursively(copy.local);
         DatasetSync.deleteEmptyParents(copy.local.getParent(), getLocalWorkingDirectory());
     }
 
     static void checkOwnership(LocalCopy copy) throws IOException {
+        checkOwnership(copy, true);
+    }
+
+    /**
+     * @param sending true if the original is to be modified. A shared local copy cannot modify an original held by an exclusive local copy
+     */
+    static void checkOwnership(LocalCopy copy, boolean sending) throws IOException {
         if (!copy.isOriginalAvailable()) throw new IOException("The original is not available: " + copy.original);
+        if (copy.isShared()) {
+            Mark m = readMark(copy.original);
+            if (sending && m != null) throw new IOException("The original is held by an exclusive local copy (" + m.describe() + "): changes cannot be sent until it is returned");
+            return;
+        }
         Status s = getStatus(readMark(copy.original), copy);
         if (s.state == State.ELSEWHERE) throw new IOException("The original is in use by another local copy: " + s.mark.describe());
         if (s.state == State.ORPHAN) throw new IOException("The original is no longer marked as in use by this local copy (it was released from another computer)");
@@ -1055,6 +1182,24 @@ public class LocalCopies {
             this.copy = copy;
             this.toLocal = toLocal;
         }
+        /**
+         * Pre-processed images of a position ({@code <position>/pre_processed/...}) are grouped in a single change
+         */
+        static List<Change> groupPreProcessedImages(List<Change> changes) {
+            List<Change> res = new ArrayList<>();
+            Map<String, List<Change>> groups = new LinkedHashMap<>(); // root|folder -> images
+            for (Change c : changes) {
+                String folder = c.isConfiguration() ? null : getPreProcessedFolder(c.path);
+                if (folder == null) res.add(c);
+                else groups.computeIfAbsent(c.root + "|" + folder, k -> new ArrayList<>()).add(c);
+            }
+            for (Map.Entry<String, List<Change>> e : groups.entrySet()) {
+                int i = e.getKey().indexOf('|');
+                res.add(new Change(e.getKey().substring(0, i), e.getKey().substring(i + 1), e.getValue()));
+            }
+            return res;
+        }
+
         List<Change> getChanges() {
             List<Change> res = new ArrayList<>();
             if (configChanged || configModified) res.add(new Change(DATASET_ROOT, CONFIG_KEY, Change.Kind.MODIFIED, 0, configModified));
@@ -1063,12 +1208,17 @@ public class LocalCopies {
                 for (String f : p.copies) res.add(new Change(p.root.id, f, p.destination.containsKey(f) ? Change.Kind.MODIFIED : Change.Kind.NEW, p.source.get(f).size, conflicts.contains(f)));
                 for (String f : p.deletions) res.add(new Change(p.root.id, f, Change.Kind.DELETED, 0, conflicts.contains(f)));
             }
+            res = groupPreProcessedImages(res);
             Collections.sort(res);
             return res;
         }
     }
 
     static SyncContext prepare(LocalCopy copy, boolean toLocal) throws IOException {
+        return prepare(copy, toLocal, null);
+    }
+
+    static SyncContext prepare(LocalCopy copy, boolean toLocal, DatasetSync.Progress progress) throws IOException {
         SyncContext ctx = new SyncContext(copy, toLocal);
         ctx.origConfigFile = ConfigRelocation.getConfigFile(copy.original);
         if (ctx.origConfigFile == null) throw new IOException("No configuration found in the original: " + copy.original);
@@ -1093,13 +1243,14 @@ public class LocalCopies {
         }
         ctx.manifest = Manifest.read(copy.getManifestFile());
         recordOriginalPreProcessedImages(copy, loc, ctx.manifest);
-        for (Root r : ctx.roots) ctx.plans.add(DatasetSync.plan(r, toLocal, ctx.manifest));
+        for (Root r : ctx.roots) ctx.plans.add(DatasetSync.plan(r, toLocal, ctx.manifest, progress, copy.isShared())); // shared: changes of both sides are merged
         // configuration
         FileState[] configBase = ctx.manifest.get(DATASET_ROOT, CONFIG_KEY);
         FileState srcConfig = FileState.ofOrNull(toLocal ? ctx.origConfigFile : ctx.localConfigFile);
         FileState destConfig = FileState.ofOrNull(toLocal ? ctx.localConfigFile : ctx.origConfigFile);
         ctx.configModified = configBase == null ? (toLocal && destConfig != null) : !configBase[toLocal ? 1 : 0].equals(destConfig);
         ctx.configChanged = configBase == null || !configBase[toLocal ? 0 : 1].equals(srcConfig);
+        if (copy.isShared() && !ctx.configChanged) ctx.configModified = false; // modified only at the destination: kept (it is synchronized in the other direction)
         return ctx;
     }
 
@@ -1110,7 +1261,28 @@ public class LocalCopies {
     static synchronized void sync(LocalCopy copy, boolean toLocal, boolean force, Selection selection, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
         DatasetSync.message(pd, (toLocal ? "Updating local copy of " : "Sending local copy to original: ") + copy.getName());
         refreshMark(copy);
-        SyncContext ctx = prepare(copy, toLocal);
+        DatasetSync.Progress progress = new DatasetSync.Progress(pd, 0);
+        try (DatasetLocks locks = new DatasetLocks()) {
+            progress.text("Locking datasets", true);
+            locks.lockConfiguration(copy.original, "original");
+            locks.lockConfiguration(copy.local, "local copy");
+            doSync(copy, toLocal, force, selection, progress, cancel, locks);
+        } finally {
+            progress.clearText();
+        }
+        if (pd != null) pd.setProgress(100);
+        DatasetSync.message(pd, (toLocal ? "Local copy updated: " : "Local copy sent to original: ") + copy.getName());
+    }
+
+    private static void doSync(LocalCopy copy, boolean toLocal, boolean force, Selection selection, DatasetSync.Progress progress, BooleanSupplier cancel, DatasetLocks locks) throws IOException {
+        ProgressDisplay pd = progress.pd;
+        // positions of both sides are locked before files are listed
+        Path origConfFile = ConfigRelocation.getConfigFile(copy.original);
+        if (origConfFile == null) throw new IOException("No configuration found in the original: " + copy.original);
+        locks.lockPositions(ConfigRelocation.load(ConfigRelocation.readConfig(origConfFile), copy.original), "original");
+        Path localConf = copy.local.resolve("config.json");
+        if (Files.exists(localConf)) locks.lockPositions(ConfigRelocation.load(ConfigRelocation.readConfig(localConf), copy.local), "local copy");
+        SyncContext ctx = prepare(copy, toLocal, progress);
         Path origConfigFile = ctx.origConfigFile, localConfigFile = ctx.localConfigFile;
         JSONObject origConfig = ctx.origConfig, localConfig = ctx.localConfig;
         Experiment origXP = ctx.origXP;
@@ -1120,6 +1292,7 @@ public class LocalCopies {
         boolean configModified = ctx.configModified;
         // configuration is written unless it has changes that were not selected
         boolean writeConfig = selection == null || selection.contains(DATASET_ROOT, CONFIG_KEY) || !(ctx.configChanged || configModified);
+        if (copy.isShared() && !ctx.configChanged) writeConfig = false; // shared: configuration not modified at the source, the destination keeps its own
         if (selection != null) {
             for (Plan p : plans) p.retain(f -> selection.contains(p.root.id, f));
             if (!selection.contains(DATASET_ROOT, CONFIG_KEY)) configModified = false;
@@ -1134,12 +1307,11 @@ public class LocalCopies {
         if (configModified && (selection == null || !selection.acceptedConflicts.contains(DATASET_ROOT + "|" + CONFIG_KEY))) conflicts.add(0, "configuration");
         if (!conflicts.isEmpty() && !force) throw new ConflictException(conflicts, toLocal);
         DatasetSync.checkFreeSpace(plans);
-        long total = plans.stream().mapToLong(p -> p.bytes).sum();
-        long[] done = new long[1];
+        progress.addTotal(plans.stream().mapToLong(Plan::getWork).sum());
         try {
             // input images copied into the local copy (option)
-            if (toLocal && copy.options.copyInputImages) copyExternalInputImages(copy, origXP, roots, pd, cancel);
-            for (Plan p : plans) DatasetSync.execute(p, manifest, pd, done, total, cancel);
+            if (toLocal && copy.options.copyInputImages) copyExternalInputImages(copy, origXP, roots, progress, cancel);
+            for (Plan p : plans) DatasetSync.execute(p, manifest, progress, cancel);
             // configuration
             if (writeConfig) {
                 if (toLocal) ConfigRelocation.writeConfig(localConfigFile, relocateToLocal(copy, origConfig, roots));
@@ -1154,8 +1326,6 @@ public class LocalCopies {
             copy.roots.addAll(roots);
             copy.save();
         }
-        if (pd != null) pd.setProgress(100);
-        DatasetSync.message(pd, (toLocal ? "Local copy updated: " : "Local copy sent to original: ") + copy.getName());
     }
 
     static JSONObject relocateToLocal(LocalCopy copy, JSONObject origConfig, List<Root> roots) {
@@ -1227,7 +1397,7 @@ public class LocalCopies {
     /**
      * Copies input images located outside of the original folder into the local copy (folder {@link bacmman.core.DatasetFiles#IMAGE_FOLDER}). Folders already copied are skipped
      */
-    static void copyExternalInputImages(LocalCopy copy, Experiment origXP, List<Root> roots, ProgressDisplay pd, BooleanSupplier cancel) throws IOException {
+    static void copyExternalInputImages(LocalCopy copy, Experiment origXP, List<Root> roots, DatasetSync.Progress progress, BooleanSupplier cancel) throws IOException {
         Set<String> folders = new LinkedHashSet<>();
         Map<String, List<String>> folderImages = new HashMap<>(); // images that are folders (e.g. zarr)
         for (String p : ConfigRelocation.getInputPaths(origXP)) {
@@ -1239,38 +1409,53 @@ public class LocalCopies {
             if (Files.isDirectory(pp)) folderImages.computeIfAbsent(folder, f -> new ArrayList<>()).add(norm(pp).toString());
         }
         if (folders.isEmpty()) return;
-        Path imagesDir = copy.local.resolve(bacmman.core.DatasetFiles.IMAGE_FOLDER);
+        // files to copy, listed first so that they are counted in the progress
+        Map<String, List<Path>> folderFiles = new LinkedHashMap<>();
+        long work = 0;
         for (String folder : folders) {
             DatasetSync.checkCancel(cancel);
-            DatasetSync.message(pd, "Copying input images of " + folder);
-            Path dest = imagesDir.resolve(Paths.get(folder).getFileName().toString());
-            int n = 2;
-            while (Files.exists(dest) || Files.exists(copy.original.resolve(rel(copy.local, dest)))) dest = imagesDir.resolve(Paths.get(folder).getFileName() + "_" + (n++)); // must not collide with a folder of the original
-            Path tmp = dest.resolveSibling(dest.getFileName() + DatasetSync.SYNCING_SUFFIX);
-            Files.createDirectories(tmp);
+            progress.text("Listing input images of " + folder, true);
             List<String> dirImages = folderImages.getOrDefault(folder, Collections.emptyList());
+            List<Path> files = new ArrayList<>();
             try (Stream<Path> s = Files.list(Paths.get(folder))) {
                 for (Path p : s.collect(Collectors.toList())) {
-                    DatasetSync.checkCancel(cancel);
-                    if (Files.isRegularFile(p)) Files.copy(p, tmp.resolve(p.getFileName().toString()), StandardCopyOption.COPY_ATTRIBUTES);
-                    else if (dirImages.contains(norm(p).toString())) copyFolder(p, tmp.resolve(p.getFileName().toString()), cancel);
+                    if (Files.isRegularFile(p)) files.add(p);
+                    else if (dirImages.contains(norm(p).toString())) {
+                        try (Stream<Path> w = Files.walk(p)) {
+                            w.filter(Files::isRegularFile).forEach(files::add);
+                        }
+                    }
                 }
+            }
+            for (Path p : files) work += Files.size(p) + DatasetSync.FILE_WORK;
+            folderFiles.put(folder, files);
+        }
+        progress.addTotal(work);
+        Path imagesDir = copy.local.resolve(bacmman.core.DatasetFiles.IMAGE_FOLDER);
+        for (Map.Entry<String, List<Path>> e : folderFiles.entrySet()) {
+            String folder = e.getKey();
+            Path src = Paths.get(folder);
+            DatasetSync.checkCancel(cancel);
+            DatasetSync.message(progress.pd, "Copying input images of " + folder);
+            Path dest = imagesDir.resolve(src.getFileName().toString());
+            int n = 2;
+            while (Files.exists(dest) || Files.exists(copy.original.resolve(rel(copy.local, dest)))) dest = imagesDir.resolve(src.getFileName() + "_" + (n++)); // must not collide with a folder of the original
+            Path tmp = dest.resolveSibling(dest.getFileName() + DatasetSync.SYNCING_SUFFIX);
+            Files.createDirectories(tmp);
+            for (Path p : e.getValue()) {
+                DatasetSync.checkCancel(cancel);
+                Path r = src.relativize(p), d = tmp.resolve(r.toString());
+                if (d.getParent() != null) Files.createDirectories(d.getParent());
+                String text = "Copying input image: " + r.toString().replace('\\', '/');
+                progress.text(text, false);
+                long size = Files.size(p);
+                long c = DatasetSync.copyFile(p, d, progress, text, cancel);
+                progress.add(DatasetSync.FILE_WORK + size - c);
             }
             Files.move(tmp, dest);
             copy.inputFolders.put(folder, dest.toString());
             for (Root r : roots) if (r.id.equals(DATASET_ROOT)) r.exclude(rel(copy.local, dest));
             copy.save();
-        }
-    }
-
-    static void copyFolder(Path src, Path dst, BooleanSupplier cancel) throws IOException {
-        Files.createDirectories(dst);
-        try (Stream<Path> s = Files.list(src)) {
-            for (Path p : s.collect(Collectors.toList())) {
-                DatasetSync.checkCancel(cancel);
-                if (Files.isDirectory(p)) copyFolder(p, dst.resolve(p.getFileName().toString()), cancel);
-                else Files.copy(p, dst.resolve(p.getFileName().toString()), StandardCopyOption.COPY_ATTRIBUTES);
-            }
         }
     }
 }

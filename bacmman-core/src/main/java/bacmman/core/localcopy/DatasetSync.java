@@ -257,6 +257,12 @@ public class DatasetSync {
         public int getFileNumber() {
             return copies.size() + deletions.size();
         }
+        /**
+         * @return amount of work of {@link #execute}, for progress: bytes to copy, plus a fixed amount per file to copy (staging and renaming) and to delete, so that progress is regular with many small files
+         */
+        public long getWork() {
+            return bytes + FILE_WORK * (2L * copies.size() + deletions.size());
+        }
         @Override
         public String toString() {
             return root.id + (toLocal ? " -> local" : " -> original") + ": copy: " + copies + " delete: " + deletions + " conflicts: " + conflicts + " bytes: " + bytes;
@@ -267,7 +273,16 @@ public class DatasetSync {
      * @return state of the files of {@param root} (original or local side), by path relative to the root with '/' as separator. Excluded files and folders are skipped. Empty if the folder does not exist
      */
     public static Map<String, FileState> scan(Root root, boolean original) throws IOException {
+        return scan(root, original, null);
+    }
+
+    /**
+     * @param progress if not null, displays the number of files listed (scanning a remote folder can be long)
+     */
+    public static Map<String, FileState> scan(Root root, boolean original, Progress progress) throws IOException {
         Path dir = root.get(original);
+        String what = "Listing files of the " + (original ? "original" : "local copy") + (root.id.equals("dataset") ? "" : " (" + root.id + ")");
+        if (progress != null) progress.text(what, true);
         Map<String, FileState> res = new HashMap<>();
         if (!Files.isDirectory(dir)) return res;
         Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
@@ -280,7 +295,10 @@ public class DatasetSync {
             public FileVisitResult visitFile(Path f, BasicFileAttributes attrs) {
                 if (!attrs.isRegularFile()) return FileVisitResult.CONTINUE;
                 String r = rel(dir, f);
-                if (!root.isExcluded(r, false)) res.put(r, new FileState(attrs.size(), attrs.lastModifiedTime().toMillis()));
+                if (!root.isExcluded(r, false)) {
+                    res.put(r, new FileState(attrs.size(), attrs.lastModifiedTime().toMillis()));
+                    if (progress != null) progress.text(what + ": " + res.size() + " files", false);
+                }
                 return FileVisitResult.CONTINUE;
             }
             @Override
@@ -301,7 +319,19 @@ public class DatasetSync {
      * @param toLocal true: original -> local copy, false: local copy -> original
      */
     public static Plan plan(Root root, boolean toLocal, Manifest manifest) throws IOException {
-        Map<String, FileState> src = scan(root, toLocal), dst = scan(root, !toLocal); // to local: the source is the original
+        return plan(root, toLocal, manifest, null);
+    }
+
+    public static Plan plan(Root root, boolean toLocal, Manifest manifest, Progress progress) throws IOException {
+        return plan(root, toLocal, manifest, progress, false);
+    }
+
+    /**
+     * @param merge false (mirror): the destination becomes identical to the source; files modified at the destination since the last synchronization are conflicts (overwritten or deleted if forced).
+     *              true (shared local copies, whose original can be modified meanwhile): files modified only at the destination are left as they are (they are synchronized in the other direction); only files modified on both sides are conflicts (the source version is chosen if forced)
+     */
+    public static Plan plan(Root root, boolean toLocal, Manifest manifest, Progress progress, boolean merge) throws IOException {
+        Map<String, FileState> src = scan(root, toLocal, progress), dst = scan(root, !toLocal, progress); // to local: the source is the original
         Plan plan = new Plan(root, toLocal, src, dst);
         int si = toLocal ? 0 : 1, di = toLocal ? 1 : 0; // index in manifest states
         Set<String> conflicts = new TreeSet<>();
@@ -310,8 +340,13 @@ public class DatasetSync {
             FileState[] base = manifest.get(root.id, rel);
             FileState d = dst.get(rel);
             boolean dstModified = base == null ? d != null : !FileState.same(base[di], d);
-            boolean copy = base == null || !FileState.same(base[si], e.getValue()) || dstModified;
+            boolean srcModified = base == null || !FileState.same(base[si], e.getValue());
+            boolean copy = srcModified || dstModified;
             if (base == null && d != null && d.equals(e.getValue())) { // identical (e.g. copied before the manifest was recorded)
+                copy = false;
+                dstModified = false;
+            }
+            if (merge && !srcModified && dstModified) { // modified only at the destination: kept
                 copy = false;
                 dstModified = false;
             }
@@ -322,6 +357,7 @@ public class DatasetSync {
             String rel = e.getKey();
             if (src.containsKey(rel)) continue;
             FileState[] base = manifest.get(root.id, rel);
+            if (merge && (base == null || FileState.same(base[si], null))) continue; // created at the destination (and absent from the source at the last synchronization): kept
             if (base == null || !FileState.same(base[di], e.getValue())) conflicts.add(rel); // created or modified at the destination: lost
             plan.deletions.add(rel);
         }
@@ -364,14 +400,22 @@ public class DatasetSync {
      * Replaces the files by their copies (staged under a temporary name) and deletes files. Idempotent: can be repeated after an interruption
      */
     static void apply(Path dir, List<String> copies, List<String> deletions) throws IOException {
+        apply(dir, copies, deletions, null);
+    }
+
+    static void apply(Path dir, List<String> copies, List<String> deletions, Progress progress) throws IOException {
         for (String rel : copies) {
             Path d = dir.resolve(rel), staged = d.resolveSibling(d.getFileName() + SYNCING_SUFFIX);
+            if (progress != null) progress.text("Replacing: " + rel, false);
             if (Files.exists(staged)) moveReplacing(staged, d); // already moved otherwise
+            if (progress != null) progress.add(FILE_WORK);
         }
         for (String rel : deletions) {
             Path d = dir.resolve(rel);
+            if (progress != null) progress.text("Deleting: " + rel, false);
             Files.deleteIfExists(d);
             deleteEmptyParents(d.getParent(), dir);
+            if (progress != null) progress.add(FILE_WORK);
         }
     }
 
@@ -383,19 +427,34 @@ public class DatasetSync {
      * @param cancel checked between files during the copy: if it returns true, a {@link CancellationException} is thrown and the destination is unchanged
      */
     public static void execute(Plan plan, Manifest manifest, ProgressDisplay pd, long[] doneBytes, long totalBytes, BooleanSupplier cancel) throws IOException {
+        Progress progress = new Progress(pd, totalBytes);
+        progress.done = doneBytes[0];
+        try {
+            execute(plan, manifest, progress, cancel);
+        } finally {
+            doneBytes[0] = progress.done;
+        }
+    }
+
+    /**
+     * @param progress progress of the whole synchronization, incremented by {@link Plan#getWork()}. Can be null
+     */
+    public static void execute(Plan plan, Manifest manifest, Progress progress, BooleanSupplier cancel) throws IOException {
         Root root = plan.root;
         Path src = root.get(plan.toLocal), dst = root.get(!plan.toLocal); // to local: the source is the original
         Files.createDirectories(dst);
         if (!plan.isEmpty()) {
             // stage
             try {
+                String prefix = plan.toLocal ? "Copying to local copy: " : "Sending to original: ";
                 for (String rel : plan.copies) {
                     checkCancel(cancel);
-                    message(pd, (plan.toLocal ? "Copying to local copy: " : "Sending to original: ") + rel);
+                    if (progress != null) progress.text(prefix + rel, false);
                     Path d = dst.resolve(rel);
                     if (d.getParent() != null) Files.createDirectories(d.getParent());
-                    Files.copy(src.resolve(rel), d.resolveSibling(d.getFileName() + SYNCING_SUFFIX), StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
-                    progress(pd, doneBytes, plan.source.get(rel).size, totalBytes);
+                    long expected = plan.source.get(rel).size;
+                    long copied = copyFile(src.resolve(rel), d.resolveSibling(d.getFileName() + SYNCING_SUFFIX), progress, prefix + rel, cancel);
+                    if (progress != null) progress.add(FILE_WORK + expected - copied); // the file may have changed since the scan
                 }
             } catch (IOException | RuntimeException e) {
                 try {
@@ -413,7 +472,7 @@ public class DatasetSync {
             journal.put("copies", c);
             journal.put("deletions", d);
             writeAtomically(dst.resolve(JOURNAL_FILE), journal.toJSONString());
-            apply(dst, plan.copies, plan.deletions);
+            apply(dst, plan.copies, plan.deletions, progress);
             Files.delete(dst.resolve(JOURNAL_FILE));
         }
         // manifest
@@ -434,6 +493,93 @@ public class DatasetSync {
     static void message(ProgressDisplay pd, String m) {
         logger.debug(m);
         if (pd != null) pd.setMessage(m);
+    }
+
+    static final long FILE_WORK = 256 * 1024; // amount of work per file, in bytes: cost of opening / renaming / deleting a file
+    static final long CHUNK = 4 * 1024 * 1024; // files larger than this are copied by chunks, with progress and cancellation within the file
+
+    /**
+     * Copies {@param src} to {@param dst} (replaced if it exists), with the modification time of the source (as {@link StandardCopyOption#COPY_ATTRIBUTES}, which the manifest relies on).
+     * Large files are copied by chunks: {@param progress} is incremented after each chunk and {@param cancel} is checked between chunks (the partial copy is left: the caller removes it)
+     * @param text message displayed while a large file is copied (with the percentage of the file), can be null
+     * @return number of bytes added to {@param progress}
+     */
+    static long copyFile(Path src, Path dst, Progress progress, String text, BooleanSupplier cancel) throws IOException {
+        long size = Files.size(src);
+        if (size <= CHUNK) {
+            Files.copy(src, dst, StandardCopyOption.COPY_ATTRIBUTES, StandardCopyOption.REPLACE_EXISTING);
+            if (progress != null) progress.add(size);
+            return size;
+        }
+        long pos = 0;
+        try (java.nio.channels.FileChannel in = java.nio.channels.FileChannel.open(src, StandardOpenOption.READ);
+             java.nio.channels.FileChannel out = java.nio.channels.FileChannel.open(dst, StandardOpenOption.WRITE, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            int stalled = 0;
+            while (true) {
+                checkCancel(cancel);
+                long n = in.transferTo(pos, CHUNK, out);
+                if (n <= 0) {
+                    if (pos >= in.size()) break;
+                    if (++stalled > 100) throw new IOException("Copy of " + src + " does not progress");
+                    continue;
+                }
+                stalled = 0;
+                pos += n;
+                if (progress != null) {
+                    progress.add(n);
+                    if (text != null) progress.text(text + " (" + (int) (100 * Math.min(pos, size) / size) + "%)", true);
+                }
+            }
+        }
+        Files.setLastModifiedTime(dst, Files.getLastModifiedTime(src));
+        try {
+            Files.setPosixFilePermissions(dst, Files.getPosixFilePermissions(src));
+        } catch (UnsupportedOperationException | IOException e) {
+            // not a POSIX file system
+        }
+        return pos;
+    }
+
+    /**
+     * Progress of a synchronization, in an amount of work (bytes copied, plus {@link #FILE_WORK} per file operation). Displays the percentage, and short messages (files being processed) next to the progress bar.
+     * Updates of the display are limited: only when the percentage changes, and messages at most every {@link #MESSAGE_INTERVAL} ms (unless forced)
+     */
+    public static class Progress {
+        static final long MESSAGE_INTERVAL = 100;
+        final ProgressDisplay pd;
+        long total, done;
+        int lastPercent = -1;
+        long lastText;
+        public Progress(ProgressDisplay pd, long total) {
+            this.pd = pd;
+            this.total = total;
+        }
+        public void addTotal(long work) {
+            total += work;
+            show();
+        }
+        public void add(long work) {
+            done += work;
+            show();
+        }
+        void show() {
+            if (pd == null || total <= 0) return;
+            int p = (int) Math.max(0, Math.min(100, 100 * done / total));
+            if (p != lastPercent) {
+                lastPercent = p;
+                pd.setProgress(p);
+            }
+        }
+        public void text(String text, boolean force) {
+            if (pd == null) return;
+            long now = System.currentTimeMillis();
+            if (!force && now - lastText < MESSAGE_INTERVAL) return;
+            lastText = now;
+            pd.setProgressMessage(text);
+        }
+        public void clearText() {
+            if (pd != null) pd.setProgressMessage(null);
+        }
     }
 
     static void progress(ProgressDisplay pd, long[] done, long bytes, long total) {
