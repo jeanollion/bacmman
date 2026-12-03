@@ -71,6 +71,7 @@ public class PropertyUtils {
     public final static String DOCKER_SHM_GB ="docker_shm_gb";
     public final static String DOCKER_MEM_GB ="docker_mem_gb";
     public final static String DEFAULT_DL_ENGINE ="default_dl_engine";
+    public final static String UNIX_ENGINE_DIR ="unix_engine_environment_dir";
     public static Properties getProps() { 
         if (props == null) { 
             props = new Properties();  

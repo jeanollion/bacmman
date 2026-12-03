@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs the python environment used by BACMMAN's UnixEngine (Linux and macOS): TensorFlow in a virtual environment.
 # No administrator rights are needed, and nothing is installed outside the environment root directory.
-#  - Linux: TensorFlow comes with its CUDA libraries (pip package tensorflow[and-cuda]): only the NVIDIA driver is
+#  - Linux (TensorFlow >= 2.14): TensorFlow comes with its CUDA libraries (pip package tensorflow[and-cuda]): only the NVIDIA driver is
 #    required to run on the GPU.
 #  - macOS on Apple silicon (M1, M2...): TensorFlow and Apple's plugin tensorflow-metal, which runs on the GPU. The
 #    compatible pairs are read from tensorflow-metal-versions.txt (see that file). TensorFlow versions more recent than
@@ -88,11 +88,10 @@ else PY=3.9
 fi
 case "$PLATFORM" in
   linux)
-    if [ "$TF_MINOR" -ge 14 ]; then TF_PACKAGE="tensorflow[and-cuda]==$TF_VERSION"   # CUDA libraries installed as python packages
-    else
-      TF_PACKAGE="tensorflow==$TF_VERSION"
-      echo "WARNING: TensorFlow < 2.14 has no CUDA python packages: CUDA and cuDNN must be installed on the system to run on the GPU"
-    fi
+    # from 2.14, the CUDA libraries are installed as python packages. Older versions would need CUDA and cuDNN installed
+    # on the system in the exact versions they were built for, otherwise they silently run on the CPU: not supported
+    [ "$TF_MINOR" -ge 14 ] || fail "TensorFlow $TF_VERSION is not supported on Linux (oldest version: 2.14.0, which installs the CUDA libraries needed to use the GPU). Use DockerEngine for older versions"
+    TF_PACKAGE="tensorflow[and-cuda]==$TF_VERSION"
     ;;
   mac-arm64)
     METAL="$(metal_version "$TF_VERSION")"
@@ -169,8 +168,15 @@ if [ ! -x "$VENV/bin/python" ]; then
   "$UV" venv --python "$PY" --python-preference only-managed "$VENV"
 fi
 step "installing TensorFlow $TF_VERSION (several hundred MB to 3 GB downloaded the first time, this can take several minutes)"
+PIP_OPTIONS=()
+if [ "$PLATFORM" = "linux" ]; then
+  # TensorFlow 2.14.x and 2.15.0 require TensorRT with their CUDA libraries. TensorRT is not on PyPI (only on NVIDIA's
+  # index), and is not used by BACMMAN: it is excluded (an override with a marker that is never true removes a package)
+  printf '%s; sys_platform == "never"\n' tensorrt tensorrt-libs tensorrt-bindings > "$ENV_DIR/exclude-tensorrt.txt"
+  PIP_OPTIONS+=(--override "$ENV_DIR/exclude-tensorrt.txt")
+fi
 # ${EXTRA[@]+...}: an empty array is "unbound" for bash < 4.4 with set -u
-"$UV" pip install --python "$VENV/bin/python" "$TF_PACKAGE" ${EXTRA[@]+"${EXTRA[@]}"}
+"$UV" pip install --python "$VENV/bin/python" ${PIP_OPTIONS[@]+"${PIP_OPTIONS[@]}"} "$TF_PACKAGE" ${EXTRA[@]+"${EXTRA[@]}"}
 
 # launcher: on Linux, the CUDA libraries installed as python packages (nvidia-*) are put on the library path, and their
 # binaries (e.g. ptxas, used by XLA) on the PATH

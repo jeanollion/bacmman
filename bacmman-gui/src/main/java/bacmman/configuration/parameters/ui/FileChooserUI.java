@@ -43,6 +43,7 @@ public class FileChooserUI implements ParameterUI {
         this.fcParam=fc;
         String fp = fc.getFirstSelectedFilePath();
         if (fp != null) curDir = new File(fp).getParentFile().toString();
+        if (curDir == null && !fc.getProposedPaths().isEmpty()) curDir = fc.getProposedPaths().get(0);
         if (curDir == null && fc.getRefPath() != null) curDir = fc.getRefPath().toString();
         this.model=model;
     }
@@ -62,7 +63,21 @@ public class FileChooserUI implements ParameterUI {
                     model.nodeChanged(fcParam);
                 }
             };
-            return new Object[]{chooseFileAction, clearAction};
+            java.util.List<Object> res = new java.util.ArrayList<>();
+            String current = fcParam.getFirstSelectedFilePath();
+            for (String path : fcParam.getProposedPaths()) { // e.g. paths used recently, most recent first
+                res.add(new AbstractAction(path + (path.equals(current) ? " (selected)" : "")) {
+                    @Override
+                    public void actionPerformed(ActionEvent ae) {
+                        fcParam.setSelectedFilePath(path);
+                        model.nodeChanged(fcParam);
+                    }
+                });
+            }
+            if (!res.isEmpty()) res.add(new JSeparator());
+            res.add(chooseFileAction);
+            res.add(clearAction);
+            return res.toArray();
         } else { // directly open file chooser
             chooseFile();
             return new Object[]{};

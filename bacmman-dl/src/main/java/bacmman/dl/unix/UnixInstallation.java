@@ -79,7 +79,7 @@ public class UnixInstallation {
         return v.matches("2\\.\\d+\\.\\d+");
     }
 
-    static int compareVersions(String v1, String v2) {
+    public static int compareVersions(String v1, String v2) {
         String[] a = v1.split("\\."), b = v2.split("\\.");
         for (int i = 0; i < Math.max(a.length, b.length); ++i) {
             int x = i < a.length ? Integer.parseInt(a[i]) : 0, y = i < b.length ? Integer.parseInt(b[i]) : 0;
@@ -90,6 +90,12 @@ public class UnixInstallation {
 
     /** most recent TensorFlow version available for Intel Macs */
     public static final String MAC_INTEL_MAX_VERSION = "2.16.2";
+    /**
+     * oldest TensorFlow version supported on Linux: from 2.14, the CUDA libraries are installed as python packages with
+     * TensorFlow; older versions would need CUDA and cuDNN installed on the system, in the exact versions they were
+     * built for (otherwise TensorFlow silently runs on the CPU)
+     */
+    public static final String LINUX_MIN_VERSION = "2.14.0";
     private static Boolean appleSilicon;
 
     /**
@@ -129,6 +135,8 @@ public class UnixInstallation {
             if (!METAL_VERSIONS.containsKey(v) && !isUntestedVersion(v)) return "TensorFlow " + v + " cannot run on the GPU of Apple processors (no compatible tensorflow-metal plugin). Choose one of: " + String.join(", ", METAL_VERSIONS.keySet()) + ", or a version more recent than " + latestTestedMetalVersion();
         } else if (Utils.isMac()) {
             if (compareVersions(v, MAC_INTEL_MAX_VERSION) > 0) return "TensorFlow " + v + " is not available for Macs with Intel processors (most recent version: " + MAC_INTEL_MAX_VERSION + ")";
+        } else if (compareVersions(v, LINUX_MIN_VERSION) < 0) {
+            return "TensorFlow " + v + " is not supported by this engine on Linux (oldest version: " + LINUX_MIN_VERSION + ", which installs the CUDA libraries needed to use the GPU). Use DockerEngine for older versions";
         }
         return null;
     }

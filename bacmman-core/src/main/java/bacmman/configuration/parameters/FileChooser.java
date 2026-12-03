@@ -24,6 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -52,6 +54,7 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
     Predicate<String> validPath;
     Path refPath;
     Supplier<Path> getRefPathFunction;
+    Supplier<List<String>> proposedPaths;
     public FileChooser(String name) {this(name, FileChooserOption.FILE_OR_DIRECTORY, true);}
     public FileChooser(String name, FileChooserOption option) {
         this(name, option, true);
@@ -153,6 +156,18 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
         this.refPath = refPath;
         setSelectedFilePath(sel);
         return this;
+    }
+    /**
+     * @param proposedPaths paths proposed in the menu of the parameter, in this order (e.g. the paths used recently)
+     */
+    public FileChooser setProposedPaths(Supplier<List<String>> proposedPaths) {
+        this.proposedPaths = proposedPaths;
+        return this;
+    }
+    public List<String> getProposedPaths() {
+        if (proposedPaths == null) return Collections.emptyList();
+        List<String> res = proposedPaths.get();
+        return res == null ? Collections.emptyList() : res;
     }
     public FileChooser mustExist(boolean mustExist) {
         this.mustExist=mustExist;
@@ -276,6 +291,9 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
         res.selectedFiles = Arrays.copyOf(selectedFiles, selectedFiles.length);
         res.setRefPathFunction(getRefPathFunction);
         res.setRefPath(refPath);
+        res.mustExist = mustExist;
+        res.validPath = validPath;
+        res.proposedPaths = proposedPaths;
         res.setListeners(listeners);
         res.addValidationFunction(additionalValidation);
         res.setHint(toolTipText);
