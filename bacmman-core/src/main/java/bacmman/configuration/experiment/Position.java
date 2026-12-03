@@ -175,7 +175,8 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
         if (originalImageDAO ==null) {
             synchronized(this) {
                 if (originalImageDAO ==null) {
-                    originalImageDAO = new LocalTIFImageDAO(getName(), getExperiment().getOutputImageDirectory(), this::singleFrameChannel);
+                    String dir = bacmman.core.localcopy.LocalCopies.getPreProcessedImageDirectory(getExperiment().getPath(), getName()); // local copy: images may be read from the original
+                    originalImageDAO = new LocalTIFImageDAO(getName(), dir != null ? dir : getExperiment().getOutputImageDirectory(), this::singleFrameChannel);
                 }
             }
         }

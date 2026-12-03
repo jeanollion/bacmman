@@ -58,6 +58,20 @@ public class DatasetSync {
             this.size = size;
             this.mtime = mtime;
         }
+        /**
+         * State of a file that does not exist on one side, recorded in the manifest (e.g. pre-processed images of the original that were not copied: replaced or deleted by the next synchronization without conflict)
+         */
+        public static final FileState ABSENT = new FileState(-1, -1);
+        public boolean isAbsent() {
+            return size < 0;
+        }
+        /**
+         * @return true if the file is in the state {@param base} recorded in the manifest
+         */
+        static boolean same(FileState base, FileState current) {
+            if (base.isAbsent()) return current == null;
+            return base.equals(current);
+        }
         static FileState of(Path p) throws IOException {
             BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
             return new FileState(a.size(), a.lastModifiedTime().toMillis());
@@ -295,8 +309,8 @@ public class DatasetSync {
             String rel = e.getKey();
             FileState[] base = manifest.get(root.id, rel);
             FileState d = dst.get(rel);
-            boolean dstModified = base == null ? d != null : !base[di].equals(d);
-            boolean copy = base == null || !base[si].equals(e.getValue()) || dstModified;
+            boolean dstModified = base == null ? d != null : !FileState.same(base[di], d);
+            boolean copy = base == null || !FileState.same(base[si], e.getValue()) || dstModified;
             if (base == null && d != null && d.equals(e.getValue())) { // identical (e.g. copied before the manifest was recorded)
                 copy = false;
                 dstModified = false;
@@ -308,7 +322,7 @@ public class DatasetSync {
             String rel = e.getKey();
             if (src.containsKey(rel)) continue;
             FileState[] base = manifest.get(root.id, rel);
-            if (base == null || !base[di].equals(e.getValue())) conflicts.add(rel); // created or modified at the destination: lost
+            if (base == null || !FileState.same(base[di], e.getValue())) conflicts.add(rel); // created or modified at the destination: lost
             plan.deletions.add(rel);
         }
         Collections.sort(plan.copies);

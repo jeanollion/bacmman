@@ -119,6 +119,8 @@ public class Processor {
     
     public static void preProcessImages(Position position, ObjectDAO dao, boolean deleteObjects, double memoryLimit, ProgressCallback pcb) throws IOException {
         if (!dao.getPositionName().equals(position.getName())) throw new IllegalArgumentException("field name should be equal");
+        // local copy whose pre-processed images are read from the original: from now on, images of this position are stored in the local copy
+        if (bacmman.core.localcopy.LocalCopies.setPreProcessedLocally(position.getExperiment().getPath(), position.getName())) position.freeMemoryImages(true, true);
         InputImagesImpl images = position.getInputImages();
         images.setMemoryProportionLimit(memoryLimit);
         try {

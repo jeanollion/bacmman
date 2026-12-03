@@ -254,25 +254,92 @@ public class LocalCopiesTest {
 
     @Test
     public void preProcessedImagesAtOriginal() throws Exception {
-        Object imagePath = ConfigRelocation.readConfig(original.resolve("config.json")).get("imagePath");
         LocalCopy copy = LocalCopies.create(original, new Options(false, false), null, null);
         assertFalse(Files.exists(copy.local.resolve("Output/xy01/pre_processed")));
         assertTrue(Files.exists(copy.local.resolve("Output/xy01/objectbox/data.mdb")));
         Experiment lxp = loadConfig(copy.local);
         assertEquals(copy.local.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(lxp, false).toString());
-        assertEquals("pre-processed images are read from the original", original.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(lxp, true).toString());
-        // pre-processing performed again from the local copy: written at the original, not deleted when sending
-        write(original.resolve("Output/xy01/pre_processed/t00001_c00.tif"), "new");
+        assertEquals("output image folder of the local copy is local", copy.local.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(lxp, true).toString());
+        // images of positions are read from the original
+        assertEquals(original.resolve("Output").toString(), LocalCopies.getPreProcessedImageDirectory(copy.local, "xy01"));
+        assertNull("not a local copy", LocalCopies.getPreProcessedImageDirectory(original, "xy01"));
+        lxp.getPosition("xy01").getImageDAO();
+        Object dao = field(lxp.getPosition("xy01"), "originalImageDAO").get(lxp.getPosition("xy01"));
+        assertEquals(original.resolve("Output").toString(), field(dao, "directory").get(dao));
+        // position pre-processed in the local copy: images stored locally
+        assertTrue(LocalCopies.setPreProcessedLocally(copy.local, "xy01"));
+        assertFalse("already local", LocalCopies.setPreProcessedLocally(copy.local, "xy01"));
+        assertNull(LocalCopies.getPreProcessedImageDirectory(copy.local, "xy01"));
+        lxp.getPosition("xy01").freeMemoryImages(true, true);
+        lxp.getPosition("xy01").getImageDAO();
+        dao = field(lxp.getPosition("xy01"), "originalImageDAO").get(lxp.getPosition("xy01"));
+        assertEquals(copy.local.resolve("Output").toString(), field(dao, "directory").get(dao));
+        write(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif"), "re-pre-processed");
+        write(copy.local.resolve("Output/xy01/pre_processed/t00001_c00.tif"), "new frame");
         write(copy.local.resolve("Output/xy01/objectbox/data.mdb"), "db-v2");
+        // sent with the other changes, without conflict: the images of the original are replaced
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, false);
+        assertEquals(changes.toString(), 3, changes.size());
+        assertTrue(changes.toString(), changes.stream().noneMatch(c -> c.conflict));
         LocalCopies.send(copy, false, null, null);
-        assertTrue(Files.exists(original.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
-        assertTrue(Files.exists(original.resolve("Output/xy01/pre_processed/t00001_c00.tif")));
+        assertEquals("re-pre-processed", read(original.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
+        assertEquals("new frame", read(original.resolve("Output/xy01/pre_processed/t00001_c00.tif")));
         assertEquals("db-v2", read(original.resolve("Output/xy01/objectbox/data.mdb")));
-        JSONObject oc = ConfigRelocation.readConfig(original.resolve("config.json"));
-        assertEquals("output folder of images of the original is unchanged", imagePath, oc.get("imagePath"));
+        assertTrue(LocalCopies.getChanges(copy, false).isEmpty());
+        assertTrue(LocalCopies.getChanges(copy, true).isEmpty());
+        assertFalse(LocalCopies.hasUnsentChanges(copy));
         LocalCopies.discard(copy);
         assertEquals(State.NONE, LocalCopies.getStatus(original).state);
         assertFalse(Files.exists(copy.local));
+    }
+
+    @Test
+    public void preProcessedLocallyThenUpdated() throws Exception {
+        // position pre-processed locally but not sent: updating the local copy reports the local images as conflicts
+        LocalCopy copy = LocalCopies.create(original, new Options(false, false), null, null);
+        LocalCopies.setPreProcessedLocally(copy.local, "xy01");
+        write(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif"), "re-pre-processed");
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, true);
+        assertEquals(changes.toString(), 1, changes.size());
+        assertTrue(changes.get(0).conflict);
+        assertTrue(LocalCopies.getChanges(copy, false).stream().noneMatch(c -> c.conflict));
+        LocalCopies.discard(copy);
+    }
+
+    @Test
+    public void moveLocalCopiesToAnotherDisk() throws Exception {
+        LocalCopies.COPY_ON_MOVE = true;
+        try {
+            moveLocalCopies();
+        } finally {
+            LocalCopies.COPY_ON_MOVE = false;
+        }
+    }
+
+    @Test
+    public void moveLocalCopies() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        write(copy.local.resolve("Output/xy01/objectbox/data.mdb"), "db-v2"); // not sent
+        Path newWD = root.resolve("newLocalWorkingDir");
+        java.util.List<String> errors = LocalCopies.moveLocalCopies(newWD, null, null);
+        System.setProperty("bacmman." + LocalCopies.LOCAL_WORKING_DIRECTORY, newWD.toString()); // the setting is overridden in tests
+        assertTrue(errors.toString(), errors.isEmpty());
+        assertFalse("previous folder removed", Files.exists(copy.local));
+        LocalCopies.Status s = LocalCopies.getStatus(original);
+        assertEquals(State.HERE, s.state);
+        assertTrue(s.copy.local.startsWith(newWD));
+        assertEquals(s.copy.local.toString(), LocalCopies.readMark(original).localDir);
+        assertEquals("db-v2", read(s.copy.local.resolve("Output/xy01/objectbox/data.mdb")));
+        Experiment lxp = loadConfig(s.copy.local);
+        assertEquals(s.copy.local.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(lxp, false).toString());
+        assertEquals("input images at their original location", raw.resolve("img.tif").toString(), inputPath(lxp));
+        assertEquals(flat.toString(), flatField(lxp));
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(s.copy, false);
+        assertEquals("only the modification made before the move: " + changes, 1, changes.size());
+        LocalCopies.send(s.copy, false, null, null);
+        assertEquals("db-v2", read(original.resolve("Output/xy01/objectbox/data.mdb")));
+        LocalCopies.returnToOriginal(s.copy, false, null, null);
+        assertEquals(State.NONE, LocalCopies.getStatus(original).state);
     }
 
     @Test

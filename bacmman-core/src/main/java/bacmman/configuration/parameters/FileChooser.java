@@ -57,6 +57,21 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
     Path refPath;
     Supplier<Path> getRefPathFunction;
     String proposedPathsKey;
+    String lockedReason; // not stored: set when the dataset is opened
+
+    /**
+     * Prevents modification of the selected path from the configuration editor (e.g. output folders of a local copy of a dataset)
+     * @param reason displayed to the user, null: not locked
+     */
+    public FileChooser setLocked(String reason) {
+        this.lockedReason = reason;
+        return this;
+    }
+
+    public String getLockedReason() {
+        return lockedReason;
+    }
+
     public FileChooser(String name) {this(name, FileChooserOption.FILE_OR_DIRECTORY, true);}
     public FileChooser(String name, FileChooserOption option) {
         this(name, option, true);

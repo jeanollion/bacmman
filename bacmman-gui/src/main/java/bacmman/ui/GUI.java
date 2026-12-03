@@ -654,7 +654,28 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             resetLocalWDItem.setEnabled(!LocalCopies.getLocalWorkingDirectory().equals(LocalCopies.getDefaultLocalWorkingDirectory()));
         };
         Consumer<String> setLocalWD = dir -> {
-            if (!LocalCopies.list().isEmpty() && !Utils.promptBoolean("Existing local copies stay in the current local working directory and will no longer be listed. Return them to their original first. Change the local working directory anyway?", INSTANCE)) return;
+            Path newWD = dir == null ? LocalCopies.getDefaultLocalWorkingDirectory() : Paths.get(dir).toAbsolutePath().normalize();
+            if (newWD.equals(LocalCopies.getLocalWorkingDirectory())) return;
+            List<LocalCopies.LocalCopy> copies = LocalCopies.list();
+            if (!copies.isEmpty()) {
+                Object[] options = {"Move Local Copies", "Leave Them", "Cancel"};
+                int choice = JOptionPane.showOptionDialog(INSTANCE, "<html><body style='width: 420px'>"+copies.size()+" local cop"+(copies.size()>1?"ies are":"y is")+" stored in the current local working directory ("+LocalCopies.getLocalWorkingDirectory()+").<br/><br/>"
+                        +"<b>Move Local Copies</b>: they are moved to the new directory (renamed on the same disk, copied then deleted otherwise). Opened datasets are closed during the move.<br/>"
+                        +"<b>Leave Them</b>: they stay in the current directory and are no longer listed (they are listed again if the current directory is chosen again).</body></html>",
+                        "Change Local Working Directory", JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE, null, options, options[0]);
+                if (choice == 0) {
+                    DatasetTree.DatasetTreeNode open = openLocalCopy == null ? null : dsTree.getDatasetNode(getOpenDatasetRelativePath().toString());
+                    runLocalCopyTask("Move local copies", open, force -> {
+                        List<String> errors = LocalCopies.moveLocalCopies(newWD, this, Core::isStopRequested);
+                        for (String e : errors) log("Local copy not moved: "+e);
+                        if (!errors.isEmpty()) log(errors.size()+" local cop"+(errors.size()>1?"ies were":"y was")+" not moved: they stay in the previous local working directory");
+                        setMessage("Local copies of datasets are stored in: " + LocalCopies.getLocalWorkingDirectory());
+                        SwingUtilities.invokeLater(updateLocalWDItems);
+                    }, false, "Copies already moved are in the new local working directory (now selected), the others stay in the previous one");
+                    SwingUtilities.invokeLater(updateLocalWDItems);
+                    return;
+                } else if (choice != 1) return;
+            }
             LocalCopies.setLocalWorkingDirectory(dir);
             updateLocalWDItems.run();
             setMessage("Local copies of datasets will be stored in: " + LocalCopies.getLocalWorkingDirectory());
@@ -1911,6 +1932,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         timed("populate test object classes", this::populateTestObjectClassJCB);
         if (configurationLibrary!=null) configurationLibrary.setDB(db);
         logger.debug("open dataset: total {}ms", System.currentTimeMillis() - tOpen);
+        if (openLocalCopy!=null) { // output folders of a local copy are those of the local copy: they are synchronized with the output folders of the original
+            String reason = "output folders of a local copy cannot be modified (modify them in the original, after Return to Original)";
+            bacmman.core.localcopy.ConfigRelocation.getOutputParameter(db.getExperiment(), false).setLocked(reason);
+            bacmman.core.localcopy.ConfigRelocation.getOutputParameter(db.getExperiment(), true).setLocked(reason);
+        }
         // in case Output path is modified in configuration -> need some reload
         FileChooser outputPath = (FileChooser)db.getExperiment().getChildren().stream().filter(p->p.getName().equals("Output Path")).findAny().get();
         outputPath.addListener((FileChooser source) -> {
@@ -6337,7 +6363,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     private void workOnLocalCopy(DatasetTree.DatasetTreeNode n) {
         JCheckBox copyPP = new JCheckBox("Copy pre-processed images", false);
-        copyPP.setToolTipText(formatHint("If not selected, pre-processed images are read from the original (network drive) and written there by pre-processing", true));
+        copyPP.setToolTipText(formatHint("If not selected, pre-processed images are read from the original (network drive), except for positions that are pre-processed again in the local copy: their new images are stored in the local copy, and sent to the original with the other changes", true));
         JCheckBox copyInput = new JCheckBox("Copy input images", false);
         copyInput.setToolTipText(formatHint("If not selected, input (raw) images are read from their location (e.g. network drive): they are only read by pre-processing", true));
         JPanel panel = new JPanel(new GridLayout(0, 1, 2, 2));

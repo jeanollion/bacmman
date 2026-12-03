@@ -49,6 +49,11 @@ public class FileChooserUI implements ParameterUI {
     }
     @Override
     public Object[] getDisplayComponent() {
+        if (fcParam.getLockedReason() != null) { // cannot be modified
+            JMenuItem locked = new JMenuItem("Locked: " + fcParam.getLockedReason());
+            locked.setEnabled(false);
+            return new Object[]{locked};
+        }
         if (fcParam.isAllowNoSelection()) { // option to empty field
             AbstractAction chooseFileAction = new AbstractAction("Choose File...") {
                 @Override
