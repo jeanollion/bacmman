@@ -1,6 +1,8 @@
 package bacmman.dl.unix;
 
 import bacmman.data_structure.dao.UUID;
+import bacmman.plugins.DLEngine;
+import bacmman.ui.PropertyUtils;
 import bacmman.utils.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +29,38 @@ public class UnixInstallation {
     private static final Logger logger = LoggerFactory.getLogger(UnixInstallation.class);
     static final String INSTALLER_RESOURCE = "/unix/install-bacmman-unixengine.sh";
     public static final String DEFAULT_ROOT = Paths.get(System.getProperty("user.home"), ".bacmman", "dl-env").toString();
+
+    /**
+     * @return the installation folder chosen in the Option menu (BACMMAN settings), or the default one
+     */
+    public static String getInstallationFolder() {
+        List<String> used = PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR);
+        return used.isEmpty() ? DEFAULT_ROOT : used.get(0);
+    }
+
+    /**
+     * @return installation folders chosen on this computer, most recent first (the first one is the current one),
+     * followed by the default folder if it is not among them
+     */
+    public static List<String> getInstallationFolders() {
+        List<String> res = new ArrayList<>(PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR));
+        if (!res.contains(DEFAULT_ROOT)) res.add(DEFAULT_ROOT);
+        return res;
+    }
+
+    /**
+     * sets the installation folder (put first in the list of folders recorded in BACMMAN settings)
+     */
+    public static void setInstallationFolder(String folder) {
+        PropertyUtils.addFirstStringToList(PropertyUtils.UNIX_ENGINE_DIR, folder);
+    }
+
+    /**
+     * @return GPU list of python engines (UnixEngine, WSLEngine) chosen in the Option menu
+     */
+    public static String getGPUList() {
+        return PropertyUtils.get(PropertyUtils.PYTHON_ENGINE_GPU_LIST, "0");
+    }
 
     /**
      * List of tested TensorFlow / tensorflow-metal pairs (Apple silicon), shared with the installer. Apple publishes these
@@ -187,6 +221,67 @@ public class UnixInstallation {
         if (isInstalled(root, v)) return "TensorFlow " + v + ": installed";
         if (Files.isDirectory(getEnvironmentDirectory(root, v))) return "TensorFlow " + v + ": incomplete installation";
         return "TensorFlow " + v + ": not installed";
+    }
+
+    /**
+     * disk space needed to install one TensorFlow version, in GB. The python packages are stored once in the cache of the
+     * installation folder (about 3.5 GB per version, measured on Linux with the CUDA libraries), and linked into the
+     * environment of the version; python itself and temporary files need some more.
+     */
+    public static final double REQUIRED_SPACE_GB = 5;
+    /**
+     * below this free space (GB), installing is possible but leaves the disk almost full: the user is warned
+     */
+    public static final double LOW_SPACE_GB = 10;
+    public static final String CHANGE_FOLDER_HINT = "Choose another folder in the menu Option > Python Engine Options > Installation Folder, or free space on the disk";
+
+    /**
+     * @return usable space (GB) of the disk of the folder (or of its closest existing parent folder), or -1 if unknown
+     */
+    public static double freeSpaceGB(String root) {
+        Path p = Paths.get(root.isEmpty() ? DEFAULT_ROOT : root).toAbsolutePath();
+        while (p != null && !Files.exists(p)) p = p.getParent();
+        if (p == null) return -1;
+        try {
+            return Files.getFileStore(p).getUsableSpace() / 1e9;
+        } catch (IOException e) {
+            return -1;
+        }
+    }
+
+    /**
+     * @return TensorFlow versions completely installed in the folder
+     */
+    public static List<String> installedVersions(String root) {
+        Path rootDir = Paths.get(root.isEmpty() ? DEFAULT_ROOT : root);
+        List<String> res = new ArrayList<>();
+        if (!Files.isDirectory(rootDir)) return res;
+        try (java.util.stream.Stream<Path> dirs = Files.list(rootDir)) {
+            dirs.map(d -> d.getFileName().toString()).filter(n -> n.startsWith("tensorflow-")).map(n -> n.substring("tensorflow-".length()))
+                    .filter(v -> isInstalled(root, v)).sorted((a, b) -> isValidVersionString(a) && isValidVersionString(b) ? compareVersions(a, b) : a.compareTo(b)).forEach(res::add);
+        } catch (IOException e) { }
+        return res;
+    }
+
+    /**
+     * Checks the free disk space needed to install a TensorFlow version in the installation folder.
+     * @param version version to install, or null for any version that is not installed yet (e.g. when the folder is chosen)
+     * @return null if there is enough space (or if the version is already installed, or if the space cannot be determined),
+     * an error if there is not enough space, a warning if there is little space. The message does not say how to
+     * change the folder (see {@link #CHANGE_FOLDER_HINT})
+     */
+    public static DLEngine.InstallationIssue checkSpace(String root, String version) {
+        if (version != null && isInstalled(root, version)) return null;
+        double free = freeSpaceGB(root);
+        if (free < 0) return null;
+        String what = version == null ? "a TensorFlow version" : "TensorFlow " + version;
+        String freeS = String.format(Locale.ROOT, "%.1f", free);
+        if (free < REQUIRED_SPACE_GB) {
+            return new DLEngine.InstallationIssue(true, "Not enough disk space to install " + what + " for UnixEngine in the folder " + root + ": " + freeS + " GB free, about " + (int)REQUIRED_SPACE_GB + " GB needed.");
+        } else if (free < LOW_SPACE_GB) {
+            return new DLEngine.InstallationIssue(false, "Little disk space left to install " + what + " for UnixEngine in the folder " + root + ": " + freeS + " GB free, about " + (int)REQUIRED_SPACE_GB + " GB needed: the disk will be almost full after the installation.");
+        }
+        return null;
     }
 
     /**

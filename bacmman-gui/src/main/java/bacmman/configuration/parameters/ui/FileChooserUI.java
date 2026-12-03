@@ -65,11 +65,12 @@ public class FileChooserUI implements ParameterUI {
             };
             java.util.List<Object> res = new java.util.ArrayList<>();
             String current = fcParam.getFirstSelectedFilePath();
-            for (String path : fcParam.getProposedPaths()) { // e.g. paths used recently, most recent first
+            for (String path : fcParam.getProposedPaths()) { // paths chosen recently, most recent first
                 res.add(new AbstractAction(path + (path.equals(current) ? " (selected)" : "")) {
                     @Override
                     public void actionPerformed(ActionEvent ae) {
                         fcParam.setSelectedFilePath(path);
+                        fcParam.recordProposedPaths(path);
                         model.nodeChanged(fcParam);
                     }
                 });
@@ -101,6 +102,7 @@ public class FileChooserUI implements ParameterUI {
             logger.debug("file chooser: returned files: {} / file: {}", (Object) fc.getSelectedFiles(), fc.getSelectedFile());
             if (fcParam.getOption().getMultipleSelectionEnabled()) fcParam.setSelectedFiles(fc.getSelectedFiles());
             else fcParam.setSelectedFiles(fc.getSelectedFile());
+            fcParam.recordProposedPaths(fcParam.getSelectedFilePath());
             model.nodeChanged(fcParam);
         }
     }

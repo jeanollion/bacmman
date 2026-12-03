@@ -41,6 +41,7 @@ import bacmman.data_structure.dao.DiskBackedImageManager;
 import bacmman.image.LazyImage5D;
 import bacmman.plugins.*;
 import bacmman.plugins.plugins.dl_engines.DefaultEngine;
+import bacmman.dl.unix.UnixInstallation;
 import bacmman.ui.gui.*;
 import bacmman.ui.gui.configurationIO.*;
 import bacmman.ui.gui.image_interaction.*;
@@ -232,6 +233,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             "     for more information.");
     private TextParameter dockerVisibleGPUList = new TextParameter("Visible GPU List", "0", true, true).setHint("Comma-separated list of GPU ids that determines the <em>visible</em> to <em>virtual</em> mapping of GPU devices.");
     private IntegerParameter dockerShmSizeGb = new IntegerParameter("Shared Memory Size", 8).setHint("Shared Memory Size (GB)");
+    private TextParameter pythonEngineGPUList = new TextParameter("Visible GPU List", "0", true, true).setHint("Graphics processor(s) (GPU) used for predictions by the python engines (UnixEngine, WSLEngine) whose parameter <em>Visible GPU List</em> is -1 (the default). Predictions are much faster on a GPU than on the processor (CPU).<br/>" +
+            "Comma-separated list of GPU numbers, in the order shown by the nvidia-smi command (e.g. 0, or 0,1). Leave blank to run on the CPU.<br/>" +
+            "Changing it stops the running engines: they restart with the new GPUs at next use.<br/>" +
+            "Mac with an Apple processor: any value other than blank uses the GPU.");
     private PluginParameter<DLEngine> defaultDLEngine = new PluginParameter<>("Default DLEngine", DLEngine.class, false)
             .setPluginFilter(pn -> !pn.equals("DefaultEngine"));
 
@@ -698,6 +703,71 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         PropertyUtils.setPersistent(dockerShmSizeGb, PropertyUtils.DOCKER_SHM_GB);
         ConfigurationTreeGenerator.addToMenu(dockerVisibleGPUList, dockerMenu);
         ConfigurationTreeGenerator.addToMenu(dockerShmSizeGb, dockerMenu);
+
+        // python engines (UnixEngine, WSLEngine)
+        JMenu pythonEngineMenu = new JMenu("Python Engine Options");
+        pythonEngineMenu.setToolTipText(formatHint("Options of the python deep learning engines (UnixEngine on Linux and macOS, WSLEngine on Windows), which run predictions with TensorFlow installed automatically by BACMMAN. These options are specific to this computer."));
+        optionMenu.insert(pythonEngineMenu, optionMenu.getPopupMenu().getComponentIndex(dockerMenu) + 1);
+        Runnable closeDLEngines = () -> {
+            if (db != null) db.getExperiment().getDLengineProvider().closeAllEngines();
+        };
+        PropertyUtils.setPersistent(pythonEngineGPUList, PropertyUtils.PYTHON_ENGINE_GPU_LIST);
+        ConfigurationTreeGenerator.addToMenu(pythonEngineGPUList, pythonEngineMenu);
+        pythonEngineGPUList.addListener(p -> closeDLEngines.run());
+        if (!Utils.isWindows()) { // UnixEngine: installation folder (WSLEngine installs in its WSL distribution)
+            // checks the free space of a folder before it is chosen: false if it cannot (or should not) be used
+            java.util.function.Predicate<String> checkFolderSpace = folder -> {
+                DLEngine.InstallationIssue issue = UnixInstallation.checkSpace(folder, null);
+                if (issue == null) return true;
+                List<String> installed = UnixInstallation.installedVersions(folder);
+                if (issue.error && installed.isEmpty()) {
+                    JOptionPane.showMessageDialog(INSTANCE, issue.message.replace(". ", ".\n") + "\nChoose a folder on another disk, or free space on the disk.\n\nThe installation folder is not modified.", "Not enough disk space", JOptionPane.ERROR_MESSAGE);
+                    return false;
+                }
+                String question = issue.message.replace(". ", ".\n") + (installed.isEmpty() ? "" : "\nTensorFlow versions already installed in this folder, which can be used: " + String.join(", ", installed) + ".") + "\n\nUse this folder anyway?";
+                return Utils.promptBoolean(question, INSTANCE);
+            };
+            JMenu folderMenu = new JMenu("Installation Folder");
+            folderMenu.setToolTipText(formatHint("Folder where BACMMAN installs TensorFlow (the software that runs neural networks) for UnixEngine. It needs several GB of free space (about 3 GB per TensorFlow version).<br/>" +
+                    "Choose a folder on a disk with more free space if needed: TensorFlow is installed there at next use (choosing a folder where it is already installed re-uses that installation). The folders chosen on this computer are listed, the most recent first, so that one can switch back to a previous folder without re-installing. Deleting a folder removes everything that was installed in it (it is re-installed automatically if needed).<br/>" +
+                    "Default folder: " + UnixInstallation.DEFAULT_ROOT, true));
+            folderMenu.addMenuListener(new MenuListener() {
+                @Override
+                public void menuSelected(MenuEvent e) {
+                    folderMenu.removeAll();
+                    String current = UnixInstallation.getInstallationFolder();
+                    for (String folder : UnixInstallation.getInstallationFolders()) {
+                        JRadioButtonMenuItem item = new JRadioButtonMenuItem(folder + (folder.equals(UnixInstallation.DEFAULT_ROOT) ? " (default)" : ""), folder.equals(current));
+                        item.addActionListener(evt -> {
+                            if (folder.equals(UnixInstallation.getInstallationFolder())) return;
+                            if (!checkFolderSpace.test(folder)) return;
+                            UnixInstallation.setInstallationFolder(folder);
+                            closeDLEngines.run();
+                            setMessage("UnixEngine: TensorFlow installation folder: " + folder);
+                        });
+                        folderMenu.add(item);
+                    }
+                    folderMenu.addSeparator();
+                    JMenuItem choose = new JMenuItem("Choose Folder...");
+                    choose.addActionListener(evt -> {
+                        File f = FileChooser.chooseFile("Choose the folder where TensorFlow is installed for UnixEngine", UnixInstallation.getInstallationFolder(), FileChooser.FileChooserOption.DIRECTORIES_ONLY, INSTANCE);
+                        if (f == null) return;
+                        if (!f.isDirectory() || !Files.isWritable(f.toPath())) {
+                            setMessage("Folder: " + f.getAbsolutePath() + " is not writable: installation folder not modified");
+                            return;
+                        }
+                        if (!checkFolderSpace.test(f.getAbsolutePath())) return;
+                        UnixInstallation.setInstallationFolder(f.getAbsolutePath());
+                        closeDLEngines.run();
+                        setMessage("UnixEngine: TensorFlow installation folder: " + f.getAbsolutePath() + " (TensorFlow is installed there at next use if needed)");
+                    });
+                    folderMenu.add(choose);
+                }
+                @Override public void menuDeselected(MenuEvent e) { }
+                @Override public void menuCanceled(MenuEvent e) { }
+            });
+            pythonEngineMenu.add(folderMenu);
+        }
 
         // default DLEngine
         if (PropertyUtils.get(PropertyUtils.DEFAULT_DL_ENGINE)==null) {

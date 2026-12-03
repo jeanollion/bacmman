@@ -23,6 +23,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -38,6 +39,7 @@ import javax.swing.filechooser.FileFilter;
 import bacmman.configuration.experiment.Experiment;
 import net.imagej.ops.Ops;
 import org.json.simple.JSONArray;
+import bacmman.ui.PropertyUtils;
 import bacmman.utils.FileIO;
 import bacmman.utils.JSONUtils;
 import bacmman.utils.Utils;
@@ -54,7 +56,7 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
     Predicate<String> validPath;
     Path refPath;
     Supplier<Path> getRefPathFunction;
-    Supplier<List<String>> proposedPaths;
+    String proposedPathsKey;
     public FileChooser(String name) {this(name, FileChooserOption.FILE_OR_DIRECTORY, true);}
     public FileChooser(String name, FileChooserOption option) {
         this(name, option, true);
@@ -158,16 +160,33 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
         return this;
     }
     /**
-     * @param proposedPaths paths proposed in the menu of the parameter, in this order (e.g. the paths used recently)
+     * Optional: paths chosen with this parameter are recorded in BACMMAN settings (configuration file of this computer)
+     * under this key, and proposed in the menu of the parameter, the most recent first. Parameters that share the key
+     * share the list.
+     * @param key key in BACMMAN settings, null to disable
      */
-    public FileChooser setProposedPaths(Supplier<List<String>> proposedPaths) {
-        this.proposedPaths = proposedPaths;
+    public FileChooser setProposedPathsKey(String key) {
+        this.proposedPathsKey = key;
         return this;
     }
+    public String getProposedPathsKey() {
+        return proposedPathsKey;
+    }
+    /**
+     * @return paths recorded in BACMMAN settings (see {@link #setProposedPathsKey(String)}), the most recent first
+     */
     public List<String> getProposedPaths() {
-        if (proposedPaths == null) return Collections.emptyList();
-        List<String> res = proposedPaths.get();
-        return res == null ? Collections.emptyList() : res;
+        if (proposedPathsKey == null) return Collections.emptyList();
+        return PropertyUtils.getStrings(proposedPathsKey);
+    }
+    /**
+     * records the paths as the most recent ones (see {@link #setProposedPathsKey(String)})
+     */
+    public void recordProposedPaths(String... paths) {
+        if (proposedPathsKey == null || paths == null || paths.length == 0) return;
+        List<String> rev = new ArrayList<>(Arrays.asList(paths));
+        Collections.reverse(rev); // first path ends first in the list
+        PropertyUtils.addFirstStringToList(proposedPathsKey, rev.toArray(new String[0]));
     }
     public FileChooser mustExist(boolean mustExist) {
         this.mustExist=mustExist;
@@ -293,7 +312,7 @@ public class FileChooser extends ParameterImpl<FileChooser> implements Listenabl
         res.setRefPath(refPath);
         res.mustExist = mustExist;
         res.validPath = validPath;
-        res.proposedPaths = proposedPaths;
+        res.proposedPathsKey = proposedPathsKey;
         res.setListeners(listeners);
         res.addValidationFunction(additionalValidation);
         res.setHint(toolTipText);

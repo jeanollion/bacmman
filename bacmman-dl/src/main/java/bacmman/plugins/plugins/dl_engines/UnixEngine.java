@@ -12,13 +12,11 @@ import bacmman.plugins.DLEngine;
 import bacmman.plugins.Hint;
 import bacmman.plugins.PlatformSpecific;
 import bacmman.plugins.PluginWithActions;
-import bacmman.ui.PropertyUtils;
 import bacmman.utils.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -46,12 +44,6 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
     static final Object INSTALL_LOCK = new Object();
 
     MLModelFileParameter modelFile = new MLModelFileParameter("Model").setValidDirectory(MLModelFileParameter.containsTensorflowModel).setEmphasized(true).setHint("Select the folder containing the saved model");
-    FileChooser environmentDirectory = new FileChooser("Installation Folder", FileChooser.FileChooserOption.DIRECTORIES_ONLY, true).setRelativePath(false).mustExist(false).setProposedPaths(UnixEngine::installationFolders).setHint("Folder where BACMMAN installs TensorFlow (the software that runs neural networks) for this engine. It needs several GB of free space (about 3 GB per TensorFlow version).<br/>" +
-            "Leave empty to use the folder used last time on this computer, or, the first time, the default folder: " + UnixInstallation.DEFAULT_ROOT + "<br/>" +
-            "BACMMAN records all the folders used on this computer: they are proposed in the right-click menu of this parameter, the most recently used first.<br/>" +
-            "Choose a folder on a disk with more free space if needed: TensorFlow is installed there at next use, and this folder becomes the one used by default on this computer. Choosing a folder where TensorFlow is already installed re-uses that installation. Deleting the folder removes everything that was installed (it is re-installed automatically if needed).<br/>" +
-            "As the folder is specific to a computer, it is better to leave this parameter empty in configurations that are shared or used on several computers.<br/>" +
-            "Technical: one python virtual environment per TensorFlow version (sub-folders tensorflow-&lt;version&gt;), installed with uv, which also downloads python itself. The folders used are stored, most recent first, under the keys " + PropertyUtils.UNIX_ENGINE_DIR + "_0, _1... of BACMMAN's settings file.");
     TextParameter tensorflowVersion = new TextParameter("TensorFlow Version", DEFAULT_TENSORFLOW_VERSION, true, false).setHint("Version of TensorFlow, the software that runs the neural network. The default version is the one used by BACMMAN's other engines and suits most models.<br/>" +
             "A version that is not installed is installed automatically the first time it is used (several hundred MB to 3 GB downloaded, several minutes, done once). Several versions can be installed side by side. Right-click on the engine > Installation Status shows what is installed.<br/>" +
             "Changing the version rarely changes the results. Choose another version if the model cannot be loaded (e.g. a model saved with a more recent TensorFlow).<br/>" +
@@ -62,12 +54,13 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
             "Technical: on Linux, TensorFlow is installed with its CUDA libraries, so only the NVIDIA driver is needed to use the GPU; older versions are not supported because they do not install their CUDA libraries. The tested pairs of TensorFlow / tensorflow-metal versions are listed in the file unix/tensorflow-metal-versions.txt of BACMMAN (from Apple's table on the PyPI page of tensorflow-metal).")
             .addValidationFunction(t -> UnixInstallation.checkVersion(t.getValue()) == null);
     TextParameter visibleGPUList = new TextParameter("Visible GPU List", "-1", true, true).setEmphasized(true).setHint("Graphics processor(s) (GPU) used for predictions. Predictions are much faster on a GPU than on the processor (CPU).<br/>" +
-            "Leave blank to run on the CPU (slower, but works without GPU). Set -1 to use the GPUs chosen in the Tensorflow options (Option menu).<br/>" +
-            "Linux: comma-separated list of GPU numbers, in the order shown by the nvidia-smi command (e.g. 0, or 0,1).<br/>" +
+            "-1 (default): use the GPU(s) chosen in the menu Option > Python Engine Options > Visible GPU List, which applies to all python engines of this computer. This is recommended, as the GPUs depend on the computer, not on the analysis.<br/>" +
+            "Leave blank to run on the CPU (slower, but works without GPU).<br/>" +
+            "Linux: otherwise, comma-separated list of GPU numbers, in the order shown by the nvidia-smi command (e.g. 0, or 0,1).<br/>" +
             "Mac with an Apple processor: any value other than blank uses the GPU (-1 included).");
     FloatParameter initTimeout = new FloatParameter("Init TimeOut", 180).setHint("Maximum time (in s) to start the engine and load the model");
     FloatParameter processTimeout = new FloatParameter("Processing TimeOut", 480).setHint("Maximum time (in s) for the engine to process each batch");
-    GroupParameter pythonParameters = new GroupParameter("Python Environment", environmentDirectory, tensorflowVersion, visibleGPUList, initTimeout, processTimeout);
+    GroupParameter pythonParameters = new GroupParameter("Python Environment", tensorflowVersion, visibleGPUList, initTimeout, processTimeout);
     BoundedNumberParameter batchSize = new BoundedNumberParameter("Batch Size", 0, 0, 0, null).setEmphasized(true).setHint("Size of the mini batches. Reduce to limit out-of-memory errors, and optimize according to the device. Set 0 to process all samples at once (batches are limited to 1 GB of data)");
     ArrayNumberParameter flip = InputShapesParameter.getInputShapeParameter(false, true, new int[]{0, 0}, 1).setName("Average Flipped predictions").setHint("If 1 is set to an axis, flipped image will be predicted and averaged with original image. If 1 is set to X and Y axis, 3 flips are performed (X, Y and XY) which results in a 4-fold prediction number");
     EnumChoiceParameter<Z_AXIS> zAxis = new EnumChoiceParameter<>("Z-Axis", Z_AXIS.values(), Z_AXIS.BATCH)
@@ -90,36 +83,20 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
         String list = visibleGPUList.getValue().trim();
         if (list.equals("-1")) {
             if (Utils.isMac()) return "0"; // single Metal device (the GPU list of the options is for CUDA GPUs)
-            return Core.getCore().tfVisibleDeviceList == null ? "" : Core.getCore().tfVisibleDeviceList;
+            return UnixInstallation.getGPUList();
         }
         return list;
     }
 
     /**
-     * @return the installation folder: the one chosen in the parameter, otherwise the last one used on this computer
-     * (BACMMAN settings), otherwise the default one
+     * @return the installation folder, chosen in the menu Option > Python Engine Options
      */
     String root() {
-        String r = environmentDirectory.getFirstSelectedFilePath();
-        if (r != null && !r.trim().isEmpty()) return r.trim();
-        List<String> used = PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR);
-        return used.isEmpty() ? UnixInstallation.DEFAULT_ROOT : used.get(0);
-    }
-
-    /**
-     * @return installation folders used on this computer (BACMMAN settings), most recent first, followed by the
-     * default folder if it is not among them
-     */
-    static List<String> installationFolders() {
-        List<String> res = new ArrayList<>(PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR));
-        if (!res.contains(UnixInstallation.DEFAULT_ROOT)) res.add(UnixInstallation.DEFAULT_ROOT);
-        return res;
+        return UnixInstallation.getInstallationFolder();
     }
 
     static void setVerified(String root, String version) {
         VERIFIED.add(root + "/" + version);
-        List<String> used = PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR);
-        if (used.isEmpty() || !used.get(0).equals(root)) PropertyUtils.addFirstStringToList(PropertyUtils.UNIX_ENGINE_DIR, root); // most recent first
     }
 
     String version() {
@@ -167,6 +144,9 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
             if (UnixInstallation.isUntestedVersion(version)) Core.userLog("Unix engine: TensorFlow " + version + " has not been tested with the GPU of Apple processors: it is installed with the most recent tensorflow-metal plugin, and kept only if the GPU gives the same results as the CPU");
             String failure = FAILED.get(key);
             if (failure != null) throw new RuntimeException(failure + " (right-click on UnixEngine > Check / Install Python Environment to retry)");
+            InstallationIssue space = UnixInstallation.checkSpace(root, version);
+            if (space != null && space.error) throw new RuntimeException("Unix engine: " + space.message + " " + UnixInstallation.CHANGE_FOLDER_HINT + ".");
+            if (space != null) Core.userLog("Unix engine: " + space.message);
             Core.userLog("Unix engine: installing TensorFlow " + version + " in " + UnixInstallation.getEnvironmentDirectory(root, version) + " (done once, about 3 GB downloaded, several minutes)");
             try {
                 runInstaller(root, version, false);
@@ -199,6 +179,16 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
     }
 
     @Override
+    public InstallationIssue checkInstallation() {
+        String version = version();
+        String versionError = UnixInstallation.checkVersion(version);
+        if (versionError != null) return new InstallationIssue(true, "UnixEngine: " + versionError);
+        if (VERIFIED.contains(root() + "/" + version)) return null;
+        InstallationIssue space = UnixInstallation.checkSpace(root(), version);
+        return space == null ? null : new InstallationIssue(space.error, space.message + " " + UnixInstallation.CHANGE_FOLDER_HINT + ".");
+    }
+
+    @Override
     public List<PluginAction> getActions() {
         Runnable check = () -> {
             String root = root(), version = version();
@@ -226,12 +216,7 @@ public class UnixEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugi
             }
         };
         Runnable status = () -> {
-            String chosen = environmentDirectory.getFirstSelectedFilePath();
-            boolean fromParameter = chosen != null && !chosen.trim().isEmpty();
-            Core.userLog("Unix engine: installation folder " + root() + (fromParameter ? " (chosen in the parameter Installation Folder)" : (PropertyUtils.getStrings(PropertyUtils.UNIX_ENGINE_DIR).isEmpty() ? " (default folder)" : " (last folder used on this computer)")));
-            List<String> others = installationFolders();
-            others.remove(root());
-            if (!others.isEmpty()) Core.userLog("Other installation folders used on this computer: " + String.join(", ", others));
+            Core.userLog("Unix engine: installation folder " + root() + " (menu Option > Python Engine Options > Installation Folder)");
             for (String line : UnixInstallation.describeInstallations(root(), version()).split("\n")) Core.userLog(line);
         };
         Runnable stop = () -> {

@@ -30,6 +30,7 @@ import bacmman.image.BoundingBox;
 import bacmman.image.SimpleBoundingBox;
 import bacmman.measurement.MeasurementExtractor;
 import bacmman.measurement.MeasurementKeyObject;
+import bacmman.plugins.DLEngine;
 import bacmman.plugins.FeatureExtractor;
 import bacmman.plugins.Transformation;
 import bacmman.ui.logger.ExperimentSearchUtils;
@@ -288,6 +289,20 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                     }
                 })
                 .forEach(m -> dlModelToDownload.put(m.getModelFilePath(), m));
+        // DL engines that cannot run on this computer (e.g. not enough disk space to install them): message -> issue
+        Map<String, DLEngine.InstallationIssue> dlEngineIssues = new LinkedHashMap<>();
+        Consumer<Parameter> analyzeDLEngines = container -> {
+            for (PluginParameter<?> pp : ParameterUtils.getParameterByClass(container, PluginParameter.class, true)) {
+                if (!DLEngine.class.isAssignableFrom(pp.getPluginType()) || !pp.isOnePluginSet()) continue;
+                try {
+                    DLEngine engine = (DLEngine) pp.instantiatePlugin();
+                    DLEngine.InstallationIssue issue = engine == null ? null : engine.checkInstallation();
+                    if (issue != null) dlEngineIssues.putIfAbsent(issue.message, issue);
+                } catch (RuntimeException e) {
+                    logger.debug("could not check DL engine: {}", pp, e);
+                }
+            }
+        };
         if (db.getExperiment()==null) {
             errors.addExceptions(new Pair(dbName, new Exception("DB: "+ dbName+ " not found")));
             printErrors();
@@ -330,6 +345,7 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 // check dl model is on disk
                 List<MLModelFileParameter> dlModelFP = ParameterUtils.getParameterByClass(db.getExperiment().getPosition(p), MLModelFileParameter.class, true);
                 analyzeDLModelFP.accept(dlModelFP);
+                analyzeDLEngines.accept(db.getExperiment().getPosition(p));
             }
         }
         if (segmentAndTrack || trackOnly) {
@@ -338,12 +354,24 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 if (!db.getExperiment().getStructure(s).isValid()) errors.addExceptions(new Pair<>(dbName, new Exception("Configuration error @ Object Class: "+ db.getExperiment().getStructure(s).getName())));
                 List<MLModelFileParameter> dlModelFP = ParameterUtils.getParameterByClass(db.getExperiment().getStructure(s), MLModelFileParameter.class, true);
                 analyzeDLModelFP.accept(dlModelFP);
+                analyzeDLEngines.accept(db.getExperiment().getStructure(s));
             }
         }
         if (measurements) {
             if (!db.getExperiment().getMeasurements().isValid()) errors.addExceptions(new Pair<>(dbName, new Exception("Configuration error @ Measurements: ")));
         }
+        dlEngineIssues.values().stream().filter(i -> i.error).forEach(i -> errors.addExceptions(new Pair<>(dbName, new Exception(i.message))));
         for (Pair<String, Throwable> e : errors.getExceptions()) publish("Invalid Task Error @"+e.key+" "+(e.value==null?"null":e.value.toString()));
+        if (errors.isEmpty()) { // warnings: in the GUI, the user can cancel
+            for (DLEngine.InstallationIssue warning : dlEngineIssues.values()) {
+                if (warning.error) continue;
+                publish("Warning: " + warning.message);
+                if (ui != null && ui.isGUI() && !Utils.promptBoolean(warning.message.replace(". ", ".\n") + "\n\nRun the task anyway?", ui instanceof Component ? (Component) ui : null)) {
+                    errors.addExceptions(new Pair<>(dbName, new Exception("Task cancelled: " + warning.message)));
+                    break;
+                }
+            }
+        }
 
         if (!dlModelToDownload.isEmpty()) {
             StringBuilder question = new StringBuilder();

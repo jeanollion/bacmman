@@ -50,7 +50,7 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
             "Changing the version rarely changes the results. Choose another version if the model cannot be loaded (e.g. a model saved with a more recent TensorFlow). Versions " + bacmman.dl.unix.UnixInstallation.LINUX_MIN_VERSION + " and more recent are supported (a model saved with an older version can be loaded by a more recent one).<br/>" +
             "Technical: each version has its own python environment in the distribution (/opt/bacmman-dl/tensorflow-&lt;version&gt;), with its CUDA libraries; python and the downloaded packages are shared between versions. Older versions are not supported because they do not install their CUDA libraries (use DockerEngine).")
             .addValidationFunction(t -> t.getValue().trim().matches("2\\.\\d+\\.\\d+") && bacmman.dl.unix.UnixInstallation.compareVersions(t.getValue().trim(), bacmman.dl.unix.UnixInstallation.LINUX_MIN_VERSION) >= 0);
-    TextParameter visibleGPUList = new TextParameter("Visible GPU List", "-1", true, true).setEmphasized(true).setHint("Comma-separated list of GPU ids (same order as the nvidia-smi command).<br/>Leave blank to run on CPU, set -1 to use the GPU list of the Tensorflow options (Option menu)");
+    TextParameter visibleGPUList = new TextParameter("Visible GPU List", "-1", true, true).setEmphasized(true).setHint("Comma-separated list of GPU ids (same order as the nvidia-smi command).<br/>-1 (default): use the GPU(s) chosen in the menu Option > Python Engine Options > Visible GPU List, which applies to all python engines of this computer. Leave blank to run on the CPU");
     FloatParameter initTimeout = new FloatParameter("Init TimeOut", 180).setHint("Maximum time (in s) to start the engine and load the model. The first start can be slow (WSL start, GPU initialization)");
     FloatParameter processTimeout = new FloatParameter("Processing TimeOut", 480).setHint("Maximum time (in s) for the engine to process each batch");
     GroupParameter wslParameters = new GroupParameter("WSL Parameters", distribution, tensorflowVersion, visibleGPUList, initTimeout, processTimeout);
@@ -74,7 +74,7 @@ public class WSLEngine implements DLEngine, Hint, DLMetadataConfigurable, Plugin
 
     String getGPUListString() {
         String list = visibleGPUList.getValue().trim();
-        if (list.equals("-1")) return Core.getCore().tfVisibleDeviceList == null ? "" : Core.getCore().tfVisibleDeviceList;
+        if (list.equals("-1")) return bacmman.dl.unix.UnixInstallation.getGPUList();
         return list;
     }
 
