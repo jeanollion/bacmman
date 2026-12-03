@@ -149,6 +149,9 @@ public class Core {
     public static DiskBackedImageManagerImageDAO getDiskBackedManager(String position, ImageDAO imageDAO, String tmpDir, boolean forceCreation) {
         return diskBackedImageManagerProvider.getImageDAOManager(position, imageDAO, tmpDir, forceCreation);
     }
+    public static boolean isDiskBackedManagerRegistered(DiskBackedImageManager manager) {
+        return diskBackedImageManagerProvider.isRegistered(manager);
+    }
     public static void clearDiskBackedImageManagers() {
         diskBackedImageManagerProvider.clear();
     }

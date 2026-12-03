@@ -1,5 +1,6 @@
 package bacmman.ui.gui;
 
+import bacmman.data_structure.DiskBackedImageManagerProvider;
 import bacmman.core.AbstractDatasetExportTask;
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Structure;
@@ -912,7 +913,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         if (DockerGateway.hasShm()) {
             return Paths.get("/dev/shm");
         } else {
-            Path dataTemp = Paths.get(workingDirPanel.getCurrentWorkingDirectory(), "dockerData");
+            Path dataTemp = DiskBackedImageManagerProvider.getTempParent(Paths.get(workingDirPanel.getCurrentWorkingDirectory())).resolve("dockerData"); // local directory for temporary files if set
             if (!Files.exists(dataTemp)) {
                 try {
                     Files.createDirectories(dataTemp);

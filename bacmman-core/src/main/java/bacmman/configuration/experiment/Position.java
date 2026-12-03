@@ -60,7 +60,8 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
     volatile InputImagesImpl inputImages;
     public static final int defaultTP = 50;
     private final Map<Integer, Integer> channelMapSizeZ = new HashMap<>();
-    volatile ImageDAO originalImageDAO, tempImageDAO;
+    volatile ImageDAO originalImageDAO;
+    volatile DiskBackedTempImageDAO tempImageDAO;
     DiskBackedImageManagerImageDAO imageDAO;
     @Override
     public Object toJSONEntry() {
@@ -158,12 +159,12 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
         createImageDAO();
         return imageDAO;
     }
-    public ImageDAO getTempImageDAO() {
-        if (tempImageDAO ==null) {
+    public DiskBackedTempImageDAO getTempImageDAO() {
+        if (tempImageDAO ==null || !tempImageDAO.isValid()) { // not valid: disk-backed managers have been cleared
             synchronized(this) {
-                if (tempImageDAO ==null) {
-                    String tmpDir = DiskBackedImageManagerProvider.getTempDirectory(Paths.get(getExperiment().getOutputImageDirectory()), true);
-                    tempImageDAO = new LocalTIFImageDAO(getName(), tmpDir, this::singleFrameChannel);
+                if (tempImageDAO ==null || !tempImageDAO.isValid()) {
+                    String tmpDir = DiskBackedImageManagerProvider.getPreProcessingTempDirectory(Paths.get(getExperiment().getOutputImageDirectory()), getName(), true);
+                    tempImageDAO = new DiskBackedTempImageDAO(tmpDir, this::singleFrameChannel); // images are written to disk only when memory is needed
                 }
             }
         }

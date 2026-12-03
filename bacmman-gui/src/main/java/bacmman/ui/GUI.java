@@ -173,6 +173,12 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     private NumberParameter pyGatewayPort = new BoundedNumberParameter("Gateway Port", 0, 25333, 1, null);
     private NumberParameter pyGatewayPythonPort = new BoundedNumberParameter("Gateway Python Port", 0, 25334, 1, null);
     private TextParameter pyGatewayAddress = new TextParameter("Gateway Address", "localhost", true, false).setHint("address the python gateway server listens on. localhost (default): all network interfaces, so that python can connect locally and from docker containers. Connections require the token displayed in the log when the gateway is started");
+    private static final String TEMP_DIR_HINT = "Directory where BACMMAN stores temporary files. Applies to all datasets and is kept between sessions." +
+            "<br/>Temporary files include: intermediate images of pre-processing, images kept on disk to save memory during processing and display (e.g. predictions of deep-learning models), and data exchanged with Docker containers when shared memory (/dev/shm) is not available." +
+            "<br/>When not set, temporary files are stored in the output directory of each dataset (sub-directories <em>tmp</em> and <em>dockerData</em>), and in the working directory for Docker training." +
+            "<br/><b>If datasets are stored on a network drive (e.g. NAS), choose a directory on a local disk</b> (ideally an SSD): writing temporary files over the network can be very slow." +
+            "<br/>Each dataset uses its own sub-directory, named after its output directory. Temporary files are deleted when they are no longer needed, and leftover files (e.g. after a crash) are deleted when the dataset is opened. The disk should have enough free space for the pre-processed images of a position." +
+            "<br/>Changing this directory releases the images of the open dataset. It cannot be changed while a task is running";
     private NumberParameter memoryThreshold = new BoundedNumberParameter("Pre-processing memory threshold", 2, 0.4, 0, 1).setHint("During pre-processing, when used memory is above this threshold, intermediate images are saved to disk to try free memory. \nDecrease this value in case of out-of-memory errors. Note that saving images to disk will reduce speed.");
     private IntegerParameter processingWindow = new IntegerParameter("Pre-Processing Window", 100).setLowerBound(5).setHint("Pre-processing is performed in frame windows (frames are processed in parallel when possible) to reduce memory footprint. \nDecrease this value in case of memory errors during pre-processing. \nIn absence of memory errors set this value to 10-20 times the number of CPU cores");
     private NumberParameter dbStartSize = new BoundedNumberParameter("Database Start Size (Mb)", 0, 2, 1, null);
@@ -595,6 +601,40 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         ConfigurationTreeGenerator.addToMenu(processingWindow, memoryMenu);
         processingWindow.addListener(p->Core.PRE_PROCESSING_WINDOW = p.getIntValue());
         Core.PRE_PROCESSING_WINDOW = processingWindow.getIntValue();
+        // local directory for temporary files
+        JMenuItem tempDirItem = new JMenuItem();
+        JMenuItem resetTempDirItem = new JMenuItem("Store Temporary Files in Dataset Directories");
+        Runnable updateTempDirItems = () -> {
+            Path root = DiskBackedImageManagerProvider.getLocalTempRoot();
+            tempDirItem.setText("Temporary Directory: " + (root == null ? "dataset directories" : root.toString()));
+            resetTempDirItem.setEnabled(root != null);
+        };
+        Consumer<String> setTempDir = dir -> {
+            if (dir == null) PropertyUtils.remove(PropertyUtils.LOCAL_TEMP_DIRECTORY);
+            else PropertyUtils.set(PropertyUtils.LOCAL_TEMP_DIRECTORY, dir);
+            if (db != null) { // images of the open dataset are released so that temporary files are re-created in the new location
+                for (String p : db.getExperiment().getPositionsAsString()) db.getExperiment().getPosition(p).freeMemoryImages(false, true);
+            }
+            Core.clearDiskBackedImageManagers();
+            updateTempDirItems.run();
+            setMessage("Temporary files will be stored in: " + (dir == null ? "the output directory of each dataset" : dir));
+        };
+        tempDirItem.setToolTipText(formatHint(TEMP_DIR_HINT, true));
+        tempDirItem.addActionListener(evt -> {
+            Path root = DiskBackedImageManagerProvider.getLocalTempRoot();
+            File f = FileChooser.chooseFile("Choose a directory on a local disk for temporary files", root == null ? System.getProperty("java.io.tmpdir") : root.toString(), FileChooser.FileChooserOption.DIRECTORIES_ONLY, INSTANCE);
+            if (f == null) return;
+            if (!f.isDirectory() || !Files.isWritable(f.toPath())) {
+                setMessage("Directory: " + f.getAbsolutePath() + " is not writable: temporary directory not modified");
+                return;
+            }
+            setTempDir.accept(f.getAbsolutePath());
+        });
+        resetTempDirItem.setToolTipText(formatHint("Temporary files are stored in the output directory of each dataset (default)", true));
+        resetTempDirItem.addActionListener(evt -> setTempDir.accept(null));
+        updateTempDirItems.run();
+        memoryMenu.add(tempDirItem);
+        memoryMenu.add(resetTempDirItem);
 
         // tensorflow
         PropertyUtils.setPersistent(tfPerProcessGpuMemoryFraction, PropertyUtils.TF_GPU_MEM);
@@ -1675,7 +1715,8 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         } else {
             logger.debug("Config file could be locked");
             setMessage("Dataset: "+db.getDBName()+" open");
-            DiskBackedImageManager.clearDiskBackedImageFiles(DiskBackedImageManagerProvider.getTempDirectory(db.getDatasetDir(), false));
+            String outputImageDir = db.getExperiment().getOutputImageDirectory();
+            if (outputImageDir != null) DiskBackedImageManagerProvider.clearTempFiles(Paths.get(outputImageDir), Arrays.asList(db.getExperiment().getPositionsAsString())); // leftover temporary files (e.g. after a crash)
         }
         if (safeMode.getSelected()) db.setSafeMode(true);
         updateConfigurationTree();

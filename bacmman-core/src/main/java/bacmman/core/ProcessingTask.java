@@ -46,6 +46,7 @@ import java.awt.*;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import bacmman.data_structure.DiskBackedImageManagerProvider;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -489,6 +490,8 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 logger.debug("clearing disk backed image manager...");
                 Core.clearDiskBackedImageManagers();
                 logger.debug("disk backed image manager cleared!");
+                String outputImageDir = db.getExperiment().getOutputImageDirectory();
+                if (outputImageDir != null) DiskBackedImageManagerProvider.removeEmptyTempDirectories(Paths.get(outputImageDir), Arrays.asList(db.getExperiment().getPositionsAsString()));
             }
         }
 

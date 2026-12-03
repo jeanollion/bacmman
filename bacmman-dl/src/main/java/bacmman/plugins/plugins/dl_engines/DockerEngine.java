@@ -1,5 +1,6 @@
 package bacmman.plugins.plugins.dl_engines;
 
+import bacmman.data_structure.DiskBackedImageManagerProvider;
 import bacmman.core.ProgressCallback;
 
 import bacmman.configuration.experiment.Experiment;
@@ -570,7 +571,7 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     protected Path getLocalDirectory() {
         Experiment xp = ParameterUtils.getExperiment(modelFile); // any parameter should be in Experiment tree
         if (xp == null) throw new RuntimeException("No XP in parameter tree");
-        Path dataDir = Paths.get(xp.getOutputImageDirectory(), "dockerData");
+        Path dataDir = DiskBackedImageManagerProvider.getDockerDataDirectory(Paths.get(xp.getOutputImageDirectory())); // in the local directory for temporary files if set
         if (!Files.exists(dataDir)) {
             try {
                 Files.createDirectories(dataDir);
