@@ -91,9 +91,9 @@ public class ModeFit implements ThresholderHisto, SimpleThresholder, MultiThread
     }
 
     /** below this number of values, the gaussian is fitted on the values (no histogram) */
-    public static int EXACT_MAX_COUNT = 250;
+    public static int EXACT_MAX_COUNT = 2048;
     /** above this number of values, the gaussian is fitted on the histogram. In between, both estimations are averaged with weights varying linearly with the number of values */
-    public static int HISTOGRAM_MIN_COUNT = 500;
+    public static int HISTOGRAM_MIN_COUNT = 3072;
 
     /**
      * Fits a gaussian on the core of the main peak of the distribution of the values: on the values themselves when they are few (see {@link #EXACT_MAX_COUNT}, {@link #HISTOGRAM_MIN_COUNT}), else on their histogram
