@@ -64,6 +64,7 @@ public class HITLSession implements SelectionTracker.Listener {
     long modelSpecsStamp = -1;
     volatile boolean modelAvailable;
     Consumer<Runnable> configurationUpdater = Runnable::run;
+    volatile ExchangeRelay relay; // training process without shared file system (e.g. remote host)
     public static final String MODEL_SPECS = "model_specs.json";
 
     static class Exported {
@@ -135,6 +136,25 @@ public class HITLSession implements SelectionTracker.Listener {
 
     public Path getHitlDir() {return hitlDir;}
     public Path getExchangeDir() {return exchangeDir;}
+    public String getFgSelectionName() {return params.getFgSelectionName();}
+    public String getBckSelectionName() {return params.getBckSelectionName();}
+
+    /**
+     * @param relay transfers files to / from a training process that does not share the file system (null: shared file system)
+     */
+    public HITLSession setRelay(ExchangeRelay relay) {
+        this.relay = relay;
+        return this;
+    }
+
+    public ExchangeRelay getRelay() {
+        return relay;
+    }
+
+    protected void relayHitlDir() {
+        ExchangeRelay r = relay;
+        if (r != null) r.hitlDirChanged();
+    }
     public MasterDAO<?, ?> getMasterDAO() {return mDAO;}
     public boolean isRunning() {return running;}
     public boolean isModelAvailable() {return modelAvailable;}
@@ -407,9 +427,29 @@ public class HITLSession implements SelectionTracker.Listener {
         return new int[]{getBckSelection().count(), getFgSelection().count()};
     }
 
+    /**
+     * @return number of background and foreground pixels (voxels) of the exported annotations
+     */
+    public synchronized long[] countAnnotationPixels() {
+        long[] res = new long[2];
+        String bck = "/" + bckOC + "/", fg = "/" + fgOC + "/";
+        exported.forEach((k, e) -> {
+            int i = e.signature.lastIndexOf('|');
+            long size;
+            try {
+                size = i < 0 ? 0 : Long.parseLong(e.signature.substring(i + 1));
+            } catch (NumberFormatException ex) {
+                size = 0;
+            }
+            if (k.contains(bck)) res[0] += size;
+            else if (k.contains(fg)) res[1] += size;
+        });
+        return res;
+    }
+
     public boolean enoughAnnotations() {
-        int[] c = countAnnotations();
-        return c[0] >= params.getMinBck() && c[1] >= params.getMinFg();
+        long[] c = countAnnotationPixels();
+        return c[0] >= params.getMinBckPixels() && c[1] >= params.getMinFgPixels();
     }
 
     @Override
@@ -532,7 +572,8 @@ public class HITLSession implements SelectionTracker.Listener {
             ++manifestVersion;
             writeState();
             int[] count = countAnnotations();
-            logger_.accept("Human-in-the-loop: training set updated (" + nChanged + " sample(s) exported, " + nRemoved + " removed; " + manifest.size() + " samples, " + count[1] + " foreground / " + count[0] + " background objects)" + (enoughAnnotations() ? "" : ". Not enough annotations to start training"));
+            long[] pixels = countAnnotationPixels();
+            logger_.accept("Human-in-the-loop: training set updated (" + nChanged + " sample(s) exported, " + nRemoved + " removed; " + manifest.size() + " samples, " + count[1] + " foreground objects (" + pixels[1] + " pixels) / " + count[0] + " background objects (" + pixels[0] + " pixels))" + (enoughAnnotations() ? "" : ". Not enough annotations to start training (at least " + params.getMinFgPixels() + " foreground and " + params.getMinBckPixels() + " background pixels)"));
         }
     }
 
@@ -565,7 +606,7 @@ public class HITLSession implements SelectionTracker.Listener {
             }
             for (SegmentedObject o : bck) o.getRegion().draw(labels, 1);
             for (SegmentedObject o : fg) o.getRegion().draw(labels, 2);
-            if (trainer.autoContours() && fg.size() > 1) {
+            if (trainer.autoContours() && !fg.isEmpty()) {
                 List<Region> regions = new ArrayList<>(fg.size());
                 for (int i = 0; i < fg.size(); ++i) {
                     Region r = fg.get(i).getRegion().duplicate();
@@ -573,7 +614,7 @@ public class HITLSession implements SelectionTracker.Listener {
                     regions.add(r);
                 }
                 RegionPopulation pop = new RegionPopulation(regions, new SimpleImageProperties(labels));
-                pop.drawInterfaceContours(labels, 3, trainer.contourLowConnectivity());
+                pop.drawContours(labels, 3, trainer.contourWidth(), trainer.contourLowConnectivity());
             }
             HDF5IO.savePyDataset(Collections.singletonList(labels), writer, "/" + name + "/" + trainer.getHITLClassesKeyword(), 0, null, null, null);
         } finally {
@@ -695,10 +736,14 @@ public class HITLSession implements SelectionTracker.Listener {
         int[] count = countAnnotations();
         m.put("n_background", count[0]);
         m.put("n_foreground", count[1]);
+        long[] pixels = countAnnotationPixels();
+        m.put("n_background_pixels", pixels[0]);
+        m.put("n_foreground_pixels", pixels[1]);
         m.put("enough_annotations", enoughAnnotations());
         writeJSON(samplesDir.resolve(MANIFEST), m);
         writeJSON(hitlDir.resolve(CROPS), cropManager.toJSON());
         writeExported();
+        relayHitlDir();
     }
 
     /**
@@ -776,7 +821,8 @@ public class HITLSession implements SelectionTracker.Listener {
     protected synchronized void refreshManifestCounts() {
         JSONObject m = readJSON(samplesDir.resolve(MANIFEST));
         int[] count = countAnnotations();
-        boolean upToDate = m != null && ((Number)m.getOrDefault("n_background", -1)).intValue() == count[0] && ((Number)m.getOrDefault("n_foreground", -1)).intValue() == count[1] && Boolean.valueOf(enoughAnnotations()).equals(m.get("enough_annotations"));
+        boolean upToDate = m != null && ((Number)m.getOrDefault("n_background", -1)).intValue() == count[0] && ((Number)m.getOrDefault("n_foreground", -1)).intValue() == count[1] && Boolean.valueOf(enoughAnnotations()).equals(m.get("enough_annotations"))
+                && ((Number)m.getOrDefault("n_background_pixels", -1)).longValue() == countAnnotationPixels()[0] && ((Number)m.getOrDefault("n_foreground_pixels", -1)).longValue() == countAnnotationPixels()[1];
         if (upToDate) return;
         ++manifestVersion;
         writeState();
@@ -811,6 +857,7 @@ public class HITLSession implements SelectionTracker.Listener {
         o.put("command", command);
         o.put("time", System.currentTimeMillis());
         writeJSON(hitlDir.resolve(CONTROL), o);
+        relayHitlDir();
     }
 
     protected static void writeJSON(Path path, JSONObject o) {

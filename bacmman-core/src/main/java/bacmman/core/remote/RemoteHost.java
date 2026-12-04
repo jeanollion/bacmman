@@ -284,7 +284,7 @@ public class RemoteHost {
         boolean delete;
         final List<String> excludes = new ArrayList<>(), includes = new ArrayList<>();
         boolean tolerateOwnership = true;
-        boolean checksum, copyLinks;
+        boolean checksum, copyLinks, update;
 
         /** files absent from the source are deleted from the destination */
         public Sync delete(boolean delete) {
@@ -310,6 +310,12 @@ public class RemoteHost {
             return this;
         }
 
+        /** files that are newer in the destination are not replaced (e.g. pulling results without overwriting local modifications) */
+        public Sync update(boolean update) {
+            this.update = update;
+            return this;
+        }
+
         /** compare files by checksum instead of size and modification time */
         public Sync checksum(boolean checksum) {
             this.checksum = checksum;
@@ -330,6 +336,7 @@ public class RemoteHost {
             if (delete) res.add("--delete");
             if (checksum) res.add("--checksum");
             if (copyLinks) res.add("--copy-links");
+            if (update) res.add("--update");
             for (String i : includes) res.add("--include=" + i);
             for (String e : excludes) res.add("--exclude=" + e);
             return res;
@@ -386,6 +393,57 @@ public class RemoteHost {
     Result checked(Result r, String what) throws IOException {
         if (!r.ok()) throw new IOException("rsync failed (" + what + ", host " + name + "): " + r);
         return r;
+    }
+
+    /**
+     * Pipes the output of a local command into a command run on the host, e.g. {@code docker save <image>} into {@code docker load}
+     * @param localCommand local command (no shell)
+     * @param remoteCommandLine command line run by the shell of the host
+     * @param timeoutSeconds 0: no timeout
+     * @return result of the remote command (the local command's error output is appended to stderr if it failed)
+     */
+    public Result pipeFromLocal(List<String> localCommand, String remoteCommandLine, int timeoutSeconds, Consumer<String> stdout) throws IOException {
+        List<String> remote = ssh();
+        remote.add(remoteCommandLine);
+        logger.debug("pipe: {} | {}", localCommand, remote);
+        Process local = new ProcessBuilder(localCommand).redirectInput(ProcessBuilder.Redirect.from(nullFile())).start();
+        Process rp = new ProcessBuilder(remote).start();
+        StringBuilder out = new StringBuilder(), err = new StringBuilder(), localErr = new StringBuilder();
+        Thread to = pump(rp.getInputStream(), out, stdout), te = pump(rp.getErrorStream(), err, null), tle = pump(local.getErrorStream(), localErr, null);
+        Thread copy = new Thread(() -> {
+            try (InputStream in = local.getInputStream(); OutputStream os = rp.getOutputStream()) {
+                in.transferTo(os);
+            } catch (IOException e) {
+                logger.debug("pipe interrupted", e);
+            }
+        }, "RemoteHostPipe");
+        copy.setDaemon(true);
+        copy.start();
+        try {
+            boolean done = timeoutSeconds > 0 ? rp.waitFor(timeoutSeconds, TimeUnit.SECONDS) : rp.waitFor() >= Integer.MIN_VALUE;
+            if (!done) {
+                local.destroyForcibly();
+                rp.destroyForcibly();
+                throw new IOException("Timeout (" + timeoutSeconds + "s): " + localCommand + " | " + remoteCommandLine);
+            }
+            local.waitFor(30, TimeUnit.SECONDS);
+            to.join(5000);
+            te.join(5000);
+            tle.join(5000);
+        } catch (InterruptedException e) {
+            local.destroyForcibly();
+            rp.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted: " + localCommand + " | " + remoteCommandLine);
+        }
+        int localExit = local.isAlive() ? -1 : local.exitValue();
+        synchronized (out) {
+            synchronized (err) {
+                String e = err.toString();
+                if (localExit != 0) synchronized (localErr) { e = e + "\nlocal command (" + localExit + "): " + localErr; }
+                return new Result(localExit != 0 ? (rp.exitValue() != 0 ? rp.exitValue() : 1) : rp.exitValue(), out.toString(), e);
+            }
+        }
     }
 
     // ---------- tunnels ----------

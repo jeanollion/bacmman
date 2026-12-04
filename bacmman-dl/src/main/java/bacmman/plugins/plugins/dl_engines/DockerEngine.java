@@ -388,6 +388,11 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
         deleteSilently(ds_path_lock);
         int t=0;
         int nIterMax = (int)Math.ceil(1000 * processTimeout.getDoubleValue() / (double)loopFreqMs);
+        if (hitl.getSelected()) { // training process on another computer: the request is sent and the output received by the relay of the session
+            bacmman.hitl.HITLSession session = bacmman.hitl.HITLSession.getActive();
+            bacmman.hitl.ExchangeRelay relay = session == null ? null : session.getRelay();
+            if (relay != null) relay.requestWritten(ds_path, (long)(1000 * processTimeout.getDoubleValue()));
+        }
         Path ds_path_out = dataDir.resolve(ds_name_out);
         Path ds_path_error = dataDir.resolve(ds_name.replace("h5", "error"));
         int openFailures = 0;

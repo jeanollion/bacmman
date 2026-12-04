@@ -788,6 +788,75 @@ public class RegionPopulation {
         return count;
     }
 
+    /**
+     * Draws the contours of the regions: the outline of each region facing the background (label 0) is {@param width} voxels thick (inside the region), and the interface between two touching regions is a one-voxel-thick line (on the side of the region with the higher label, see {@link #drawInterfaceContours(Image, double, boolean)}). Voxels outside the image are not considered as background.
+     * @param output image with the same dimensions as the label map of this population (relative landmark)
+     * @param value value drawn on contour voxels
+     * @param width thickness of the outline facing the background (minimum 1)
+     * @param lowConnectivity connectivity used for contacts and thickness: 4 (6 in 3D) if true, 8 (26 in 3D) otherwise
+     * @return number of drawn voxels
+     */
+    public int drawContours(Image output, double value, int width, boolean lowConnectivity) {
+        if (getRegions().isEmpty()) return 0;
+        width = Math.max(1, width);
+        ImageInteger<?> lm = getLabelMap();
+        if (!output.sameDimensions(lm)) throw new IllegalArgumentException("Output image should have same dimensions as label map");
+        double rad = lowConnectivity ? 1 : 1.5;
+        EllipsoidalNeighborhood neigh = lm.sizeZ()>1 ? new EllipsoidalNeighborhood(rad, rad, true) : new EllipsoidalNeighborhood(rad, true);
+        int sX = lm.sizeX(), sY = lm.sizeY(), sZ = lm.sizeZ(), sXY = sX * sY;
+        int[] depth = new int[sXY * sZ]; // 0: not reached, d: distance (in neighborhood steps) to the background
+        int[] queue = new int[sXY * sZ];
+        int qEnd = 0;
+        int count = 0;
+        for (int z = 0; z<sZ; ++z) {
+            for (int y = 0; y<sY; ++y) {
+                for (int x = 0; x<sX; ++x) {
+                    int l = lm.getPixelInt(x, y, z);
+                    if (l<=0) continue;
+                    boolean border = false, inter = false;
+                    for (int i = 0; i<neigh.dx.length; ++i) {
+                        int xx = x + neigh.dx[i], yy = y + neigh.dy[i], zz = z + (neigh.is3D() ? neigh.dz[i] : 0);
+                        if (xx<0 || yy<0 || zz<0 || xx>=sX || yy>=sY || zz>=sZ) continue;
+                        int l2 = lm.getPixelInt(xx, yy, zz);
+                        if (l2 == 0) border = true;
+                        else if (l2 < l) inter = true;
+                    }
+                    if (border) {
+                        int idx = x + y * sX + z * sXY;
+                        depth[idx] = 1;
+                        queue[qEnd++] = idx;
+                    }
+                    if (border || inter) {
+                        output.setPixel(x, y, z, value);
+                        ++count;
+                    }
+                }
+            }
+        }
+        // thicker outline: propagation from the border voxels inside each region
+        int qStart = 0;
+        while (qStart < qEnd) {
+            int idx = queue[qStart++];
+            int d = depth[idx];
+            if (d >= width) continue;
+            int z = idx / sXY, y = (idx % sXY) / sX, x = idx % sX;
+            int l = lm.getPixelInt(x, y, z);
+            for (int i = 0; i<neigh.dx.length; ++i) {
+                int xx = x + neigh.dx[i], yy = y + neigh.dy[i], zz = z + (neigh.is3D() ? neigh.dz[i] : 0);
+                if (xx<0 || yy<0 || zz<0 || xx>=sX || yy>=sY || zz>=sZ) continue;
+                int nIdx = xx + yy * sX + zz * sXY;
+                if (depth[nIdx] != 0 || lm.getPixelInt(xx, yy, zz) != l) continue;
+                depth[nIdx] = d + 1;
+                queue[qEnd++] = nIdx;
+                if (output.getPixel(xx, yy, zz) != value) {
+                    output.setPixel(xx, yy, zz, value);
+                    ++count;
+                }
+            }
+        }
+        return count;
+    }
+
     public RegionPopulation eraseTouchingContours(boolean lowConnectivity) {
         if (getRegions().isEmpty()) return this;
         redrawLabelMap(false);

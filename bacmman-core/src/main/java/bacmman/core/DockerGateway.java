@@ -65,6 +65,33 @@ public interface DockerGateway {
     List<String> logContainer(String containerId, BiPredicate<List<String>, String> stopLogging, boolean stdOut, boolean stdErr) throws InterruptedException;
     void stopContainer(String containerId);
     void authenticate(String user, String token);
+
+    /**
+     * @param dockerHost docker daemon endpoint, e.g. unix:///tmp/bacmman-docker-host.sock (a docker socket of a remote host forwarded over ssh)
+     * @return a new gateway connected to that daemon
+     */
+    default DockerGateway connect(String dockerHost) {
+        throw new UnsupportedOperationException("connection to another docker daemon not supported");
+    }
+
+    /**
+     * Copies a local file into a running container, through the docker daemon (no shared file system needed)
+     * @param containerDir destination directory in the container (must exist)
+     * @param targetName name of the file in the container
+     * @param uid owner of the file (-1: root); the file is readable and writable by all users
+     * @param gid group of the file (-1: root)
+     */
+    default void copyToContainer(String containerId, java.nio.file.Path localFile, String containerDir, String targetName, int uid, int gid) throws java.io.IOException {
+        throw new UnsupportedOperationException("copy to container not supported");
+    }
+
+    /**
+     * Copies a regular file of a running container to a local file, through the docker daemon
+     * @return modification time of the file in the container (ms), or -1 if the file does not exist (the local file is then not modified)
+     */
+    default long copyFromContainer(String containerId, String containerPath, java.nio.file.Path localFile) throws java.io.IOException {
+        throw new UnsupportedOperationException("copy from container not supported");
+    }
     static Consumer<String> applyToSplit(Consumer<String> consumer) {
         return message -> {
             if (message == null || message.isEmpty()) return;

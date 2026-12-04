@@ -45,7 +45,7 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
             .addchildrenPropertyValidation(DatasetParameter::getChannelNumber, true)
             .addchildrenPropertyValidation(DatasetParameter::getLabelNumber, true)
             .setChildrenNumber(1)
-            .addValidationFunction(l -> !l.getActivatedChildren().isEmpty());
+            .addValidationFunction(l -> !l.getActivatedChildren().isEmpty() || isDatasetListOptional(l));
         if (otherParameters == null) otherParameters = new Parameter[0];
         this.otherParameters = otherParameters;
         List<Parameter> testAugParams = new ArrayList<>();
@@ -139,6 +139,18 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
         return this;
     }
 
+    /**
+     * @param gateway gateway on which the image is checked (installed or not), e.g. docker daemon of a remote host
+     */
+    public DockerGateway.DockerImage getSelectedDockerImage(boolean export, DockerGateway gateway) {
+        if (export && trainingParameters.dockerImageExport.getSelectedIndex()>=0) {
+            trainingParameters.dockerImageExport.refreshImageList(gateway);
+            return trainingParameters.dockerImageExport.getValue();
+        }
+        trainingParameters.dockerImage.refreshImageList(gateway);
+        return trainingParameters.dockerImage.getValue();
+    }
+
     public DockerGateway.DockerImage getSelectedDockerImage(boolean export) {
         if (export && trainingParameters.dockerImageExport.getSelectedIndex()>=0) {
             trainingParameters.dockerImageExport.refreshImageList();
@@ -195,6 +207,29 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
 
     public GlobalDatasetParameters getGlobalDatasetParameters() {
         return globalDatasetParameters;
+    }
+
+    /**
+     * A parameter of a training configuration (at any level above the dataset list, e.g. a section of the trainer) that can make the dataset list optional, e.g. human-in-the-loop training where the training set is made of annotations
+     */
+    public interface DatasetListOptional {
+        boolean datasetListOptional();
+    }
+
+    /**
+     * @return whether a parameter of the configuration containing {@param p} makes the dataset list optional (see {@link DatasetListOptional})
+     */
+    public static boolean isDatasetListOptional(Parameter p) {
+        Parameter cur = p;
+        while (cur != null) {
+            if (cur instanceof ContainerParameter) {
+                for (Object c : ((ContainerParameter<?, ?>)cur).getChildren()) {
+                    if (c instanceof DatasetListOptional && ((DatasetListOptional)c).datasetListOptional()) return true;
+                }
+            }
+            cur = (Parameter)cur.getParent();
+        }
+        return false;
     }
 
     public SimpleListParameter<? extends DatasetParameter> getDatasetList() {
@@ -335,6 +370,14 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
     public static class TrainingParameter extends GroupParameterAbstract<TrainingParameter> implements PythonConfiguration {
         DockerImageParameter dockerImage = new DockerImageParameter("Docker Image");
         DockerImageParameter dockerImageExport = new DockerImageParameter("Docker Image (export)").setAllowNoSelection(true).setHint("Docker image used to export model only. If left to void, <em>Docker Image</em> will be used");
+
+        /**
+         * @param gatewaySupplier gateway whose images are listed (e.g. docker daemon of the remote host that runs training), null: local docker gateway
+         */
+        public void setDockerGatewaySupplier(java.util.function.Supplier<DockerGateway> gatewaySupplier) {
+            dockerImage.setGatewaySupplier(gatewaySupplier);
+            dockerImageExport.setGatewaySupplier(gatewaySupplier);
+        }
         BoundedNumberParameter epochNumber = new BoundedNumberParameter("Epoch Number", 0, 32, 0, null);
         BoundedNumberParameter stepNumber = new BoundedNumberParameter("Step Number", 0, 100, 1, null);;
         BoundedNumberParameter learningRate = new BoundedNumberParameter("Learning Rate", 8, 2e-4, 10e-8, null);

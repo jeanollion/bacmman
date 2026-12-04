@@ -116,10 +116,15 @@ public class DockerTrainingWindow implements ProgressDisplay {
             }).addListener(tp -> {
                 updateExtractDatasetConfiguration();
                 updateDisplayRelatedToWorkingDir();
+                if (DockerTrainingWindow.this.hostChoice != null) refreshDockerImages(); // images of the selected host
             });
 
     protected TextParameter dockerVisibleGPUList = new TextParameter("Visible GPU List", "0", true, true).setHint("Comma-separated list of GPU ids that determines the <em>visible</em> to <em>virtual</em> mapping of GPU devices. <br>GPU order identical as given by nvidia-smi command.");
     protected FloatParameter dockerShmSizeGb = new FloatParameter("Shared Memory Size", 8).setLowerBound(1).setHint("Shared Memory Size (GB)"); //.setUpperBound(0.5 * ((1024 * 1024 / (1000d * 1000d)) * (Utils.getTotalMemory() / (1000d * 1000))) / 1000d);
+    static final String HOST_PROPERTY = "docker_training_host";
+    protected final JComboBox<String> hostChoice = new JComboBox<>();
+    protected final JButton hostsButton = new JButton("Hosts…");
+    protected volatile DockerGateway activeGateway; // gateway of the running container if not the local one (remote host)
     //protected FloatParameter dockerMemorySizeGb = new FloatParameter("Memory Limit", 0).setLowerBound(0).setHint("Memory Limit (GB). Set zero to set no limit");
 
     protected PluginParameter<DockerDLTrainer> trainerParameterRef = trainerParameter.duplicate();
@@ -141,6 +146,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
 
     public DockerTrainingWindow(DockerGateway dockerGateway, ProgressCallback bacmmanLogger) {
         this.dockerGateway = dockerGateway;
+        bacmman.hitl.HITLParameters.setExperimentSupplier(() -> GUI.getDBConnection() == null ? null : GUI.getDBConnection().getExperiment()); // selections of the human-in-the-loop parameters
         this.bacmmanLogger = bacmmanLogger;
         PropertyUtils.setPersistent(dockerVisibleGPUList, PropertyUtils.DOCKER_GPU_LIST);
         PropertyUtils.setPersistent(dockerShmSizeGb, PropertyUtils.DOCKER_SHM_GB);
@@ -233,6 +239,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
 
 
         updateDockerOptions();
+        initHostChoice();
 
         datasetNameTextField.getDocument().addDocumentListener(getDocumentListener(this::updateExtractDisplay));
         modelDestinationTextField.getDocument().addDocumentListener(getDocumentListener(this::updateTrainingDisplay));
@@ -260,6 +267,24 @@ public class DockerTrainingWindow implements ProgressDisplay {
             }
         });
         startTrainingButton.addActionListener(ae -> {
+            bacmman.core.remote.RemoteHost host = getSelectedHost();
+            if (host == null && !isLocalSelected()) {
+                setMessage("Host " + hostChoice.getSelectedItem() + " is not configured any more (Hosts…)");
+                return;
+            }
+            if (host != null && hasDataset()) {
+                currentProgressBar = trainingProgressBar;
+                startEpoch = 0;
+                promptSaveConfig();
+                writeConfigFile(false, true, false, false);
+                writeModelTrainConfigFile();
+                startRemoteTraining(host);
+                return;
+            }
+            if (!hasDataset()) { // valid configuration without dataset: only human-in-the-loop training (right-click menu)
+                setMessage("Training requires at least one dataset in the Dataset List. Without dataset, only human-in-the-loop training can be started (right-click on Start)");
+                return;
+            }
             currentProgressBar = trainingProgressBar;
             startEpoch = 0;
             promptSaveConfig();
@@ -300,13 +325,18 @@ public class DockerTrainingWindow implements ProgressDisplay {
             public void mousePressed(MouseEvent evt) {
                 if (SwingUtilities.isRightMouseButton(evt)) {
                     JPopupMenu menu = new JPopupMenu();
-                    Action startHITL = new AbstractAction("Start Human-in-the-loop training") {
+                    boolean enabled = runner == null && workingDirPanel.getCurrentWorkingDirectory() != null && getHITLSection() != null && Boolean.TRUE.equals(getHITLSection().getActionValue());
+                    String disabledReason = getHITLSection() != null && !Boolean.TRUE.equals(getHITLSection().getActionValue()) ? "Enable the Human-in-the-loop section of the configuration first" : null;
+                    bacmman.core.remote.RemoteHost host = getSelectedHost();
+                    boolean hostValid = host != null || isLocalSelected();
+                    Action startHITL = new AbstractAction("Start Human-in-the-loop training" + (host != null ? " on " + host.getName() : "")) {
                         @Override
                         public void actionPerformed(ActionEvent e) {
-                            startHITL();
+                            startHITL(getSelectedHost());
                         }
                     };
-                    startHITL.setEnabled(runner == null && workingDirPanel.getCurrentWorkingDirectory() != null && trainerParameter.getSelectedPluginClass() != null && bacmman.hitl.HumanInTheLoopTrainer.class.isAssignableFrom(trainerParameter.getSelectedPluginClass()));
+                    startHITL.setEnabled(enabled && hostValid);
+                    startHITL.putValue(Action.SHORT_DESCRIPTION, disabledReason != null ? disabledReason : (!hostValid ? "Host " + hostChoice.getSelectedItem() + " is not configured any more (Hosts…)" : (host == null ? "Training runs in a docker container of this computer. To run it on a remote host (ssh), choose it in Run on" : "Training runs in a docker container of " + host + " (ssh). Change it in Run on")));
                     menu.add(startHITL);
                     menu.show(startTrainingButton, evt.getX(), evt.getY());
                 }
@@ -556,7 +586,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         testAugButton.addMouseListener(new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent evt) {
-                if (SwingUtilities.isRightMouseButton(evt)) {
+                if (SwingUtilities.isRightMouseButton(evt) && testAugButton.isEnabled()) { // disabled e.g. without dataset
                     JPopupMenu menu = new JPopupMenu();
                     Action testPredict = new AbstractAction("Test Predict") {
                         @Override
@@ -786,6 +816,123 @@ public class DockerTrainingWindow implements ProgressDisplay {
         this.focusGained();
     }
 
+    /**
+     * @return gateway of the current container (remote host or local)
+     */
+    static final String LOCAL = "This computer";
+
+    /**
+     * Fills the execution host choice: this computer and the remote hosts (Hosts…), and selects the last used one
+     */
+    protected void initHostChoice() {
+        JPanel hostRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        hostRow.add(new JLabel("Run on:"));
+        hostRow.add(hostChoice);
+        hostRow.add(hostsButton);
+        java.awt.Container parent = trainingCommandPanel.getParent();
+        if (parent != null && parent.getLayout() instanceof GridLayoutManager) { // layout generated by the form designer: the command panel is replaced by a panel with the host row on top of it
+            GridLayoutManager layout = (GridLayoutManager) parent.getLayout();
+            GridConstraints constraints = (GridConstraints) layout.getConstraintsForComponent(trainingCommandPanel).clone();
+            parent.remove(trainingCommandPanel);
+            JPanel wrapper = new JPanel(new BorderLayout());
+            wrapper.add(hostRow, BorderLayout.NORTH);
+            wrapper.add(trainingCommandPanel, BorderLayout.CENTER);
+            parent.add(wrapper, constraints);
+        }
+        hostChoice.setToolTipText("<html>Computer that runs training and human-in-the-loop training: this computer, or a remote computer reached over ssh (e.g. a GPU server).<br>With a remote host, the training directory (and datasets outside it) is copied to the host, training runs in a docker container of the host, and the results (weights, exported model) are copied back when it ends. Docker images are those of the host (a local image missing on the host is copied there).<br>Visible GPU List refers to the GPUs of the host. Other commands (test data augmentation, test predict, compute metrics, export) run on this computer</html>");
+        hostsButton.setToolTipText("Remote hosts (ssh, key authentication): add, edit, check (shared with the Parameter Tuning tab)");
+        hostsButton.addActionListener(e -> {
+            ParameterTuningPanel.editHosts(mainPanel, () -> GUI.getDBConnection());
+            refreshHostChoice();
+        });
+        refreshHostChoice();
+        hostChoice.addActionListener(e -> {
+            if (updatingHostChoice) return;
+            String sel = (String)hostChoice.getSelectedItem();
+            PropertyUtils.set(HOST_PROPERTY, sel == null || LOCAL.equals(sel) ? "" : sel);
+            hostChanged();
+        });
+    }
+
+    boolean updatingHostChoice;
+    protected void refreshHostChoice() {
+        updatingHostChoice = true;
+        try {
+            String sel = PropertyUtils.get(HOST_PROPERTY, "");
+            hostChoice.removeAllItems();
+            hostChoice.addItem(LOCAL);
+            bacmman.core.remote.RemoteHosts.list().forEach(h -> hostChoice.addItem(h.getName()));
+            if (sel.isEmpty() || bacmman.core.remote.RemoteHosts.get(sel) == null) hostChoice.setSelectedItem(LOCAL);
+            else hostChoice.setSelectedItem(sel);
+        } finally {
+            updatingHostChoice = false;
+        }
+        hostChanged();
+    }
+
+    protected boolean isLocalSelected() {
+        return hostChoice.getSelectedItem() == null || LOCAL.equals(hostChoice.getSelectedItem());
+    }
+
+    /**
+     * @return selected remote host, null if this computer
+     */
+    protected bacmman.core.remote.RemoteHost getSelectedHost() {
+        return isLocalSelected() ? null : bacmman.core.remote.RemoteHosts.get((String)hostChoice.getSelectedItem());
+    }
+
+    /**
+     * Docker images of the training configuration are those of the selected host: its docker daemon is connected in the background, then the image list is refreshed
+     */
+    protected void hostChanged() {
+        bacmman.core.remote.RemoteHost host = getSelectedHost();
+        if (host == null || bacmman.core.remote.RemoteDocker.getIfConnected(host.getName()) != null) {
+            refreshDockerImages();
+            return;
+        }
+        setMessage("Connecting to the docker daemon of " + host.getName() + "...");
+        Thread t = new Thread(() -> {
+            try {
+                bacmman.core.remote.RemoteDocker.connect(host, dockerGateway);
+                SwingUtilities.invokeLater(() -> {
+                    setMessage("Docker images of " + host.getName() + " are listed in the training configuration");
+                    refreshDockerImages();
+                });
+            } catch (Exception ex) {
+                logger.error("Could not connect to docker of {}", host.getName(), ex);
+                SwingUtilities.invokeLater(() -> {
+                    setMessage("Could not connect to the docker daemon of " + host.getName() + ": " + ex.getMessage());
+                    refreshDockerImages();
+                });
+            }
+        }, "RemoteDockerConnection");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * @return gateway listing the docker images of the training configuration: that of the selected host (null if not connected yet), or the local one
+     */
+    protected DockerGateway imageGateway() {
+        bacmman.core.remote.RemoteHost host = getSelectedHost();
+        if (host == null) return isLocalSelected() ? dockerGateway : null;
+        bacmman.core.remote.RemoteDocker c = bacmman.core.remote.RemoteDocker.getIfConnected(host.getName());
+        return c == null ? null : c.getGateway();
+    }
+
+    protected void refreshDockerImages() {
+        TrainingConfigurationParameter.TrainingParameter tp = trainerParameter.isOnePluginSet() ? getTrainingParameter() : null;
+        if (tp != null) {
+            tp.setDockerGatewaySupplier(this::imageGateway);
+            if (config != null) config.getTree().updateUI();
+        }
+    }
+
+    protected DockerGateway gateway() {
+        DockerGateway g = activeGateway;
+        return g != null ? g : dockerGateway;
+    }
+
     protected void stopRunner() {
         if (runner != null) {
             logger.debug("stopping runner");
@@ -794,7 +941,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         }
         if (currentContainer != null) {
             logger.debug("stopping container: {}", currentContainer);
-            dockerGateway.stopContainer(currentContainer);
+            gateway().stopContainer(currentContainer);
             currentContainer = null;
         }
         if (hitlSession != null) {
@@ -807,7 +954,24 @@ public class DockerTrainingWindow implements ProgressDisplay {
     /**
      * Starts a human-in-the-loop session: annotations (fg / bg selections) are exported in the background to the training container, that trains continuously and serves predictions to the manual segmenter (create objects command)
      */
-    protected void startHITL() {
+    /**
+     * @return human-in-the-loop section of the displayed configuration, or null if the method does not support human-in-the-loop training
+     */
+    protected bacmman.hitl.HITLParameters.HITLConditional getHITLSection() {
+        if (trainerParameter.getSelectedPluginClass() == null || !bacmman.hitl.HumanInTheLoopTrainer.class.isAssignableFrom(trainerParameter.getSelectedPluginClass())) return null;
+        for (Parameter p : trainerParameter.getParameters()) if (p instanceof bacmman.hitl.HITLParameters.HITLConditional) return (bacmman.hitl.HITLParameters.HITLConditional)p;
+        return null;
+    }
+
+    /**
+     * @param host remote host (ssh) running the training container, null: this computer
+     */
+    protected void startHITL(bacmman.core.remote.RemoteHost host) {
+        bacmman.hitl.HITLParameters.HITLConditional section = getHITLSection();
+        if (section == null || !Boolean.TRUE.equals(section.getActionValue())) {
+            setMessage("Human-in-the-loop training: enable the Human-in-the-loop section of the configuration first");
+            return;
+        }
         if (dockerGateway == null) {
             setMessage("Docker Gateway not reachable");
             return;
@@ -844,12 +1008,21 @@ public class DockerTrainingWindow implements ProgressDisplay {
             return;
         }
         hitlSession = session;
+        // selections not set: the default selections have been created, they are set in the configuration
+        if (bacmman.hitl.HITLParameters.setSelectionNames(section, session.getFgSelectionName(), session.getBckSelectionName())) {
+            config.getTree().updateUI();
+            updateTrainingDisplay();
+        }
         GUI.getInstance().populateSelections(); // HITL selections may have been created
         session.setSelectionState(GUI.getInstance().getSelections());
         GUI.getInstance().updateConfigurationTree(); // manual segmenter has been replaced
         GUI.getInstance().updateSelectionListUI();
         GUI.updateRoiDisplayForSelections();
         currentProgressBar = trainingProgressBar;
+        if (host != null) {
+            startRemoteHITL(trainer, session, wd, exchange, host);
+            return;
+        }
         runLater(() -> {
             try {
                 Map<String, String> mounts = fixDirectories(trainer);
@@ -866,6 +1039,148 @@ public class DockerTrainingWindow implements ProgressDisplay {
                 stopHITLSession(session);
                 if (hitlSession == session) hitlSession = null;
                 if (exchange.startsWith("/dev/shm")) Utils.deleteDirectory(exchange.toFile());
+            }
+        });
+    }
+
+    /**
+     * Training in a docker container of a remote host (ssh): the training directory and the files it uses outside it (datasets, model to load) are copied to the host, the results are copied back at the end
+     */
+    protected void startRemoteTraining(bacmman.core.remote.RemoteHost host) {
+        Path wd = Paths.get(workingDirPanel.getCurrentWorkingDirectory());
+        runLater(() -> {
+            DockerDLTrainer trainer = trainerParameter.instantiatePlugin();
+            Path curPath = wd.normalize().toAbsolutePath();
+            List<Path> outside = new ArrayList<>(); // files outside the training directory
+            trainer.getConfiguration().getDatasetList().getActivatedChildren().forEach(ds -> {
+                if (ds.getFilePath() == null) return;
+                Path p = curPath.resolve(ds.getFilePath()).normalize().toAbsolutePath();
+                if (!p.startsWith(curPath)) outside.add(p);
+            });
+            String loadModel = trainer.getConfiguration().getTrainingParameters().getLoadModelFile().getSelectedPath();
+            if (loadModel != null) {
+                Path p = curPath.resolve(loadModel).normalize().toAbsolutePath();
+                if (!p.startsWith(curPath)) outside.add(p);
+            }
+            Map<String, String> localMounts = fixDirectories(trainer); // local parent directory -> container directory
+            bacmman.core.remote.RemoteDockerExecution remote = new bacmman.core.remote.RemoteDockerExecution(host, dockerGateway, wd, m -> SwingUtilities.invokeLater(() -> setMessage(m)));
+            try {
+                remote.connect();
+                activeGateway = remote.getGateway();
+                remote.pushWorkingDirectory(Collections.emptyList());
+                for (Map.Entry<String, String> e : localMounts.entrySet()) {
+                    List<Path> files = new ArrayList<>();
+                    for (Path p : outside) if (p.getParent().toString().equals(e.getKey())) files.add(p);
+                    remote.addMount(e.getValue(), files);
+                }
+                String image = ensureRemoteImage(trainer, remote, false);
+                if (image == null) return;
+                boolean exportModel = trainer.getConfiguration().getSelectedDockerImage(false, remote.getGateway()).equals(trainer.getConfiguration().getSelectedDockerImage(true, remote.getGateway()));
+                String[] cmds = exportModel ? new String[]{"python", "train.py", "/data", "--min_script_version", trainer.minimalScriptVersion()} : new String[]{"python", "train.py", "/data", "--train_only", "--min_script_version", trainer.minimalScriptVersion()};
+                if (trainer instanceof DockerDLTrainer.MixedPrecision) {
+                    if (((DockerDLTrainer.MixedPrecision)trainer).mixedPrecision()) cmds = ArrayUtil.append(cmds, "--mixed_precision");
+                    if (((DockerDLTrainer.MixedPrecision)trainer).exportFP16()) cmds = ArrayUtil.append(cmds, "--export_fp16");
+                }
+                setMessage("Starting training on " + host.getName());
+                currentContainer = remote.getGateway().createContainer(image, dockerShmSizeGb.getDoubleValue(), DLEngine.parseGPUList(dockerVisibleGPUList.getValue()), null, remote.getContainerUser(), remote.getMounts().toArray(new UnaryPair[0]));
+                if (currentContainer == null) return;
+                remote.getGateway().exec(currentContainer, this::parseTrainingProgress, this::printError, true, cmds);
+            } catch (InterruptedException e) {
+                // stopped
+            } catch (Exception e) {
+                setMessage("Training on " + host.getName() + ": " + e.getMessage());
+                logger.error("Error during remote training", e);
+            } finally {
+                boolean interrupted = Thread.interrupted(); // cleanup (ssh / rsync) must run when the worker is cancelled
+                String container = currentContainer;
+                currentContainer = null;
+                if (container != null) {
+                    try {
+                        remote.getGateway().stopContainer(container);
+                    } catch (Exception e) {
+                        logger.debug("could not stop container", e);
+                    }
+                }
+                try {
+                    if (remote.getRemoteWorkingDirectory() != null) remote.pullResults();
+                } catch (Exception e) {
+                    setMessage("Could not copy training results from " + host.getName() + ": " + e.getMessage());
+                    logger.error("Error copying results from remote host", e);
+                }
+                remote.close();
+                activeGateway = null;
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    /**
+     * Human-in-the-loop training in a docker container of a remote host: annotation and predictions stay on this computer, files are relayed by {@link bacmman.hitl.RemoteHITLExecution}
+     */
+    protected void startRemoteHITL(bacmman.hitl.HumanInTheLoopTrainer trainer, bacmman.hitl.HITLSession session, Path wd, Path exchange, bacmman.core.remote.RemoteHost host) {
+        DockerDLTrainer dTrainer = (DockerDLTrainer)trainer;
+        // files outside the training directory (model to load) and extracted datasets (not used in human-in-the-loop mode, not copied)
+        Path curPath = wd.normalize().toAbsolutePath();
+        List<String> excludes = new ArrayList<>();
+        dTrainer.getConfiguration().getDatasetList().getChildren().forEach(ds -> {
+            if (ds.getFilePath() == null) return;
+            Path p = curPath.resolve(ds.getFilePath()).normalize().toAbsolutePath();
+            if (p.startsWith(curPath)) excludes.add(curPath.relativize(p).toString());
+        });
+        String loadModel = dTrainer.getConfiguration().getTrainingParameters().getLoadModelFile().getSelectedPath();
+        Path loadModelPath = loadModel == null ? null : curPath.resolve(loadModel).normalize().toAbsolutePath();
+        Map<String, String> localMounts = fixDirectories(dTrainer); // local parent directory -> container directory
+        runLater(() -> {
+            bacmman.hitl.RemoteHITLExecution remote = new bacmman.hitl.RemoteHITLExecution(host, dockerGateway, wd, m -> SwingUtilities.invokeLater(() -> setMessage(m)));
+            try {
+                remote.connect();
+                activeGateway = remote.getGateway();
+                remote.pushWorkingDirectory(excludes);
+                for (Map.Entry<String, String> e : localMounts.entrySet()) {
+                    List<Path> files = new ArrayList<>();
+                    if (loadModelPath != null && loadModelPath.getParent().toString().equals(e.getKey())) files.add(loadModelPath);
+                    remote.addMount(e.getValue(), files);
+                }
+                String image = ensureRemoteImage(dTrainer, remote, false);
+                if (image == null) return;
+                setMessage("Starting human-in-the-loop training on " + host.getName());
+                currentContainer = remote.getGateway().createContainer(image, dockerShmSizeGb.getDoubleValue(), DLEngine.parseGPUList(dockerVisibleGPUList.getValue()), null, remote.getContainerUser(), remote.getMounts().toArray(new UnaryPair[0]));
+                if (currentContainer == null) return;
+                session.setRelay(remote);
+                remote.startRelay(currentContainer, exchange);
+                String[] cmds = new String[]{"python", "train.py", "/data", "--hitl", "--hitl_exchange", bacmman.hitl.RemoteHITLExecution.CONTAINER_EXCHANGE, "--min_script_version", trainer.minimalScriptVersion()};
+                if (trainer instanceof DockerDLTrainer.MixedPrecision && ((DockerDLTrainer.MixedPrecision)trainer).mixedPrecision()) cmds = ArrayUtil.append(cmds, "--mixed_precision");
+                remote.getGateway().exec(currentContainer, this::parseHITLProgress, this::printError, true, cmds);
+            } catch (InterruptedException e) {
+                // stopped
+            } catch (Exception e) {
+                setMessage("Human-in-the-loop training on " + host.getName() + ": " + e.getMessage());
+                logger.error("Error during remote human-in-the-loop training", e);
+            } finally {
+                boolean interrupted = Thread.interrupted(); // cleanup (ssh / rsync) must run when the worker is cancelled
+                session.setRelay(null);
+                remote.stopRelay();
+                String container = currentContainer;
+                currentContainer = null;
+                if (container != null) {
+                    try {
+                        remote.getGateway().stopContainer(container);
+                    } catch (Exception e) {
+                        logger.debug("could not stop container", e);
+                    }
+                }
+                stopHITLSession(session);
+                if (hitlSession == session) hitlSession = null;
+                try {
+                    if (remote.getRemoteWorkingDirectory() != null) remote.pullResults();
+                } catch (Exception e) {
+                    setMessage("Could not copy training results from " + host.getName() + ": " + e.getMessage());
+                    logger.error("Error copying results from remote host", e);
+                }
+                remote.close();
+                activeGateway = null;
+                if (exchange.startsWith("/dev/shm")) Utils.deleteDirectory(exchange.toFile());
+                if (interrupted) Thread.currentThread().interrupt();
             }
         });
     }
@@ -918,7 +1233,7 @@ public class DockerTrainingWindow implements ProgressDisplay {
         stopTrainingButton.setEnabled(false);
         Thread t = new Thread(() -> {
             long t0 = System.currentTimeMillis();
-            while (System.currentTimeMillis() - t0 < 60000 && currentContainer != null && dockerGateway.isContainerRunning(container)) {
+            while (System.currentTimeMillis() - t0 < 60000 && currentContainer != null && gateway().isContainerRunning(container)) {
                 try {Thread.sleep(500);} catch (InterruptedException e) {break;}
             }
             SwingUtilities.invokeLater(this::stopRunner);
@@ -1033,8 +1348,24 @@ public class DockerTrainingWindow implements ProgressDisplay {
         return dlModelLibrary;
     }
 
+    /**
+     * Image on a remote host: a locally installed image missing on the host is copied there; otherwise the image of the host is used, or built there
+     * @return tag (or id) of the image on the host, null if not available
+     */
+    protected String ensureRemoteImage(DockerDLTrainer trainer, bacmman.core.remote.RemoteDockerExecution remote, boolean export) throws IOException {
+        DockerGateway.DockerImage local = trainer.getConfiguration().getSelectedDockerImage(export, dockerGateway);
+        if (local != null && local.isInstalled() && !needUpdate) {
+            if (!remote.ensureImage(local.getTag())) {
+                setMessage("Docker image " + local.getTag() + " could not be copied to " + remote.getHost().getName());
+                return null;
+            }
+            return local.getTag();
+        }
+        return ensureImage(trainer, remote.getGateway(), export); // installed on the host, or built there
+    }
+
     protected String ensureImage(DockerDLTrainer trainer, DockerGateway dockerGateway, boolean export) {
-        DockerGateway.DockerImage currentImage = trainer.getConfiguration().getSelectedDockerImage(export);
+        DockerGateway.DockerImage currentImage = trainer.getConfiguration().getSelectedDockerImage(export, dockerGateway);
         boolean isInstalled = currentImage.isInstalled();
         if (needUpdate && isInstalled) { // remove existing image -> important to update the script, otherwise the old version is reused
             logger.debug("need update image : {}, id={}", currentImage.getTag(), currentImage.getId());
@@ -1706,9 +2037,11 @@ public class DockerTrainingWindow implements ProgressDisplay {
 
     protected void updateTrainingDisplay(boolean configIsValid) {
         boolean enable = configIsValid && workingDirPanel.getCurrentWorkingDirectory() != null;
-        startTrainingButton.setEnabled(enable && runner == null);
-        computeMetricsButton.setEnabled(enable && runner == null && extractButton.isEnabled() && DockerDLTrainer.ComputeMetrics.class.isAssignableFrom(trainerParameter.getSelectedPluginClass()));
-        testAugButton.setEnabled(enable && runner == null);
+        boolean dataset = hasDataset(); // the configuration can be valid without dataset (human-in-the-loop training only)
+        startTrainingButton.setEnabled(enable && dataset && runner == null); // a disabled button still receives right-clicks: human-in-the-loop training can be started without dataset
+        startTrainingButton.setToolTipText(enable && !dataset ? "Training requires a dataset in the Dataset List. Right-click: human-in-the-loop training (no dataset needed)" : null);
+        computeMetricsButton.setEnabled(enable && dataset && runner == null && extractButton.isEnabled() && DockerDLTrainer.ComputeMetrics.class.isAssignableFrom(trainerParameter.getSelectedPluginClass()));
+        testAugButton.setEnabled(enable && dataset && runner == null);
         //taskButton.setEnabled(enable && runner == null);
         stopTrainingButton.setEnabled(runner != null);
         boolean saveModelEnable = enable && runner == null;
@@ -1726,6 +2059,17 @@ public class DockerTrainingWindow implements ProgressDisplay {
         boolean moveDirIsValid = getMoveModelDestinationDir().isDirectory();
         modelDestinationTextField.setForeground(moveDirIsValid ? textFG : Color.red.darker());
         moveModelButton.setEnabled(uploadModelEnable && moveDirIsValid);
+    }
+
+    /**
+     * @return whether the dataset list of the displayed configuration contains at least one activated dataset (required for all commands except human-in-the-loop training)
+     */
+    protected boolean hasDataset() {
+        if (!trainerParameter.isOnePluginSet()) return false;
+        for (Parameter p : trainerParameter.getParameters()) {
+            if (p instanceof SimpleListParameter && p.getName().equals("Dataset List")) return !((SimpleListParameter<?>)p).getActivatedChildren().isEmpty();
+        }
+        return true;
     }
 
     protected TrainingConfigurationParameter.TrainingParameter getTrainingParameter() {
@@ -1998,10 +2342,11 @@ public class DockerTrainingWindow implements ProgressDisplay {
         if (extractConfig != null) extractConfig.unRegister();
         if (dia != null) dia.dispose();
         if (runner != null) runner.cancelSilently();
-        if (currentContainer != null && dockerGateway != null) {
-            dockerGateway.stopContainer(currentContainer);
+        if (currentContainer != null && gateway() != null) {
+            gateway().stopContainer(currentContainer);
             currentContainer = null;
         }
+        bacmman.core.remote.RemoteDocker.closeAll(); // ssh connections to docker daemons of remote hosts
         return true;
     }
 

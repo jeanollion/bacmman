@@ -55,8 +55,23 @@ public class DockerGatewayImpl implements DockerGateway {
     static String defaultHostWindows = "docker.for.unix.localhost";
     DockerClient dockerClient;
     URI dockerHost;
+    /** docker daemon endpoint set explicitly (e.g. remote daemon socket forwarded over ssh), null: default endpoint */
+    final String dockerHostOverride;
     DockerGatewayImpl() {
+        this(null);
+    }
+
+    /**
+     * @param dockerHost docker daemon endpoint (e.g. unix:///tmp/bacmman-docker-host.sock), null: default endpoint (environment / docker configuration)
+     */
+    public DockerGatewayImpl(String dockerHost) {
+        this.dockerHostOverride = dockerHost;
         initClient(null, null);
+    }
+
+    @Override
+    public DockerGateway connect(String dockerHost) {
+        return new DockerGatewayImpl(dockerHost);
     }
     public void authenticate(String user, String token) {
         initClient(user, token);
@@ -64,8 +79,8 @@ public class DockerGatewayImpl implements DockerGateway {
     protected void initClient(String user, String token) {
         //String dockerHost = PropertyUtils.get("docker_host", Utils.isUnix() ? defaultHostUnix : defaultHostWindows);
         DefaultDockerClientConfig.Builder configBuilder = DefaultDockerClientConfig.createDefaultConfigBuilder()
-                //.withDockerHost(dockerHost)
                 .withDockerTlsVerify(false);
+        if (dockerHostOverride != null) configBuilder = configBuilder.withDockerHost(dockerHostOverride);
         if (user!=null && token !=null) {
             configBuilder = configBuilder.withRegistryUsername(user).withRegistryPassword(token);
         }
@@ -375,6 +390,54 @@ public class DockerGatewayImpl implements DockerGateway {
         } catch (NotFoundException e) {}
     }
 
+
+    @Override
+    public void copyToContainer(String containerId, Path localFile, String containerDir, String targetName, int uid, int gid) throws IOException {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream((int)Math.min(Integer.MAX_VALUE - 1024, Files.size(localFile) + 1024));
+        try (org.apache.commons.compress.archivers.tar.TarArchiveOutputStream tar = new org.apache.commons.compress.archivers.tar.TarArchiveOutputStream(bos)) {
+            tar.setLongFileMode(org.apache.commons.compress.archivers.tar.TarArchiveOutputStream.LONGFILE_POSIX);
+            tar.setBigNumberMode(org.apache.commons.compress.archivers.tar.TarArchiveOutputStream.BIGNUMBER_POSIX);
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry entry = new org.apache.commons.compress.archivers.tar.TarArchiveEntry(targetName);
+            entry.setSize(Files.size(localFile));
+            entry.setMode(0100666); // regular file, read / write for all: the container user may differ from the owner
+            entry.setModTime(System.currentTimeMillis());
+            if (uid >= 0) entry.setUserId(uid);
+            if (gid >= 0) entry.setGroupId(gid);
+            tar.putArchiveEntry(entry);
+            Files.copy(localFile, tar);
+            tar.closeArchiveEntry();
+            tar.finish();
+        }
+        try {
+            dockerClient.copyArchiveToContainerCmd(containerId).withRemotePath(containerDir).withTarInputStream(new java.io.ByteArrayInputStream(bos.toByteArray())).exec();
+        } catch (RuntimeException e) {
+            throw new IOException("Could not copy " + localFile + " to container: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public long copyFromContainer(String containerId, String containerPath, Path localFile) throws IOException {
+        java.io.InputStream in;
+        try {
+            in = dockerClient.copyArchiveFromContainerCmd(containerId, containerPath).exec();
+        } catch (NotFoundException e) {
+            return -1;
+        } catch (RuntimeException e) {
+            throw new IOException("Could not copy " + containerPath + " from container: " + e.getMessage(), e);
+        }
+        try (org.apache.commons.compress.archivers.tar.TarArchiveInputStream tar = new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(in)) {
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry entry;
+            while ((entry = tar.getNextEntry()) != null) {
+                if (!entry.isFile()) continue;
+                Path tmp = localFile.resolveSibling(localFile.getFileName().toString() + ".part");
+                Files.copy(tar, tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                long modTime = entry.getModTime().getTime();
+                Files.move(tmp, localFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                return modTime;
+            }
+            return -1;
+        }
+    }
 
     // directories to exchange data with containers
     static final String DATA_DIR_PREFIX = "bacmman_docker_";

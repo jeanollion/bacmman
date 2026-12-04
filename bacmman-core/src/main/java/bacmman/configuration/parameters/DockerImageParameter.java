@@ -14,6 +14,16 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
     int[] minimalVersion, maximalVersion;
     String imageName, versionPrefix;
     Predicate<DockerGateway.DockerImage> imageFilter;
+    java.util.function.Supplier<DockerGateway> gatewaySupplier; // null: local docker gateway
+
+    /**
+     * @param gatewaySupplier gateway whose images are listed (e.g. docker daemon of a remote host; the supplier may return null: no image installed), null: local docker gateway
+     */
+    public DockerImageParameter setGatewaySupplier(java.util.function.Supplier<DockerGateway> gatewaySupplier) {
+        this.gatewaySupplier = gatewaySupplier;
+        refreshImageList();
+        return this;
+    }
     final List<String> dockerImageFileNames;
     java.util.function.BooleanSupplier ignored = () -> false;
     /**
@@ -115,7 +125,13 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
     }
 
     public void refreshImageList() {
-        DockerGateway gateway = Core.getCore().getDockerGateway();
+        refreshImageList(gatewaySupplier != null ? gatewaySupplier.get() : Core.getCore().getDockerGateway());
+    }
+
+    /**
+     * @param gateway gateway whose installed images are listed (null: no image installed)
+     */
+    public void refreshImageList(DockerGateway gateway) {
         List<String[]> installedImages;
         if (gateway==null) installedImages = Collections.EMPTY_LIST;
         else installedImages = gateway.listImages().collect(Collectors.toList());

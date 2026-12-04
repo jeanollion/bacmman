@@ -20,8 +20,9 @@ public class MultiClass implements FeatureExtractor, FeatureExtractor.FeatureExt
     ExtractZAxisParameter extractZ = new ExtractZAxisParameter();
     ObjectClassParameter classes = new ObjectClassParameter("Classes", -1, false, true).setEmphasized(true).setHint("Select class to be extracted. A label will be assigned to each class in the defined order");
     BooleanParameter contourLowConnectivity = new BooleanParameter("Contour Connectivity", "4 (6 in 3D)", "8 (26 in 3D)", false).setHint("Connectivity used to determine whether two objects touch");
-    BooleanParameter autoContours = new BooleanParameter("Contours from instances", false).setHint("If true, an additional class (contours) is generated automatically: a one-pixel line is drawn at the interface between touching objects of the last selected class (foreground). Its label is the number of selected classes + 1. <br>This requires that touching objects are annotated as distinct objects (instance-wise annotation)");
-    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, contourLowConnectivity);
+    BoundedNumberParameter contourWidth = new BoundedNumberParameter("Contour Width", 0, 1, 1, null).setHint("Thickness (in pixels) of the contour drawn along the border of objects that faces the background. Larger values give a thicker contour class.<br>Between two touching objects, the separating line is always one pixel thick, so that thin contacts are not erased");
+    BooleanParameter autoContours = new BooleanParameter("Contours from instances", false).setHint("If true, an additional class (contours) is generated automatically from the objects of the last selected class (foreground): the outline of each object facing the background (<em>Contour Width</em> pixels thick, inside the object) and a one-pixel line at the interface between touching objects. Its label is the number of selected classes + 1. <br>This requires that touching objects are annotated as distinct objects (instance-wise annotation)");
+    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, contourWidth, contourLowConnectivity);
 
     public MultiClass() {}
 
@@ -30,8 +31,13 @@ public class MultiClass implements FeatureExtractor, FeatureExtractor.FeatureExt
     }
 
     public MultiClass setAutoContours(boolean autoContours, boolean lowConnectivity) {
+        return setAutoContours(autoContours, lowConnectivity, 1);
+    }
+
+    public MultiClass setAutoContours(boolean autoContours, boolean lowConnectivity, int width) {
         this.autoContours.setSelected(autoContours);
         this.contourLowConnectivity.setSelected(lowConnectivity);
+        this.contourWidth.setValue(Math.max(1, width));
         return this;
     }
 
@@ -58,7 +64,7 @@ public class MultiClass implements FeatureExtractor, FeatureExtractor.FeatureExt
         }
         if (autoContours.getSelected()) {
             RegionPopulation instances = resampledPopulations.get(ocs[ocs.length-1]).get(parent);
-            instances.drawInterfaceContours(res, ocs.length + 1, contourLowConnectivity.getSelected());
+            instances.drawContours(res, ocs.length + 1, contourWidth.getIntValue(), contourLowConnectivity.getSelected());
         }
         if (extractZ.getExtractZDim().equals(ExtractZAxisParameter.ExtractZAxis.CHANNEL)) return res; // handled later
         else return extractZ.getConfig().handleZ(res);

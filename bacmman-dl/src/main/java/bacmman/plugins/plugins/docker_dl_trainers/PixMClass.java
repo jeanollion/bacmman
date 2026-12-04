@@ -40,7 +40,8 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     ObjectClassParameter extractClasses = new ObjectClassParameter("Classification classes", new int[0], false).unique()
             .setHint("Select object classes that represent background, foreground (and contour)").addValidationFunction(oc -> oc.getSelectedIndices().length>=2);
     BooleanParameter autoContourLowConnectivity = new BooleanParameter("Contour Connectivity", "4 (6 in 3D)", "8 (26 in 3D)", false).setHint("Connectivity used to determine whether two objects touch");
-    BooleanParameter autoContours = new BooleanParameter("Automatic Contours", false).setHint("If true, a contour class is generated automatically: a one-pixel line is drawn at the interface between touching foreground objects. In this case, only background and foreground classes should be selected in <em>Classification classes</em>, and touching foreground objects must be annotated as distinct objects. <br>The model should then predict 3 classes");
+    BoundedNumberParameter autoContourWidth = new BoundedNumberParameter("Contour Width", 0, 1, 1, null).setHint("Thickness (in pixels) of the contour drawn along the border of foreground objects that faces the background. Larger values give a thicker contour class.<br>Between two touching objects, the separating line is always one pixel thick, so that thin contacts are not erased");
+    BooleanParameter autoContours = new BooleanParameter("Automatic Contours", false).setHint("If true, a contour class is generated automatically from foreground objects: the outline of each object facing the background (<em>Contour Width</em> pixels thick, inside the object) and a one-pixel line at the interface between touching objects. In this case, only background and foreground classes should be selected in <em>Classification classes</em>, and touching foreground objects must be annotated as distinct objects. <br>The model should then predict 3 classes");
     ObjectClassParameter fgClass = new ObjectClassParameter("Foreground Class", -1, false, false)
             .setHint("Class among <em>Classification classes</em> that represents foreground objects (label 2): contours are computed at the interface between touching objects of this class. The other selected class is the background (label 1)")
             .addValidationFunction(p -> {
@@ -48,7 +49,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
                 int[] sel = extractClasses.getSelectedIndices();
                 return fg >= 0 && sel.length == 2 && IntStream.of(sel).anyMatch(i -> i == fg);
             });
-    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, fgClass, autoContourLowConnectivity);
+    ConditionalParameter<Boolean> autoContoursCond = new ConditionalParameter<>(autoContours).setActionParameters(true, fgClass, autoContourWidth, autoContourLowConnectivity);
     ObjectClassParameter extractParentClass = new ObjectClassParameter("Parent Class", -1, true, false)
         .setNoSelectionString("ViewField").setHint("Class that will define bounds of the extracted images");
     EnumChoiceParameter<SELECTION_MODE> selMode = new EnumChoiceParameter<>("Selection", SELECTION_MODE.values(), SELECTION_MODE.NEW).setHint("Which subset of the current dataset should be included into the extracted dataset. EXISTING: choose previously defined selection. NEW: will generate a selection (it will include only annotated images)");
@@ -66,6 +67,10 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
             .setEpochNumber(500).setStepNumber(100).setDockerImageRequirements(getDockerImageName(), null, null, null);
 
     public PixMClass() {
+        hitlParameters.setObjectClassSupplier(i -> {
+            int[] oc = getLabelClasses();
+            return oc.length >= 2 ? oc[i] : null;
+        });
         configuration.getDatasetList().addValidationFunctionToChildren(d -> d.getChannelNumber() == arch.inputNumber.getIntValue());
         arch.channelNumberSupplier = () -> configuration.getChannelNumber(); // for legacy initialization
         arch.inputNumber.addValidationFunction(i -> {
@@ -151,6 +156,11 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     }
 
     @Override
+    public int contourWidth() {
+        return autoContourWidth.getIntValue();
+    }
+
+    @Override
     public ManualSegmenter getHITLManualSegmenter(ManualSegmenter current, int margin) {
         ProbabilityMapSegmenter res = isHITLManualSegmenter(current) ? (ProbabilityMapSegmenter)current : new ProbabilityMapSegmenter().configure(new DockerEngine().setHumanInTheLoop(true).setZAxis(DLEngine.Z_AXIS.BATCH), null, 1, margin); // output channel 1: foreground probability
         DockerEngine engine = (DockerEngine)res.getEngine();
@@ -201,7 +211,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
             }
         }
         if (selectionContainer != null) selectionContainer.addAll(selections);
-        return DatasetExportTasks.getPixMClassDatasetTask(mDAO, extractChannels.getSelectedIndices(), selOC, autoContours.getSelected(), autoContourLowConnectivity.getSelected(), extractZAxisParameter.getConfig(), selections, outputFile, compression);
+        return DatasetExportTasks.getPixMClassDatasetTask(mDAO, extractChannels.getSelectedIndices(), selOC, autoContours.getSelected(), autoContourLowConnectivity.getSelected(), autoContourWidth.getIntValue(), extractZAxisParameter.getConfig(), selections, outputFile, compression);
     }
 
     public String getDockerImageName() {

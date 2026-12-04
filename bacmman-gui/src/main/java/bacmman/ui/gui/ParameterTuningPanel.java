@@ -1463,7 +1463,16 @@ public class ParameterTuningPanel {
      * Dialog listing the remote hosts: add, edit (also by double-click), install bacmman, check, remove
      */
     void editHosts() {
-        JDialog d = new JDialog(SwingUtilities.getWindowAncestor(mainPanel), "Remote hosts (ssh, key authentication)", Dialog.ModalityType.APPLICATION_MODAL);
+        editHosts(mainPanel, this::db);
+        focusGained();
+    }
+
+    /**
+     * Dialog listing the remote hosts (also used by the training tab): add, edit (also by double-click), install bacmman, check, remove
+     * @param db open dataset (installation of bacmman: libraries needed by its configuration), may supply null
+     */
+    public static void editHosts(Component parent, java.util.function.Supplier<MasterDAO<?, ?>> db) {
+        JDialog d = new JDialog(SwingUtilities.getWindowAncestor(parent), "Remote hosts (ssh, key authentication)", Dialog.ModalityType.APPLICATION_MODAL);
         DefaultListModel<RemoteHost> model = new DefaultListModel<>();
         Runnable reload = () -> {
             model.clear();
@@ -1495,7 +1504,7 @@ public class ParameterTuningPanel {
         Runnable doEdit = () -> {
             RemoteHost h = list.getSelectedValue();
             if (h == null) return;
-            RemoteHost e = editHost(h);
+            RemoteHost e = editHost(parent, h);
             if (e != null) RemoteHosts.save(e);
             reload.run();
         };
@@ -1506,7 +1515,7 @@ public class ParameterTuningPanel {
             }
         });
         add.addActionListener(e -> {
-            RemoteHost h = editHost(null);
+            RemoteHost h = editHost(parent, null);
             if (h != null) RemoteHosts.save(h);
             reload.run();
         });
@@ -1543,8 +1552,8 @@ public class ParameterTuningPanel {
         // installation: minimal set of libraries for the open dataset, verified by loading its classes on the host
         java.util.function.BiConsumer<RemoteHost, Boolean> sync = (h, askFirst) -> {
             RemoteInstaller.LocalClasspath cp = RemoteInstaller.collect();
-            RemoteInstaller.Required req = RemoteInstaller.required(cp, db());
-            if (db() == null) print.accept("  no dataset open: only bacmman core and its dependencies are considered");
+            RemoteInstaller.Required req = RemoteInstaller.required(cp, db.get());
+            if (db.get() == null) print.accept("  no dataset open: only bacmman core and its dependencies are considered");
             RemoteInstaller.Diff diff;
             try {
                 diff = RemoteInstaller.diff(h, req);
@@ -1552,7 +1561,7 @@ public class ParameterTuningPanel {
                 print.accept("  could not read the installation: " + ex.getMessage());
                 return;
             }
-            print.accept("  libraries needed" + (db() == null ? "" : " for dataset " + db().getDBName()) + ": " + req + "; installation: " + diff);
+            print.accept("  libraries needed" + (db.get() == null ? "" : " for dataset " + db.get().getDBName()) + ": " + req + "; installation: " + diff);
             diff.missing.forEach(j -> print.accept("    missing: " + j.getFileName()));
             diff.changed.forEach(j -> print.accept("    changed: " + j.getFileName()));
             boolean doInstall = !diff.upToDate() || h.getClasspath() == null;
@@ -1605,9 +1614,9 @@ public class ParameterTuningPanel {
         d.setContentPane(content);
         enable.run();
         d.pack();
-        d.setLocationRelativeTo(mainPanel);
+        d.setLocationRelativeTo(parent);
         d.setVisible(true);
-        focusGained();
+        
     }
 
     /**
@@ -1624,6 +1633,14 @@ public class ParameterTuningPanel {
     }
 
     RemoteHost editHost(RemoteHost h) {
+        return editHost(mainPanel, h);
+    }
+
+    /**
+     * Dialog to add (h == null) or edit a remote host. The host is not saved
+     * @return the new host configuration, or null if cancelled
+     */
+    public static RemoteHost editHost(Component mainPanel, RemoteHost h) {
         JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "" : h.getWorkDir()),
                 java = new JTextField(h == null ? "java" : h.getJavaCommand()), opts = new JTextField(h == null ? "-Xmx16g" : (h.getJavaOptions() == null ? "" : h.getJavaOptions())), cp = new JTextField(h == null || h.getClasspath() == null ? "" : h.getClasspath(), 30);
         work.setToolTipText("Directory on the host where datasets and runs are copied, e.g. ~/bacmman-remote or /storage/bacmman-remote (relative paths are relative to the home directory)");

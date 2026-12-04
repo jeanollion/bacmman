@@ -24,6 +24,10 @@ public interface HumanInTheLoopTrainer extends DockerDLTrainer {
     boolean autoContours();
     boolean contourLowConnectivity();
     /**
+     * @return automatic contours: thickness of the outline of foreground objects facing the background (the line between touching objects is one pixel thick)
+     */
+    default int contourWidth() {return 1;}
+    /**
      * @return keyword of the label image in the training samples
      */
     default String getHITLClassesKeyword() {return "classes";}
