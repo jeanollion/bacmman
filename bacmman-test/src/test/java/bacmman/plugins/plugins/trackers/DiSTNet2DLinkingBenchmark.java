@@ -22,7 +22,7 @@ import java.util.*;
 /**
  * DiSTNet2D tracking on curated bacteria (mother machine, phase contrast): greedy matching (+ post-processing) vs global linking (ILPLinker) from the same predictions, on the same segmentation.
  * The DiSTNet2D pipeline is read from one dataset ({@code -Ddn.pipeline=DIR:CLASS}) and applied, in memory, to the processed class of each dataset (parent: extended microchannels, as used to train the network). Curated objects: class {@code dn.curatedClass} in the selection {@code dn.scope}; processed parents: selection {@code dn.parents}. Tracks of all datasets are pooled and split alternately into train / test halves.
- * Predictions are cached on disk ({@code -Ddn.cache=DIR}, DiSTNet2D Prediction Cache): the network runs once per parent track.
+ * Predictions are cached on disk ({@code -Ddn.cache=DIR}, DiSTNet2D.setPredictionCacheDirectory): the network runs once per parent track.
  * Run with -Ddn.datasets=DIR1,DIR2 -Ddn.pipeline=DIR:CLASS -Ddn.cache=DIR [-Ddn.processedClass=3 -Ddn.curatedClass=1 -Ddn.scope=... -Ddn.parents=... | -Ddn.positions=1,2 (whole positions curated, processed class = curated class)] [-Ddn.split=tracks|frames] -Ddn.variants=G,G0,GT,ILP,ILPA,ILPAM,... -Dbacmman.tmpDir=DIR
  * Variants: G greedy (DiSTNet2D Linking Method GREEDY, post-processing as configured), G0 greedy without post-processing, ILP global linking (Linking Method GREEDY then GLOBAL), flags A segmentation alternatives, M merges allowed, S single-link probability not used, E edge rule (Edge Object Size = -Ddn.edgeSize, default 150), L calibrated link evidence (fitted on the train half), D calibrated link evidence (default coefficients), T tuned on the train half (Link Distance Tolerance, alternative costs). Diagnostics: ORACLE, MISSED, DIV, CALIB, DIFF:A:B, STMDIFF:A:B.
  * Options: -Ddn.fillBlackBorder=true (test pre-filter FillBlackBorder: black border lines of the images filled, dedicated dn.cache), -Ddn.inspect=position:frame:index[:n],... (predictions and links of curated objects, see inspectCuratedObjects), -Ddn.set=Name=value;... (overrides of the DiSTNet2D pipeline, e.g. Gap Closing=3), -Ddn.alt.set=..., -Ddn.consistency=P, -Ddn.maxIntensity=I (objects at least this bright not evaluated by STM, e.g. dead nuclei), -Ddn.edgeContact=0.25, -Ddn.divOverlap=0.5, -Ddn.occlusion=F [-Ddn.occlusionImage=true] (synthetic occlusions), -Ddn.nullLinks=true
@@ -180,7 +180,7 @@ public class DiSTNet2DLinkingBenchmark {
             }
             db.unlockConfiguration();
         }
-        ((FileChooser) findByName(pipeline, "Prediction Cache")).setSelectedFilePath(cache);
+        DiSTNet2D.setPredictionCacheDirectory(java.nio.file.Paths.get(cache));
         applyOverrides(pipeline, System.getProperty("dn.set", "")); // e.g. Batch Size=4 (GPU memory)
         log("pipeline: " + pipeline.toJSONEntry());
 

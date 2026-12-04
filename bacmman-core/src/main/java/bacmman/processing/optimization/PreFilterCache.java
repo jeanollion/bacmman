@@ -90,6 +90,22 @@ public class PreFilterCache implements AutoCloseable {
     }
 
     /**
+     * Directory where a plugin can store intermediate results of a parent track (e.g. maps predicted by a neural network) during the optimization that registered the track: they are computed once per parent track instead of once per evaluation, and deleted with the cache.
+     * One folder per dataset: curated data of several datasets may share position names.
+     * @param plugin name of the plugin (folder)
+     * @return null if {@param parentTrack} is not registered to an open cache
+     */
+    public static Path pluginDirectory(List<SegmentedObject> parentTrack, String plugin) {
+        if (parentTrack == null || parentTrack.isEmpty()) return null;
+        PreFilterCache c = get(parentTrack.get(0));
+        if (c == null) return null;
+        Path ds = parentTrack.get(0).getDatasetDir();
+        String name = ds == null || ds.getFileName() == null ? "dataset" : ds.getFileName().toString();
+        String dataset = name.replaceAll("[^A-Za-z0-9._-]", "_") + "_" + Integer.toHexString(String.valueOf(ds == null ? null : ds.toAbsolutePath()).hashCode());
+        return c.getDirectory().resolve("plugins").resolve(plugin).resolve(dataset);
+    }
+
+    /**
      * @return the cached pre-filtered images of {@param key} for each parent of {@param parentTrack}, or null if they are not all cached
      */
     public synchronized List<Image> get(String key, List<SegmentedObject> parentTrack) {

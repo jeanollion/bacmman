@@ -55,7 +55,7 @@ import java.util.stream.Stream;
 import static bacmman.plugins.plugins.trackers.DiSTNet2D.LINK_MULTIPLICITY.*;
 import static bacmman.processing.track_post_processing.Track.getTrack;
 
-public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable, bacmman.plugins.OptimizationCacheUser {
+public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugin, Hint, DLMetadataConfigurable {
     public final static Logger logger = LoggerFactory.getLogger(DiSTNet2D.class);
     // prediction
     public enum FRAME_AWARE_MODE {NORMAL, SUCCESSIVE, ZERO}
@@ -167,8 +167,9 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
 
     // misc
     BoundedNumberParameter manualCurationMargin = new BoundedNumberParameter("Margin for manual curation", 0, 50, 0,  null).setHint("Semi-automatic Segmentation / Split requires prediction of EDM, which is performed in a minimal area. This parameter allows to add the margin (in pixel) around the minimal area in other to avoid side effects at prediction.");
-    FileChooser predictionCache = new FileChooser("Prediction Cache", FileChooser.FileChooserOption.DIRECTORIES_ONLY, true).setHint("Optional directory where the predicted maps are stored (one folder per parent object), and re-opened instead of running the network again when the prediction parameters (this group and <em>Gap Closing</em>) are unchanged: useful to test or optimize segmentation and tracking parameters. Track pre-filters are not checked: empty the directory when they change.");
-    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode, predictionCache).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
+    /** persistent cache of the predictions (see {@link #setPredictionCacheDirectory}) */
+    static volatile java.nio.file.Path predictionCacheDirectory;
+    GroupParameter prediction = new GroupParameter("Prediction", dlEngine, additionalInputChannels, additionalInputLabels, dlResizeAndScale, batchSize, predictionFrameSegment, inputWindow, next, frameSubsampling, predictCategory, faMode).setEmphasized(true).setHint("Parameters related to prediction by the neural network");
     GroupParameter segmentation = new GroupParameter("Segmentation", edmThreshold, minMaxEDM, objectThickness, minObjectSize, centerParameters, mergeCriterion, useGDCMGradientCriterionCond, manualCurationMargin).setEmphasized(true).setHint("Segmentation parameters");
     BooleanParameter segAlternatives = new BooleanParameter("Segmentation Alternatives", true).setHint("Each object can be kept as segmented, split, or merged with a neighbor, and the linking algorithm chooses the segmentation together with the links (replaces the SOLVE_SPLIT_MERGE post-processing). After a first linking, the segmenter (EDM) is asked for split / merge hypotheses around the objects involved in a split, a merge, a track start or a track end: the split of the object, its merges with the connected objects at the same frame; it tells whether they are possible and gives their interface value, whose calibrated log-odds give their cost. Then the linking is solved again with all hypotheses, each region being covered by at most one object");
     BoundedNumberParameter alternativeCost = new BoundedNumberParameter("Alternative Cost", 3, 0, null, null).setHint("Constant cost of changing the segmentation of an object (a merge, or a split shared by its parts), in the cost units of the linking algorithm (cost of a link at the maximal distance), added to the calibrated segmenter cost. The higher, the more the initial segmentation is preferred");
@@ -239,7 +240,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Segmentation step (predictions + segmentation, no links). With a <em>Prediction Cache</em>, predictions are stored for the tracking step
+     * Segmentation step (predictions + segmentation, no links). With a prediction cache (see {@link #getPredictionCache}), predictions are stored for the tracking step
      */
     @Override
     public void segment(int objectClassIdx, List<SegmentedObject> parentTrack, TrackPreFilterSequence trackPreFilters, PostFilterSequence postFilters, SegmentedObjectFactory factory, TrackLinkEditor editor) {
@@ -247,7 +248,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Tracking step (linking + post-processing) of objects segmented by {@link #segment}. Predictions are re-opened from the <em>Prediction Cache</em> if set, otherwise computed again (without track pre-filters)
+     * Tracking step (linking + post-processing) of objects segmented by {@link #segment}. Predictions are re-opened from the prediction cache if any (see {@link #getPredictionCache}), otherwise computed again (without track pre-filters)
      */
     @Override
     public void trackSegmented(int objectClassIdx, List<SegmentedObject> parentTrack, SegmentedObjectFactory factory, TrackLinkEditor editor) {
@@ -302,27 +303,22 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * During a parameter optimization, predictions are stored in {@param directory} (unless a <em>Prediction Cache</em> is set): the network is run once per parent track
+     * Sets a persistent directory where the predicted maps are stored (one folder per parent object), and re-opened instead of running the network again when the prediction parameters (group <em>Prediction</em> and <em>Gap Closing</em>) are unchanged, for all DiSTNet2D instances of this JVM (e.g. benchmarks, diagnostics); null: none.
+     * Track pre-filters are not checked: use another directory when they change. During a parameter optimization, predictions are cached in the cache of the run when no directory is set (see {@link bacmman.processing.optimization.PreFilterCache#pluginDirectory})
      */
-    @Override
-    public boolean setOptimizationCacheDirectory(java.nio.file.Path directory) {
-        String dir = predictionCache.getFirstSelectedFilePath();
-        if (dir != null && !dir.isEmpty()) return false; // cache of the user
-        predictionCache.setSelectedFilePath(directory.toString());
-        return true;
+    public static void setPredictionCacheDirectory(java.nio.file.Path directory) {
+        predictionCacheDirectory = directory;
     }
 
+    /**
+     * @return cache of the predictions of {@param parentTrack}: the directory set by {@link #setPredictionCacheDirectory}, otherwise the cache of the optimization run of the track, otherwise null
+     */
     DiSTNet2DPredictionCache getPredictionCache(List<SegmentedObject> parentTrack, DiskBackedImageManager dbim) {
-        String dir = predictionCache.getFirstSelectedFilePath();
-        if (dir == null || dir.isEmpty() || dbim == null) return null;
-        java.nio.file.Path root = java.nio.file.Paths.get(dir);
-        if (java.nio.file.Files.exists(root.resolve(PER_DATASET_MARKER))) { // cache shared by several datasets (optimization): one folder per dataset
-            java.nio.file.Path ds = parentTrack.get(0).getDatasetDir();
-            String name = ds == null || ds.getFileName() == null ? "dataset" : ds.getFileName().toString();
-            root = root.resolve(name.replaceAll("[^A-Za-z0-9._-]", "_") + "_" + Integer.toHexString(String.valueOf(ds == null ? null : ds.toAbsolutePath()).hashCode()));
-        }
+        java.nio.file.Path root = predictionCacheDirectory;
+        if (root == null) root = bacmman.processing.optimization.PreFilterCache.pluginDirectory(parentTrack, "DiSTNet2D");
+        if (root == null || dbim == null) return null;
         StringBuilder key = new StringBuilder();
-        for (Parameter p : prediction.getChildren()) if (p != predictionCache) key.append(p.getName()).append('=').append(p.toJSONEntry()).append(';');
+        for (Parameter p : prediction.getChildren()) key.append(p.getName()).append('=').append(p.toJSONEntry()).append(';');
         key.append("Gap Closing=").append(nGaps.getIntValue());
         return new DiSTNet2DPredictionCache(root, DiSTNet2DPredictionCache.key(key.toString()), nGaps.getIntValue(), dbim);
     }
@@ -448,13 +444,13 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Calibration data of the link evidence on curated objects: candidate links between successive frames (smallest pointing distance at most {@param maxDistance}) between the current objects, with their features (see {@link DiSTNet2DLinking#linkFeatures}) and whether they are curated links (the objects mostly overlap curated objects linked to each other). Predictions are read from the Prediction Cache (required)
+     * Calibration data of the link evidence on curated objects: candidate links between successive frames (smallest pointing distance at most {@param maxDistance}) between the current objects, with their features (see {@link DiSTNet2DLinking#linkFeatures}) and whether they are curated links (the objects mostly overlap curated objects linked to each other). Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @return features then label (1: true link) of each candidate
      */
     public List<double[]> linkCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth, double maxDistance) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         linking.maxDistance = maxDistance;
@@ -495,14 +491,14 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Diagnostic of curated objects: their curated links, the current object that mostly overlaps them (more than half of it inside; the largest), its predicted link multiplicity at each gap (backward / forward: single, multiple, null) and the objects its displacements point to at each gap (pointing distance ≤ 20 px; curated identity frame-index when matched, otherwise s + index of the current object). Predictions are read from the Prediction Cache (required)
+     * Diagnostic of curated objects: their curated links, the current object that mostly overlaps them (more than half of it inside; the largest), its predicted link multiplicity at each gap (backward / forward: single, multiple, null) and the objects its displacements point to at each gap (pointing distance ≤ 20 px; curated identity frame-index when matched, otherwise s + index of the current object). Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @param curated curated objects (from {@param groundTruth})
      * @return one report per curated object
      */
     public List<String> inspectCuratedObjects(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth, Collection<SegmentedObject> curated) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         int ng = nGaps.getIntValue();
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, ng, DiSTNet2DLinking.DISTANCE.MIN);
@@ -567,13 +563,13 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Curated single links (a -> b at successive frames, a has a single next and b a single previous) whose objects are segmented (largest current object mostly inside each curated object) and for which the predicted link multiplicity is inconsistent: "no link" is the most probable class forward for a or backward for b. Predictions are read from the Prediction Cache (required)
+     * Curated single links (a -> b at successive frames, a has a single next and b a single previous) whose objects are segmented (largest current object mostly inside each curated object) and for which the predicted link multiplicity is inconsistent: "no link" is the most probable class forward for a or backward for b. Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @return rows: curated a, curated b, Boolean null forward, Boolean null backward, Double forward pointing distance, Double backward pointing distance, Integer distance of a to the parent border, Double size of the object of a, Double size of the object of b, Boolean object of a touches the parent edge, Boolean object of b touches the parent edge
      */
     public List<Object[]> nullPredictedCuratedLinks(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         linking.maxDistance = 100;
@@ -626,13 +622,13 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the Prediction Cache (required)
+     * Calibration data of the predicted link multiplicity (gap 0) on curated objects: for each current object that mostly overlaps a curated object (more than half of it inside), in each direction where the adjacent frame has curated objects: predicted probabilities [single, multiple, null] and the curated class (0: single, 1: multiple, 2: null: number of curated links of the curated object in this direction). Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @return rows: direction (0: backward, 1: forward), p single, p multiple, p null, curated class, mean intensity of the curated object (channel of the object class), distance of the curated object to the parent border, forward and backward pointing distances of the curated link when it is single and the partner is segmented (NaN otherwise)
      */
     public List<double[]> linkMultiplicityCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         linking.maxDistance = 100;
@@ -683,13 +679,13 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Diagnostic of the curated divisions (curated objects with at least 2 next curated objects) with the current objects of {@param parentTrack}: current objects that mostly overlap the mother and each daughter (an object matches a curated object if more than half of it is inside), predicted link multiplicity [single, multiple, null] of the mother (forward) and of the daughters (backward), pointing distances (forward: mother to daughter, backward: daughter to mother; see {@link DiSTNet2DLinking#pointingDistances}), and the object of the mother frame that each daughter points to backward. Predictions are read from the Prediction Cache (required)
+     * Diagnostic of the curated divisions (curated objects with at least 2 next curated objects) with the current objects of {@param parentTrack}: current objects that mostly overlap the mother and each daughter (an object matches a curated object if more than half of it is inside), predicted link multiplicity [single, multiple, null] of the mother (forward) and of the daughters (backward), pointing distances (forward: mother to daughter, backward: daughter to mother; see {@link DiSTNet2DLinking#pointingDistances}), and the object of the mother frame that each daughter points to backward. Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @return one line per curated division
      */
     public List<String> divisionDiagnostic(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         DiSTNet2DLinking linking = new DiSTNet2DLinking(prediction, nGaps.getIntValue(), DiSTNet2DLinking.DISTANCE.MIN);
         linking.maxDistance = 100;
@@ -758,7 +754,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     }
 
     /**
-     * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the Prediction Cache (required)
+     * Calibration data of the split / merge hypotheses on curated objects: every object (split) and every pair of objects connected at the same frame (merge) of the frames that contain curated objects, with the interface value given by the segmenter and whether the hypothesis is correct (merge: both objects mostly overlap the same curated object; split: the parts mostly overlap distinct curated objects). Predictions are read from the prediction cache (required, see {@link #setPredictionCacheDirectory})
      * @param objects current objects by frame (e.g. the segmentation of the parent track)
      * @param groundTruth curated objects by frame
      * @return merge data, split data: (interface value, 1 if correct else 0), then displacement split data: (fraction of the smallest part, 1 if correct else 0)
@@ -766,7 +762,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
     public List<List<double[]>> alternativeCalibrationData(int objectClassIdx, List<SegmentedObject> parentTrack, Map<Integer, List<SegmentedObject>> groundTruth) throws IOException {
         DiskBackedImageManager dbim = Core.getDiskBackedManager(parentTrack.get(0));
         DiSTNet2DPredictionCache cache = getPredictionCache(parentTrack, dbim);
-        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the Prediction Cache");
+        if (cache == null || !cache.contains(parentTrack)) throw new IllegalArgumentException("Predictions must be in the prediction cache (see DiSTNet2D.setPredictionCacheDirectory)");
         PredictionResults prediction = cache.load(parentTrack, null);
         EDMCellSegmenter seg = alternativeSegmenter();
         ToDoubleBiFunction<Region, Region> contactF = contact(contactDistThld.getDoubleValue(), null, false);

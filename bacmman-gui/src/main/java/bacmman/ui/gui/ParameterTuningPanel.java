@@ -488,7 +488,7 @@ public class ParameterTuningPanel {
     }
 
     static BooleanParameter cacheParameter(boolean value) {
-        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images, and intermediate results of plugins that support it (e.g. predictions of DiSTNet2D when it has no <em>Prediction Cache</em>), are written to the cache directory of the optimization library and deleted when the optimization stops: they are computed once per parent track instead of once per evaluation");
+        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images, and intermediate results of plugins that support it (e.g. predictions of DiSTNet2D), are written to the cache directory of the optimization library and deleted when the optimization stops: they are computed once per parent track instead of once per evaluation");
     }
 
     /**

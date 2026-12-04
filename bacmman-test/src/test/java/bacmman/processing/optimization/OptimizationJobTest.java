@@ -10,7 +10,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.List;
 
@@ -23,7 +22,7 @@ public class OptimizationJobTest {
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
 
-    OptimizationRun run(CacheTestSegmenter segmenter, boolean joint) throws Exception {
+    OptimizationRun run(CacheTestSegmenter segmenter, boolean joint, boolean cache) throws Exception {
         CacheTestSegmenter.CACHE_DIRECTORIES.clear();
         MasterDAO<?, ?> db = AnnotationReviewTest.dataset(folder.newFolder().toPath(), new SegmentThenTrack(segmenter, new ObjectOrderTracker()));
         try {
@@ -31,6 +30,7 @@ public class OptimizationJobTest {
                     .setMaxEvaluations(OptimizationHint.STAGE.SEGMENTATION, 6).setMaxEvaluations(OptimizationHint.STAGE.TRACKING, 6);
             OptimizationJob job = new OptimizationJob(db, 0, Collections.singletonList(CuratedSetReference.ofPositions(Collections.singletonList(AnnotationReviewTest.POS), CuratedSetReference.ROLE.TRAIN)), null);
             job.getRun().joint = joint;
+            job.setCachePreFilteredImages(cache);
             job.run();
             OptimizationRun r = job.getRun();
             assertEquals(r.message, OptimizationRun.STATUS.DONE, r.status);
@@ -47,19 +47,19 @@ public class OptimizationJobTest {
 
     @Test
     public void jointStageOfSeparableSteps() throws Exception {
-        run(new CacheTestSegmenter(), true);
-        // the cache of the run was used, and deleted at the end
-        assertFalse(CacheTestSegmenter.CACHE_DIRECTORIES.isEmpty());
-        for (String d : CacheTestSegmenter.CACHE_DIRECTORIES) {
-            assertFalse("deleted at the end of the run: " + d, Files.exists(Paths.get(d)));
-            assertEquals("plugins", Paths.get(d).getParent().getFileName().toString());
+        run(new CacheTestSegmenter(), true, true);
+        // plugins get a directory of the run for their intermediate results (one folder per dataset), deleted at the end
+        assertEquals(1, CacheTestSegmenter.CACHE_DIRECTORIES.size());
+        for (java.nio.file.Path d : CacheTestSegmenter.CACHE_DIRECTORIES) {
+            assertEquals("CacheTest", d.getParent().getFileName().toString());
+            assertEquals("plugins", d.getParent().getParent().getFileName().toString());
+            assertFalse("deleted at the end of the run: " + d, Files.exists(d.getParent().getParent()));
         }
     }
 
     @Test
-    public void separateStagesAndCacheOfTheUser() throws Exception {
-        String own = folder.newFolder("own").toString();
-        run(new CacheTestSegmenter(own), false);
-        assertEquals("the cache directory of the user is kept", Collections.singleton(own), CacheTestSegmenter.CACHE_DIRECTORIES);
+    public void separateStagesWithoutCache() throws Exception {
+        run(new CacheTestSegmenter(), false, false);
+        assertTrue("no cache: no directory for the plugins", CacheTestSegmenter.CACHE_DIRECTORIES.isEmpty());
     }
 }
