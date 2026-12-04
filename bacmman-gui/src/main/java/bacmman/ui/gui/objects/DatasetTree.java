@@ -19,6 +19,7 @@
 package bacmman.ui.gui.objects;
 
 import bacmman.core.ProgressCallback;
+import bacmman.core.localcopy.LocalCopies;
 import bacmman.plugins.Hint;
 import bacmman.ui.PropertyUtils;
 import bacmman.ui.gui.configuration.TransparentTreeCellRenderer;
@@ -35,9 +36,7 @@ import javax.swing.tree.*;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionListener;
 import java.io.File;
-import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
@@ -66,7 +65,14 @@ public class DatasetTree {
         tree.setOpaque(false);
         tree.setBackground(new java.awt.Color(247, 246, 246));
         tree.setBorder(null);
-        tree.setCellRenderer(new TransparentTreeCellRenderer(()->false, p->false));
+        tree.setCellRenderer(new TransparentTreeCellRenderer(()->false, p->false) {
+            @Override
+            public java.awt.Component getTreeCellRendererComponent(JTree tree, Object value, boolean sel, boolean expanded, boolean leaf, int row, boolean hasFocus) {
+                java.awt.Component c = super.getTreeCellRendererComponent(tree, value, sel, expanded, leaf, row, hasFocus);
+                setIcon(value instanceof DatasetTreeNode ? getLocalCopyIcon((DatasetTreeNode) value) : null);
+                return c;
+            }
+        });
         tree.setScrollsOnExpand(true);
         tree.addTreeWillExpandListener(new TreeWillExpandListener() {
             @Override
@@ -110,10 +116,12 @@ public class DatasetTree {
                     DatasetTreeNode n = (DatasetTreeNode)path.getLastPathComponent();
                     // read conf file and get note if existing
                     Path f = n.dir;
-                    if (n.isFolder) tree.setToolTipText(null);
+                    String status = n.isFolder ? null : getLocalCopyDescription(n);
+                    if (n.isFolder) tree.setToolTipText(n.isLocalCopyGroup() ? Hint.formatHint("Local copies of this computer whose original is not available (e.g. network drive not connected) or not located in the working directory. They can be opened and processed; changes can be sent once the original is available", true) : null);
+                    else if (n.getLocalCopyWithoutOriginal() != null) tree.setToolTipText(Hint.formatHint(status, true));
                     else {
                         Path configFile = getExistingConfigFile(f);
-                        if (configFile==null) tree.setToolTipText(null);
+                        if (configFile==null) tree.setToolTipText(status==null ? null : Hint.formatHint(status, true));
                         else {
                             try {
                                 RandomAccessFile raf = new RandomAccessFile(configFile.toFile(), "r");
@@ -121,6 +129,7 @@ public class DatasetTree {
                                 raf.close();
                                 JSONObject json = xpString==null || xpString.isEmpty() ? null : JSONUtils.parse(xpString);
                                 String note = json==null ? "" : (json.get("note")==null? "" : (String) json.get("note"));
+                                if (status != null) note = note.isEmpty() ? status : status + "<br/><br/>" + note;
                                 if (note.isEmpty()) tree.setToolTipText(null);
                                 else tree.setToolTipText(Hint.formatHint(note, true));
                             } catch (ParseException ex) {
@@ -199,12 +208,134 @@ public class DatasetTree {
         }
         processDir(dir,
             confDir -> parent.add(new DatasetTreeNode(confDir, false, pcb)),
-            subDir -> { // only add if contains at least a sub-folder
-                try {
-                    if (Files.list(subDir).anyMatch(Files::isDirectory)) parent.add(new DatasetTreeNode(subDir, true, pcb));
-                } catch (IOException e) {}
-            }
+            subDir -> parent.add(new DatasetTreeNode(subDir, true, pcb))
         );
+        if (parent.isRoot()) addLocalCopyGroup(parent);
+    }
+
+    public static final String LOCAL_COPY_GROUP = "Local copies (original not available)";
+
+    /**
+     * Local copies of this computer whose original is not listed (not available, or outside of the working directory) are listed in a group at the top of the tree
+     */
+    private void addLocalCopyGroup(DatasetTreeNode root) {
+        List<LocalCopies.LocalCopy> copies;
+        try {
+            copies = LocalCopies.list().stream().filter(c -> !c.isOriginalAvailable() || !c.original.startsWith(root.dir.toAbsolutePath().normalize())).collect(Collectors.toList());
+        } catch (RuntimeException e) {
+            logger.error("Error listing local copies", e);
+            return;
+        }
+        if (copies.isEmpty()) return;
+        DatasetTreeNode group = new DatasetTreeNode(LocalCopies.getLocalWorkingDirectory(), true, null);
+        group.localCopyGroup = true;
+        group.setChildrenCreated();
+        for (LocalCopies.LocalCopy c : copies) {
+            DatasetTreeNode n = new DatasetTreeNode(c.original, false, null);
+            n.localCopyWithoutOriginal = c;
+            group.add(n);
+        }
+        root.insert(group, 0);
+    }
+
+    /**
+     * @return state of the local copy of the dataset (cached: see {@link #updateDatasets(ProgressCallback)})
+     */
+    public static LocalCopies.Status getLocalCopyStatus(DatasetTreeNode n) {
+        if (n == null || n.isFolder) return null;
+        if (n.status == null) {
+            try {
+                n.status = LocalCopies.getStatus(n.dir);
+            } catch (RuntimeException e) {
+                logger.debug("Error reading local copy status of {}", n.dir, e);
+                return null;
+            }
+        }
+        return n.status;
+    }
+
+    static String getLocalCopyDescription(DatasetTreeNode n) {
+        if (n.getLocalCopyWithoutOriginal() != null) {
+            LocalCopies.LocalCopy c = n.getLocalCopyWithoutOriginal();
+            return "<b>" + (c.isShared() ? "Shared" : "Exclusive") + " local copy</b>: " + c.local + "<br/>Original: " + c.original + (c.isOriginalAvailable() ? " (not in the working directory)" : " (<b>not available</b>)")
+                    + "<br/>Last synchronization: " + LocalCopies.formatDate(c.getLastSynchronization());
+        }
+        LocalCopies.Status s = getLocalCopyStatus(n);
+        if (s == null) return null;
+        switch (s.state) {
+            case HERE:
+                return "<b>" + (s.copy.isShared() ? "Shared" : "Exclusive") + " local copy on this computer</b>: " + s.copy.local
+                        + (s.copy.isShared() ? (s.mark == null ? "<br/>The original can be modified elsewhere: changes are reconciled at synchronization" : "<br/>The original is held by an exclusive local copy: " + s.mark.describe()) : "<br/>The original is read-only elsewhere")
+                        + "<br/>Opening the dataset opens the local copy. Last sent to original: " + LocalCopies.formatDate(s.copy.lastSent)
+                        + "<br/>Last update from original: " + LocalCopies.formatDate(s.copy.lastUpdated);
+            case ELSEWHERE:
+                return "<b>In use</b>: " + s.mark.describe() + "<br/>The dataset is opened in read-only mode";
+            default:
+                return null;
+        }
+    }
+
+    static Icon getLocalCopyIcon(DatasetTreeNode n) {
+        if (n.isFolder) return null;
+        if (n.getLocalCopyWithoutOriginal() != null) return n.getLocalCopyWithoutOriginal().isShared() ? SHARED_COPY_ICON : LOCAL_COPY_ICON;
+        LocalCopies.Status s = getLocalCopyStatus(n);
+        if (s == null) return null;
+        switch (s.state) {
+            case HERE: return s.copy.isShared() ? SHARED_COPY_ICON : LOCAL_COPY_ICON;
+            case ELSEWHERE: return PADLOCK_ICON;
+            default: return null;
+        }
+    }
+
+    // local copies: "copy" symbol (two sheets). shared: blue. exclusive: purple. in use elsewhere: grey padlock
+    static final Icon SHARED_COPY_ICON = new StatusIcon(new java.awt.Color(30, 120, 230), StatusIcon.Kind.COPY);
+    static final Icon LOCAL_COPY_ICON = new StatusIcon(new java.awt.Color(140, 50, 170), StatusIcon.Kind.COPY),
+            PADLOCK_ICON = new StatusIcon(new java.awt.Color(110, 110, 110), StatusIcon.Kind.PADLOCK);
+
+    /**
+     * Copy symbol (local copy) or padlock (in use elsewhere)
+     */
+    static class StatusIcon implements Icon {
+        enum Kind {COPY, PADLOCK}
+        final java.awt.Color color;
+        final Kind kind;
+        StatusIcon(java.awt.Color color, Kind kind) {
+            this.color = color;
+            this.kind = kind;
+        }
+        @Override
+        public void paintIcon(java.awt.Component c, java.awt.Graphics g, int x, int y) {
+            java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
+            g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setColor(color);
+            g2.setStroke(new java.awt.BasicStroke(1.5f));
+            switch (kind) {
+                case PADLOCK:
+                    g2.drawArc(x + 4, y + 1, 7, 8, 0, 180);
+                    g2.drawLine(x + 4, y + 5, x + 4, y + 7);
+                    g2.drawLine(x + 11, y + 5, x + 11, y + 7);
+                    g2.fillRoundRect(x + 2, y + 7, 11, 8, 2, 2);
+                    break;
+                default: // back sheet then front sheet, shifted down-right
+                    g2.drawRoundRect(x + 1, y + 1, 8, 10, 2, 2);
+                    java.awt.Color bg = c != null && c.getBackground() != null ? c.getBackground() : java.awt.Color.WHITE;
+                    g2.setColor(bg); // hides the back sheet behind the front one
+                    g2.fillRoundRect(x + 6, y + 5, 9, 11, 2, 2);
+                    g2.setColor(color);
+                    g2.drawRoundRect(x + 6, y + 5, 8, 10, 2, 2);
+                    g2.drawLine(x + 8, y + 9, x + 12, y + 9); // lines of text
+                    g2.drawLine(x + 8, y + 12, x + 12, y + 12);
+            }
+            g2.dispose();
+        }
+        @Override
+        public int getIconWidth() {
+            return 16;
+        }
+        @Override
+        public int getIconHeight() {
+            return 16;
+        }
     }
     public DatasetTreeNode getRoot() {
         if (treeModel.getRoot()==null) return null;
@@ -303,12 +434,13 @@ public class DatasetTree {
         return Collections.list(getRoot().depthFirstEnumeration()).stream().map(o -> (DatasetTreeNode) o);
     }
 
+    // only nodes whose children are already created, in order not to trigger lazy loading
     private List<DatasetTreeNode> getExistingNodes() {
         if (treeModel.getRoot()==null) return Collections.emptyList();
         List<DatasetTreeNode> list = EnumerationUtils.toStream(getRoot().children()).map(c -> (DatasetTreeNode)c).filter(DatasetTreeNode::childrenCreated).collect(Collectors.toList());
         List<DatasetTreeNode> res = new ArrayList<>(list);
         do {
-            list = list.stream().flatMap(c -> EnumerationUtils.toStream(c.children())).map(c -> (DatasetTreeNode)c).collect(Collectors.toList());
+            list = list.stream().flatMap(c -> EnumerationUtils.toStream(c.children())).map(c -> (DatasetTreeNode)c).filter(DatasetTreeNode::childrenCreated).collect(Collectors.toList());
             res.addAll(list);
         } while (!list.isEmpty());
         Collections.reverse(res);
@@ -334,6 +466,9 @@ public class DatasetTree {
         final Path dir;
         final boolean isFolder;
         final ProgressCallback pcb;
+        LocalCopies.Status status; // cached
+        boolean localCopyGroup;
+        LocalCopies.LocalCopy localCopyWithoutOriginal; // local copy listed in the group of local copies
         DatasetTreeNode(Path dir, boolean isFolder, ProgressCallback pcb) {
             this.dir = dir;
             this.isFolder = isFolder;
@@ -341,7 +476,28 @@ public class DatasetTree {
         }
 
         public Path getRelativePath() {
+            if (localCopyGroup) return Paths.get(LOCAL_COPY_GROUP);
+            if (localCopyWithoutOriginal != null) return Paths.get(LOCAL_COPY_GROUP, getName());
             return ((DatasetTreeNode)getRoot()).dir.relativize(dir);
+        }
+
+        void setChildrenCreated() { // children are not read from the folder
+            if (children == null) children = new Vector<>();
+        }
+
+        public boolean isLocalCopyGroup() {
+            return localCopyGroup;
+        }
+
+        /**
+         * @return the local copy if this node is listed in the group of local copies whose original is not available, null otherwise
+         */
+        public LocalCopies.LocalCopy getLocalCopyWithoutOriginal() {
+            return localCopyWithoutOriginal;
+        }
+
+        public LocalCopies.Status getLocalCopyStatus() {
+            return DatasetTree.getLocalCopyStatus(this);
         }
 
         public Path getDir() {
@@ -349,6 +505,7 @@ public class DatasetTree {
         }
 
         public String getName() {
+            if (localCopyGroup) return LOCAL_COPY_GROUP;
             Path name = dir.getFileName();
             return name == null ? dir.toString() : name.toString(); // null for a file system root (e.g. "/" or "C:\\")
         }
@@ -407,7 +564,7 @@ public class DatasetTree {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             DatasetTreeNode that = (DatasetTreeNode) o;
-            return Objects.equals(dir, that.dir);
+            return Objects.equals(dir, that.dir) && localCopyGroup == that.localCopyGroup && (localCopyWithoutOriginal == null) == (that.localCopyWithoutOriginal == null);
         }
 
         @Override

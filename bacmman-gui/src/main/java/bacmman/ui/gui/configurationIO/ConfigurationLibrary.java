@@ -7,6 +7,7 @@ import bacmman.configuration.experiment.Structure;
 import bacmman.configuration.parameters.ContainerParameter;
 import bacmman.configuration.parameters.Parameter;
 import bacmman.core.RepositoryGateway;
+import bacmman.core.localcopy.LocalCopies;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.*;
 import bacmman.ui.GUI;
@@ -83,6 +84,21 @@ public class ConfigurationLibrary {
     private final RepositoryCredentialPanel repositoryCredentialPanel;
     private final RepositoryCredentialPanel repositoryCredentialPanelA; // repository A (repository vs repository mode)
     boolean repoMode; // false: current dataset vs repository, true: repository A vs repository B
+    boolean originalMode; // local copy (left) vs its original (right). The original is displayed with the paths of the local copy (see LocalCopies.readOriginalConfiguration)
+    static final String[] MODE_ITEMS = new String[]{"Current Dataset vs Repository", "Repository A vs Repository B", "Local Copy vs Original"};
+    static final String MODE_KEY = "CONFIG_LIBRARY_MODE";
+    final String modeKey; // MODE_KEY + persistence key suffix
+    static final int MODE_DATASET = 0, MODE_REPOSITORIES = 1, MODE_ORIGINAL = 2;
+    LocalCopies.LocalCopy localCopy; // local copy of the current dataset, null if the current dataset is not a local copy
+    LocalCopies.OriginalConfiguration originalConfiguration; // as read from the original
+    Experiment originalXP; // configuration of the original displayed on the right side (original mode): modifications are kept when another item is displayed, until they are saved or the original is reloaded
+    GistConfiguration.TYPE originalItemsMode; // scope of the items of originalSelectorJCB
+    final JComboBox<String> originalSelectorJCB = new JComboBox<>();
+    final JLabel originalPathLabel = new JLabel();
+    final JPanel originalSelectorPanel = new JPanel(new BorderLayout());
+    final JButton reloadOriginal = new JButton("Reload Original");
+    boolean updatingOriginalSelector;
+    final Set<String> decidedModelLinks = new HashSet<>(); // models presented when a configuration was copied to a local library (kept linked or not stored): not presented again when it is saved
     List<GistConfiguration> gistsA; // null: not loaded yet
     ConfigurationGistTreeGenerator localSelector; // selector of repository A
     boolean loggedInA = false;
@@ -101,14 +117,31 @@ public class ConfigurationLibrary {
     JDialog dia;
 
     public ConfigurationLibrary(MasterDAO mDAO, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger) {
-        this(mDAO, gateway, onClose, configurationChanged, bacmmanLogger, "");
+        this(mDAO, null, gateway, onClose, configurationChanged, bacmmanLogger, "");
     }
 
     /**
-     * @param persistenceKeySuffix suffix of the keys that store the selected repositories (e.g. a restricted library embedded in another panel must not change the repositories of the main library)
+     * @param persistenceKeySuffix suffix of the keys that store the selected repositories and the mode (e.g. a restricted library embedded in another panel must not change the repositories of the main library)
      */
     public ConfigurationLibrary(MasterDAO mDAO, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger, String persistenceKeySuffix) {
+        this(mDAO, null, gateway, onClose, configurationChanged, bacmmanLogger, persistenceKeySuffix);
+    }
+
+    /**
+     * @param localCopy local copy of the current dataset ({@param mDAO}), if it is a local copy: the mode <em>Local Copy vs Original</em> is available
+     */
+    public ConfigurationLibrary(MasterDAO mDAO, LocalCopies.LocalCopy localCopy, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger) {
+        this(mDAO, localCopy, gateway, onClose, configurationChanged, bacmmanLogger, "");
+    }
+
+    /**
+     * @param localCopy local copy of the current dataset ({@param mDAO}), if it is a local copy: the mode <em>Local Copy vs Original</em> is available
+     * @param persistenceKeySuffix suffix of the keys that store the selected repositories and the mode (e.g. a restricted library embedded in another panel must not change the repositories of the main library)
+     */
+    public ConfigurationLibrary(MasterDAO mDAO, LocalCopies.LocalCopy localCopy, RepositoryGateway gateway, Runnable onClose, Runnable configurationChanged, ProgressDisplay bacmmanLogger, String persistenceKeySuffix) {
+        this.modeKey = MODE_KEY + persistenceKeySuffix;
         this.db = mDAO;
+        this.localCopy = mDAO == null ? null : localCopy;
         this.bacmmanLogger = bacmmanLogger;
         this.xp = mDAO == null ? null : mDAO.getExperiment();
         this.gateway = gateway;
@@ -130,7 +163,7 @@ public class ConfigurationLibrary {
         stepJCB.addItemListener(e -> {
             if (e.getStateChange() != ItemEvent.SELECTED || revertingSelection) return;
             int idx = stepJCB.getSelectedIndex();
-            if (currentMode != null && !stepType(idx).equals(currentMode) && !confirmDiscardChanges(null, "Change scope")) {
+            if (currentMode != null && !stepType(idx).equals(currentMode) && !confirmDiscardChanges(originalMode ? sideA : null, "Change scope")) { // original mode: modifications of the original are kept for all scopes
                 GistConfiguration.TYPE cur = currentMode;
                 revert(() -> stepJCB.setSelectedIndex(stepIndex(cur)));
                 return;
@@ -194,7 +227,22 @@ public class ConfigurationLibrary {
         });
         // actions specific to each repository
         saveLocalChanges.addActionListener(e -> saveChanges(sideA));
-        saveRemoteChanges.addActionListener(e -> saveChanges(sideB));
+        saveRemoteChanges.addActionListener(e -> {
+            if (originalMode) saveOriginal();
+            else saveChanges(sideB);
+        });
+        reloadOriginal.addActionListener(e -> {
+            if (!originalMode) return;
+            checkModified();
+            if (sideB.modified && !confirmDiscardChanges(sideB, "Reload the original")) return;
+            loadOriginal();
+        });
+        originalSelectorJCB.addItemListener(e -> {
+            if (e.getStateChange() == ItemEvent.SELECTED && !updatingOriginalSelector) updateOriginalConfigTree();
+        });
+        originalSelectorPanel.add(originalSelectorJCB, BorderLayout.NORTH);
+        originalSelectorPanel.add(originalPathLabel, BorderLayout.CENTER);
+        originalPathLabel.setVerticalAlignment(SwingConstants.TOP);
         duplicateA.addActionListener(e -> duplicate(sideA, sideA.repository(), sideA));
         duplicateRemote.addActionListener(e -> duplicate(sideB, sideB.repository(), sideB));
         deleteA.addActionListener(e -> delete(sideA));
@@ -206,6 +254,10 @@ public class ConfigurationLibrary {
         // copy actions between left and right sides
         copyToLocal.addActionListener(e -> {
             if (remoteConfig == null) return;
+            if (originalMode) {
+                copyBetweenLocalCopyAndOriginal(true);
+                return;
+            }
             if (repoMode) {
                 copyTree(remoteConfig.getRoot(), sideB.repository(), sideA, "Configuration B copied to A");
                 return;
@@ -223,7 +275,11 @@ public class ConfigurationLibrary {
         copyNewToB.addActionListener(e -> duplicate(sideA, sideB.repository(), sideB));
         copyToRemote.addActionListener(e -> {
             if (localConfig == null || remoteConfig == null) return;
-            copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Local configuration copied to the remote configuration");
+            if (originalMode) {
+                copyBetweenLocalCopyAndOriginal(false);
+                return;
+            }
+            copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Dataset configuration copied to the library configuration");
         });
         setWholeConfig();
 
@@ -235,18 +291,54 @@ public class ConfigurationLibrary {
                 "Repository entries can be standalone blocks or blocks of whole configurations", true));
         remoteSelectorJSP.setToolTipText(formatHint("Choose the configuration to display, edit or copy. <br/>The first level of the tree represents the folders. <br/>When the Scope is not set to <em>Whole configuration</em>, entries can be either standalone blocks or part of a complete configuration entry. A suffix is added to the name to indicate the type of configuration block: <ul> <li>[PP] for a pre-processing block</li> <li>[P] for a processing block</li> <li>[M] for a measurement block</li> <li>If the scope is <em>Pre-Processing</em> or <em>Measurement</em>, the corresponding block from <em>Whole configuration</em> entries is added without a suffix.</li> <li>If the scope is <em>Processing</em>, for each object class of each <em>Whole configuration</em> entry, a processing block is added with the name of the object class as a suffix.</li> </ul> <br/>Without password, the public configurations of an account are loaded with <em>Load Public Configurations</em>, and they cannot be modified.", true));
         localGistSelectorJSP.setToolTipText(formatHint("Choose the configuration of repository A to display, edit or copy. See the hint of the configuration selector of repository B", true));
-        modeJCB.setToolTipText(formatHint("<em>Current Dataset vs Repository</em>: compare / copy the configuration of the current dataset (left) with configurations of a repository (right)<br/><em>Repository A vs Repository B</em>: compare / copy configurations of two repositories (or of the same repository)", true));
-        PropertyUtils.setPersistent(modeJCB, "CONFIG_LIBRARY_MODE" + persistenceKeySuffix, "Current Dataset vs Repository");
+        modeJCB.setToolTipText(formatHint("<em>Current Dataset vs Repository</em>: compare / copy the configuration of the current dataset (left) with configurations of a repository (right)<br/><em>Repository A vs Repository B</em>: compare / copy configurations of two repositories (or of the same repository)<br/><em>Local Copy vs Original</em> (when a local copy is open): compare / copy the configuration of the local copy (left) with the configuration of its original (right). The configuration of the original is displayed with the paths of the local copy", true));
+        updateOriginalModeItem();
+        PropertyUtils.setPersistent(modeJCB, modeKey, MODE_ITEMS[MODE_DATASET]);
         modeJCB.addItemListener(e -> {
             if (e.getStateChange() != ItemEvent.SELECTED || revertingSelection) return;
-            boolean newMode = modeJCB.getSelectedIndex() == 1;
-            if (newMode != repoMode && !confirmDiscardChanges(null, "Change mode")) {
-                revert(() -> modeJCB.setSelectedIndex(repoMode ? 1 : 0));
+            int newMode = getSelectedLibraryMode();
+            if (newMode != getLibraryMode() && !confirmDiscardChanges(null, "Change mode")) {
+                int cur = getLibraryMode();
+                revert(() -> modeJCB.setSelectedItem(MODE_ITEMS[cur]));
                 return;
             }
-            setRepoMode(newMode);
+            setLibraryMode(newMode);
         });
-        setRepoMode(modeJCB.getSelectedIndex() == 1);
+        setLibraryMode(getSelectedLibraryMode());
+    }
+
+    protected int getLibraryMode() {
+        return repoMode ? MODE_REPOSITORIES : (originalMode ? MODE_ORIGINAL : MODE_DATASET);
+    }
+
+    protected int getSelectedLibraryMode() {
+        int idx = Arrays.asList(MODE_ITEMS).indexOf((String) modeJCB.getSelectedItem());
+        return idx < 0 ? MODE_DATASET : idx;
+    }
+
+    /**
+     * The mode <em>Local Copy vs Original</em> is proposed only when the current dataset is a local copy. If it is displayed and is no longer available, the mode <em>Current Dataset vs Repository</em> is set
+     */
+    protected void updateOriginalModeItem() {
+        boolean available = localCopy != null;
+        boolean present = ((DefaultComboBoxModel) modeJCB.getModel()).getIndexOf(MODE_ITEMS[MODE_ORIGINAL]) >= 0;
+        if (available == present) return;
+        String persisted = PropertyUtils.get(modeKey, MODE_ITEMS[MODE_DATASET]);
+        if (available) {
+            modeJCB.addItem(MODE_ITEMS[MODE_ORIGINAL]);
+            if (MODE_ITEMS[MODE_ORIGINAL].equals(persisted) && getLibraryMode() != MODE_ORIGINAL) modeJCB.setSelectedItem(persisted); // mode chosen last time a local copy was open
+            return;
+        }
+        boolean prev = revertingSelection;
+        revertingSelection = true; // mode set below
+        try {
+            if (originalMode) modeJCB.setSelectedItem(MODE_ITEMS[MODE_DATASET]);
+            modeJCB.removeItem(MODE_ITEMS[MODE_ORIGINAL]);
+        } finally {
+            revertingSelection = prev;
+        }
+        PropertyUtils.set(modeKey, persisted); // proposed again when a local copy is open
+        if (originalMode) setLibraryMode(MODE_DATASET);
     }
 
     static GistConfiguration.TYPE stepType(int stepIdx) {
@@ -321,7 +413,7 @@ public class ConfigurationLibrary {
         }
 
         String name() {
-            return a ? "A" : (repoMode ? "B" : "remote");
+            return a ? "A" : (repoMode ? "B" : (originalMode ? "original" : "remote"));
         }
 
         Side other() {
@@ -404,8 +496,7 @@ public class ConfigurationLibrary {
     protected void startTracking(Side side, GistConfiguration gist, int objectClass) {
         side.displayed = gist;
         side.displayedOC = objectClass;
-        ConfigurationTreeGenerator config = side.config();
-        side.reference = config == null ? null : jsonString(config.getRoot());
+        side.reference = jsonString(trackedRoot(side));
         side.modified = false;
         updateTitles();
     }
@@ -416,8 +507,7 @@ public class ConfigurationLibrary {
     protected void checkModified() {
         boolean change = false;
         for (Side side : new Side[]{sideA, sideB}) {
-            ConfigurationTreeGenerator config = side.config();
-            boolean m = side.reference != null && config != null && !side.reference.equals(jsonString(config.getRoot()));
+            boolean m = hasModification(side);
             if (m != side.modified) {
                 side.modified = m;
                 change = true;
@@ -444,7 +534,7 @@ public class ConfigurationLibrary {
         if ((side == null || side == sideA) && repoMode && sideA.modified)
             names.add("A" + (sideA.displayed == null ? "" : " (" + sideA.displayed.folder() + "/" + sideA.displayed.name() + ")"));
         if ((side == null || side == sideB) && sideB.modified)
-            names.add((repoMode ? "B" : "remote") + (sideB.displayed == null ? "" : " (" + sideB.displayed.folder() + "/" + sideB.displayed.name() + ")"));
+            names.add(sideB.name() + (sideB.displayed == null ? "" : " (" + sideB.displayed.folder() + "/" + sideB.displayed.name() + ")"));
         if (names.isEmpty()) return true;
         int res = JOptionPane.showConfirmDialog(mainPanel, "Modifications of configuration " + String.join(" and ", names) + " are not saved: they will be lost.\n" + action + " anyway ?", "Unsaved modifications", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
         return res == JOptionPane.YES_OPTION;
@@ -452,8 +542,8 @@ public class ConfigurationLibrary {
 
     protected void updateTitles() {
         boolean mA = repoMode && sideA.modified;
-        setTitle(localConfigJSP, (repoMode ? "Configuration A" : (restricted ? "Current Processing Chain" : "Local Configuration")) + (mA ? MODIFIED : ""), mA);
-        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : (restricted ? "Optimized Processing Chain" : "Remote Configuration")) + (sideB.modified ? MODIFIED : ""), sideB.modified);
+        setTitle(localConfigJSP, (repoMode ? "Configuration A" : (originalMode ? "Local Copy Configuration" : (restricted ? "Current Processing Chain" : "Local Configuration"))) + (mA ? MODIFIED : ""), mA);
+        setTitle(remoteConfigJSP, (repoMode ? "Configuration B" : (originalMode ? "Original Configuration" : (restricted ? "Optimized Processing Chain" : "Library Configuration"))) + (sideB.modified ? MODIFIED : ""), sideB.modified);
     }
 
     /**
@@ -499,8 +589,17 @@ public class ConfigurationLibrary {
     }
 
     protected boolean hasModification(Side side) {
+        ContainerParameter root = trackedRoot(side);
+        return side.reference != null && root != null && !side.reference.equals(jsonString(root));
+    }
+
+    /**
+     * @return configuration whose modifications are tracked for {@param side}: the displayed configuration, or in original mode the whole configuration of the original (modifications are kept when another item is displayed)
+     */
+    protected ContainerParameter trackedRoot(Side side) {
+        if (!side.a && originalMode) return originalXP;
         ConfigurationTreeGenerator config = side.config();
-        return side.reference != null && config != null && !side.reference.equals(jsonString(config.getRoot()));
+        return config == null ? null : config.getRoot();
     }
 
     protected void saveChanges(Side side) {
@@ -546,6 +645,19 @@ public class ConfigurationLibrary {
                 if (((JSONObject) destJSON).containsKey(k)) ((JSONObject) json).put(k, ((JSONObject) destJSON).get(k));
         }
         GistConfiguration.convertLinks(json, sourceRepository, to.repository());
+        GistRepository targetRepository = to.repository();
+        if (json instanceof JSONObject && targetRepository != null && GistRepository.TYPE.LOCAL.equals(targetRepository.getType())) { // DL models used by the configuration: stored in the library now (before Save changes)
+            JSONObject jo = (JSONObject) json;
+            GistConfiguration.toStoredForm(jo, targetRepository);
+            GistConfiguration.TYPE type = source instanceof Experiment ? GistConfiguration.TYPE.WHOLE : currentMode;
+            LinkCheckDialog.Result r = LinkCheckDialog.check(jo, type, targetRepository, mainPanel, bacmmanLogger, null, null, sourceRepository == null && xp != null ? xp.getPath() : null, decidedModelLinks);
+            if (r.cancelled) {
+                if (bacmmanLogger != null) bacmmanLogger.setMessage("Copy cancelled");
+                return;
+            }
+            GistConfiguration.toExternalForm(jo, targetRepository, false); // as displayed
+        }
+        javax.swing.tree.TreeModel treeModel = target.getTree().getModel();
         try {
             dest.initFromJSONEntry(json);
         } catch (RuntimeException e) {
@@ -553,7 +665,8 @@ public class ConfigurationLibrary {
             dest.initFromJSONEntry(destJSON);
             if (bacmmanLogger != null) bacmmanLogger.setMessage("Could not copy configuration: " + e.getMessage());
         }
-        ((DefaultTreeModel) target.getTree().getModel()).nodeStructureChanged(dest);
+        if (treeModel instanceof bacmman.ui.gui.configuration.ConfigurationTreeModel) ((bacmman.ui.gui.configuration.ConfigurationTreeModel) treeModel).resetLinkedBlocks(dest); // copied content: auto update of linked blocks is kept
+        ((DefaultTreeModel) treeModel).nodeStructureChanged(dest);
         updateCompareParameters();
         checkModified();
         if (bacmmanLogger != null) bacmmanLogger.setMessage(description + ". Click <Save changes> to store it");
@@ -700,37 +813,59 @@ public class ConfigurationLibrary {
     }
 
     /**
-     * @param repoMode true: compare configurations of two repositories (A on the left, B on the right). false: compare the current dataset (left) with a repository (right)
+     * @param mode {@link #MODE_REPOSITORIES}: compare configurations of two repositories (A on the left, B on the right). {@link #MODE_DATASET}: compare the current dataset (left) with a repository (right). {@link #MODE_ORIGINAL}: compare the current dataset, a local copy (left), with its original (right)
      */
-    protected void setRepoMode(boolean repoMode) {
-        this.repoMode = repoMode;
+    protected void setLibraryMode(int mode) {
+        boolean wasOriginal = originalMode;
+        this.repoMode = mode == MODE_REPOSITORIES;
+        this.originalMode = mode == MODE_ORIGINAL && localCopy != null;
+        if (wasOriginal != originalMode) { // right side: repository or original
+            if (remoteConfig != null) remoteConfig.unRegister();
+            remoteConfig = null;
+            remoteConfigJSP.setViewportView(null);
+            if (remoteSelector != null) remoteSelector.flush();
+            remoteSelector = null; // created again when the repository is displayed
+            originalConfiguration = null;
+            originalXP = null;
+            originalItemsMode = null;
+            if (originalMode) {
+                readOriginal();
+                remoteSelectorJSP.setViewportView(originalSelectorPanel);
+            }
+            startTracking(sideB, null, -1);
+        }
+        credentialsContainer.setVisible(!originalMode);
+        setThumbnailButton.setVisible(!originalMode);
+        duplicateRemote.setVisible(!originalMode);
+        deleteRemote.setVisible(!originalMode);
+        reloadOriginal.setVisible(originalMode);
         credentialPanelA.setVisible(repoMode);
         ((CollapsiblePanel) credentialPanel).setTitle(repoMode ? "Repository B" : "Repository");
         localSelectorJCB.setVisible(!repoMode);
         localGistSelectorJSP.setVisible(repoMode);
         leftActionPanel.setVisible(repoMode);
-        saveToRemote.setVisible(!repoMode);
+        saveToRemote.setVisible(!repoMode && !originalMode);
         layoutActionAndCredentialPanels(repoMode);
         String sA = " (A)", sB = repoMode ? " (B)" : "";
         saveLocalChanges.setText("Save changes" + sA);
         setThumbnailA.setText("Set Thumbnail" + sA);
         duplicateA.setText("Duplicate" + sA);
         deleteA.setText("Delete" + sA);
-        saveRemoteChanges.setText("Save changes" + sB);
+        saveRemoteChanges.setText("Save changes" + (originalMode ? " (original)" : sB));
         setThumbnailButton.setText("Set Thumbnail" + sB);
         duplicateRemote.setText("Duplicate" + sB);
         deleteRemote.setText("Delete" + sB);
-        setTitle(remoteSelectorJSP, repoMode ? "Configuration File B" : "Remote Configuration File");
+        setTitle(remoteSelectorJSP, repoMode ? "Configuration File B" : (originalMode ? "Original Item" : "Library Configuration File"));
         setTitle(localSelectorPanel, repoMode ? "Configuration File A" : "Local Item");
-        copyToLocal.setText(repoMode ? "◀ Overwrite B to A" : "◀ Copy to current dataset");
-        copyToRemote.setText(repoMode ? "Overwrite A to B ▶" : "Copy to library ▶");
+        copyToLocal.setText(repoMode ? "◀ Overwrite B to A" : (originalMode ? "◀ Copy to local copy" : "◀ Copy to current dataset"));
+        copyToRemote.setText(repoMode ? "Overwrite A to B ▶" : (originalMode ? "Copy to original ▶" : "Copy to library ▶"));
         copyNewToA.setVisible(repoMode);
         copyNewToB.setVisible(repoMode);
         copyNewToA.setToolTipText(formatHint("Creates a new configuration in repository A, copy of configuration B (including unsaved modifications). The folder selected in repository A, if any, is proposed as folder of the new configuration", true));
         copyNewToB.setToolTipText(formatHint("Creates a new configuration in repository B, copy of configuration A (including unsaved modifications). The folder selected in repository B, if any, is proposed as folder of the new configuration", true));
         String left = repoMode ? "configuration A (left)" : "the configuration of the current dataset (left)";
-        String right = repoMode ? "configuration B (right)" : "the remote configuration (right)";
-        copyToLocal.setToolTipText(formatHint(repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed remote configuration to the current dataset", true));
+        String right = repoMode ? "configuration B (right)" : "the library configuration (right)";
+        copyToLocal.setToolTipText(formatHint(repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed library configuration to the current dataset", true));
         copyToRemote.setToolTipText(formatHint("Replaces " + right + " by " + left + (repoMode ? "" : ", except positions and notes") + ".<br/>The copy is only made in the tree: click <em>Save changes" + (repoMode ? " (B)" : "") + "</em> to store it", true));
         saveToRemote.setToolTipText(formatHint("Saves the configuration of the current dataset as a new configuration of the repository.<br />A password must be provided to perform this action", true));
         for (Side side : new Side[]{sideA, sideB}) {
@@ -741,9 +876,17 @@ public class ConfigurationLibrary {
             dup.setToolTipText(formatHint("Creates a copy of the displayed configuration (including unsaved modifications) in " + repo, true));
             del.setToolTipText(formatHint("Deletes the selected configuration from " + repo + ". If a folder is selected: deletes all its configurations", true));
         }
+        if (originalMode) {
+            copyToLocal.setToolTipText(formatHint("Replaces the displayed configuration of the local copy (left) by the displayed configuration of the original (right). Whole configuration: positions are not copied.<br/>The configuration of the local copy is modified as when it is edited: it is saved with the dataset", true));
+            copyToRemote.setToolTipText(formatHint("Replaces the displayed configuration of the original (right) by the displayed configuration of the local copy (left). Whole configuration: positions are not copied.<br/>The copy is only made in the tree: click <em>Save changes (original)</em> to write it to the original", true));
+            saveRemoteChanges.setToolTipText(formatHint("Writes the modifications of the configuration of the original (edition, drag and drop, copy, for all displayed items) to the original. Paths are re-written for the original, as when the local copy is sent.<br/>The original must not be open elsewhere. Its configuration is then modified since the last synchronization: at the next synchronization it is copied to the local copy, or it is a conflict if the configuration of the local copy was also modified", true));
+            reloadOriginal.setToolTipText(formatHint("Reads the configuration of the original again. Unsaved modifications of the original are lost", true));
+            originalSelectorJCB.setToolTipText(formatHint("Item of the configuration of the original to display. It follows the item selected for the local copy, when the original has an item with the same name", true));
+        }
         String dnd = "<br/>Parameters can be dragged from the other tree and dropped in this tree: items of a list are added when dropped on a list of the same kind (e.g. object classes, transformations), other parameters replace the content of the compatible parameter they are dropped on (e.g. an object class on an object class, a list of transformations on a list of transformations). Incompatible drops are not allowed";
-        localConfigJSP.setToolTipText(formatHint((repoMode ? "Configuration selected in repository A. Differences with configuration B are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes (A)</em>" : "Configuration tree of the current dataset. Differences with the selected remote configuration are displayed in blue (particular case: processing pipeline of each position is compared to the remote processing pipeline template)") + dnd, true));
-        remoteConfigJSP.setToolTipText(formatHint("Configuration selected in " + (repoMode ? "repository B" : "the repository") + ". Differences with the configuration displayed on the left are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes" + (repoMode ? " (B)" : "") + "</em>" + dnd, true));
+        localConfigJSP.setToolTipText(formatHint((repoMode ? "Configuration selected in repository A. Differences with configuration B are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes (A)</em>" : (originalMode ? "Configuration tree of the local copy (current dataset). Differences with the configuration of the original are displayed in blue" : "Configuration tree of the current dataset. Differences with the selected library configuration are displayed in blue (particular case: processing pipeline of each position is compared to the processing pipeline template of the library configuration)")) + dnd, true));
+        if (originalMode) remoteConfigJSP.setToolTipText(formatHint("Configuration of the original of the local copy, displayed with the paths of the local copy. Differences with the configuration of the local copy are displayed in blue. Modifications are indicated in the title and written to the original with <em>Save changes (original)</em>" + dnd, true));
+        else remoteConfigJSP.setToolTipText(formatHint("Configuration selected in " + (repoMode ? "repository B" : "the repository") + ". Differences with the configuration displayed on the left are displayed in blue. Modifications are indicated in the title and stored with <em>Save changes" + (repoMode ? " (B)" : "") + "</em>" + dnd, true));
         // reset left side
         if (localConfig != null) localConfig.unRegister();
         localConfig = null;
@@ -755,6 +898,7 @@ public class ConfigurationLibrary {
             setMode(cur);
         }
         if (repoMode) updateLocalGistSelector();
+        if (originalMode) startTracking(sideB, null, -1);
         updateCompareParameters();
         updateEnableButtons();
         updateTitles();
@@ -787,7 +931,15 @@ public class ConfigurationLibrary {
             }
         };
         actionPanel.removeAll();
-        if (repoMode) {
+        if (originalMode) {
+            grid.accept(middleActionPanel, new JButton[][]{{copyToLocal, copyToRemote}});
+            grid.accept(rightActionPanel, new JButton[][]{{saveRemoteChanges, reloadOriginal}});
+            actionPanel.setLayout(new GridLayoutManager(1, 4, new Insets(0, 0, 0, 0), -1, -1));
+            actionPanel.add(leftActionPanel, new GridConstraints(0, 0, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false)); // hidden
+            actionPanel.add(middleActionPanel, new GridConstraints(0, 1, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false));
+            actionPanel.add(rightActionPanel, new GridConstraints(0, 2, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false));
+            actionPanel.add(new Spacer(), new GridConstraints(0, 3, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_HORIZONTAL, GridConstraints.SIZEPOLICY_WANT_GROW, 1, null, null, null, 0, false));
+        } else if (repoMode) {
             grid.accept(middleActionPanel, new JButton[][]{{copyToLocal, copyToRemote}, {copyNewToA, copyNewToB}});
             grid.accept(rightActionPanel, new JButton[][]{{saveRemoteChanges, setThumbnailButton}, {duplicateRemote, deleteRemote}});
             actionPanel.setLayout(new GridLayoutManager(1, 5, new Insets(0, 0, 0, 0), -1, -1));
@@ -1013,14 +1165,14 @@ public class ConfigurationLibrary {
             String[] options = new String[]{"Save to linked configuration" + (linkedEdits.size() > 1 ? "s" : ""), "Unlink block" + (linkedEdits.size() > 1 ? "s" : ""), "Cancel"};
             int choice = JOptionPane.showOptionDialog(mainPanel, "Modified block(s) linked to another configuration with auto update:\n" + blocks + "\n\nWhen the configuration is loaded, these blocks are replaced by the linked configurations, so the modifications would be lost.\n\n"
                             + "Save to linked configuration: the modifications are stored in the linked configuration (and in all configurations that link it)\n"
-                            + "Unlink block: auto update of the block is disabled, the modifications are stored in this configuration only",
+                            + "Unlink block: the link to the other configuration is removed, the modifications are stored in this configuration only",
                     "Modified linked block", JOptionPane.DEFAULT_OPTION, JOptionPane.WARNING_MESSAGE, null, options, options[0]);
             if (choice == 0) {
                 for (EditedLinkedBlock e : linkedEdits) {
                     if (!saveToLinked(e, auth)) return false;
                 }
             } else if (choice == 1) {
-                for (EditedLinkedBlock e : linkedEdits) e.block.getAutoUpdate().setSelected(false);
+                for (EditedLinkedBlock e : linkedEdits) bacmman.ui.gui.configuration.ConfigurationTreeGenerator.removeLink(e.block);
             } else return false;
         }
         JSONObject content = toSave != null ? toSave.toJSONEntry() : (JSONObject) root.toJSONEntry();
@@ -1138,7 +1290,9 @@ public class ConfigurationLibrary {
         }
         if (base != null) LocalLinks.resolveAll(content, base); // links stored relative to this folder, e.g. by a previous save or copy
         GistConfiguration.toStoredForm(content, target); // links to the repository relative to it, links to other local repositories relative to its folder
-        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName);
+        java.nio.file.Path datasetDir = !repoMode && xp != null ? xp.getPath() : null; // configuration of the dataset: its model files can be stored in the repository
+        LinkCheckDialog.Result r = LinkCheckDialog.check(content, type, target, mainPanel, bacmmanLogger, base, baseName, datasetDir, GistRepository.TYPE.LOCAL.equals(target.getType()) ? decidedModelLinks : null);
+        if (!r.cancelled) decidedModelLinks.clear();
         if (r.copied > 0) SwingUtilities.invokeLater(() -> { // copies are new configurations of the target repository
             for (Side s : new Side[]{sideA, sideB}) {
                 if (s != null && s.selector() != null && s.repository() != null && s.repository().getKey().equals(target.getKey())) refresh(s);
@@ -1229,9 +1383,225 @@ public class ConfigurationLibrary {
         //if (expState != null) expState.setTree(remoteConfig.getTree()).restoreExpandedPaths(); // not working as tree changed // TODO make it work
         localConfigJSP.setViewportView(localConfig.getTree());
         startTracking(sideA, null, -1); // modifications of the dataset are saved with the dataset
+        if (originalMode) syncOriginalSelection();
         updateCompareParameters();
         updateEnableButtons();
         logger.debug("set local tree: {}", currentMode);
+    }
+
+    // ------------------------------------------------------------------ local copy vs original
+
+    /**
+     * Reads the configuration of the original of the local copy (original mode). Does not update the display
+     */
+    protected void readOriginal() {
+        originalConfiguration = null;
+        originalXP = null;
+        originalItemsMode = null;
+        originalPathLabel.setText(localCopy == null ? "" : "<html>Original: " + localCopy.original + "</html>");
+        if (localCopy == null) return;
+        try {
+            originalConfiguration = LocalCopies.readOriginalConfiguration(localCopy);
+            originalXP = originalConfiguration.getExperiment();
+        } catch (IOException | RuntimeException e) {
+            logger.error("Could not read the configuration of the original: {}", localCopy.original, e);
+            originalConfiguration = null;
+            originalXP = null;
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("Could not read the configuration of the original: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Reads the configuration of the original again and displays it. Unsaved modifications are lost
+     */
+    protected void loadOriginal() {
+        readOriginal();
+        updateOriginalSelector();
+        startTracking(sideB, null, -1);
+        updateEnableButtons();
+    }
+
+    /**
+     * Items of the configuration of the original for the current scope (same as items of the current dataset)
+     */
+    protected void updateOriginalSelector() {
+        updatingOriginalSelector = true;
+        try {
+            originalSelectorJCB.removeAllItems();
+            originalItemsMode = currentMode;
+            if (originalXP != null && currentMode != null) {
+                switch (currentMode) {
+                    case WHOLE:
+                    case MEASUREMENTS:
+                    default:
+                        originalSelectorJCB.addItem("Original Dataset");
+                        break;
+                    case PRE_PROCESSING:
+                        originalSelectorJCB.addItem("Template");
+                        for (Position p : originalXP.getPositionParameter().getChildren()) originalSelectorJCB.addItem(p.getName()); // not toString: images of the original would be opened
+                        break;
+                    case PROCESSING:
+                        for (Structure s : originalXP.getStructures().getChildren()) originalSelectorJCB.addItem(s.getName());
+                        break;
+                }
+            }
+            originalSelectorJCB.setSelectedIndex(-1);
+            selectOriginalItemOfLocalItem();
+        } finally {
+            updatingOriginalSelector = false;
+        }
+        updateOriginalConfigTree();
+    }
+
+    /**
+     * Selects the item of the original that has the name of the item selected in the current dataset, otherwise the item with the same index
+     */
+    protected void selectOriginalItemOfLocalItem() {
+        int n = originalSelectorJCB.getItemCount();
+        if (n == 0) return;
+        int localIdx = localSelectorJCB.getSelectedIndex();
+        String localItem = null; // name of the item of the current dataset
+        if (xp != null && localIdx >= 0) {
+            if (GistConfiguration.TYPE.PROCESSING.equals(currentMode) && localIdx < xp.getStructureCount()) localItem = xp.getStructure(localIdx).getName();
+            else if (GistConfiguration.TYPE.PRE_PROCESSING.equals(currentMode)) localItem = localIdx == 0 ? "Template" : (localIdx - 1 < xp.getPositionCount() ? xp.getPosition(localIdx - 1).getName() : null);
+        }
+        int idx = -1;
+        if (localItem != null) idx = ((DefaultComboBoxModel) originalSelectorJCB.getModel()).getIndexOf(localItem);
+        if (idx < 0 && (GistConfiguration.TYPE.WHOLE.equals(currentMode) || GistConfiguration.TYPE.MEASUREMENTS.equals(currentMode))) idx = 0;
+        if (idx < 0 && localIdx >= 0 && localIdx < n) idx = localIdx;
+        if (idx < 0) idx = 0;
+        originalSelectorJCB.setSelectedIndex(idx);
+    }
+
+    /**
+     * Called when the item of the current dataset changes: the corresponding item of the original is displayed
+     */
+    protected void syncOriginalSelection() {
+        if (!originalMode || originalItemsMode == null || !originalItemsMode.equals(currentMode)) return; // items of the original are being updated
+        int prevIdx = originalSelectorJCB.getSelectedIndex();
+        updatingOriginalSelector = true;
+        try {
+            selectOriginalItemOfLocalItem();
+        } finally {
+            updatingOriginalSelector = false;
+        }
+        if (originalSelectorJCB.getSelectedIndex() != prevIdx || remoteConfig == null) updateOriginalConfigTree();
+    }
+
+    /**
+     * @return block of the configuration {@param xp} corresponding to the item {@param itemIdx} of the scope {@param mode}
+     */
+    protected static ContainerParameter getItem(Experiment xp, GistConfiguration.TYPE mode, int itemIdx) {
+        if (xp == null || mode == null || itemIdx < 0) return null;
+        switch (mode) {
+            case WHOLE:
+            default:
+                return xp;
+            case MEASUREMENTS:
+                return xp.getMeasurements();
+            case PROCESSING:
+                return itemIdx < xp.getStructureCount() ? xp.getStructure(itemIdx).getProcessingPipelineParameter() : null;
+            case PRE_PROCESSING:
+                if (itemIdx == 0) return xp.getPreProcessingTemplate();
+                return itemIdx - 1 < xp.getPositionCount() ? xp.getPosition(itemIdx - 1).getPreProcessingChain() : null;
+        }
+    }
+
+    /**
+     * Displays the selected item of the configuration of the original in the right tree. Modifications are kept in the configuration of the original (see {@link #trackedRoot(Side)})
+     */
+    protected void updateOriginalConfigTree() {
+        if (remoteConfig != null) remoteConfig.unRegister();
+        remoteConfig = null;
+        ContainerParameter root = originalItemsMode != null && originalItemsMode.equals(currentMode) ? getItem(originalXP, currentMode, originalSelectorJCB.getSelectedIndex()) : null;
+        if (root != null) {
+            remoteConfig = new ConfigurationTreeGenerator(originalXP, root, v -> checkModified(), (s, l) -> {
+            }, s -> {
+            }, null, null).rootVisible(false);
+        }
+        remoteConfigJSP.setViewportView(remoteConfig == null ? null : remoteConfig.getTree());
+        updateCompareParameters();
+        checkModified();
+        updateTitles();
+        updateEnableButtons();
+    }
+
+    /**
+     * Original mode: replaces the displayed configuration of one side by the displayed configuration of the other side. Both are configurations of the same dataset with the paths of the local copy: they are copied as they are, except positions (whole configuration) and output folders, that are those of the target
+     *
+     * @param toLocal true: from the original to the local copy
+     */
+    protected void copyBetweenLocalCopyAndOriginal(boolean toLocal) {
+        ConfigurationTreeGenerator source = toLocal ? remoteConfig : localConfig, target = toLocal ? localConfig : remoteConfig;
+        if (source == null || target == null) return;
+        ContainerParameter src = source.getRoot(), dest = target.getRoot();
+        if (!src.getClass().equals(dest.getClass())) {
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("Configurations are not of the same type");
+            return;
+        }
+        Object json = JSONValue.parse(JSONValue.toJSONString(src.toJSONEntry())); // copy
+        Object destJSON = dest.toJSONEntry();
+        if (src instanceof Experiment && json instanceof JSONObject && destJSON instanceof JSONObject) {
+            JSONObject jo = (JSONObject) json;
+            jo.remove("positions");
+            for (String k : new String[]{"outputPath", "imagePath"}) {
+                if (((JSONObject) destJSON).containsKey(k)) jo.put(k, ((JSONObject) destJSON).get(k));
+                else jo.remove(k);
+            }
+        }
+        javax.swing.tree.TreeModel treeModel = target.getTree().getModel();
+        try {
+            dest.initFromJSONEntry(json);
+        } catch (RuntimeException e) {
+            logger.error("Error copying configuration", e);
+            dest.initFromJSONEntry(destJSON);
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("Could not copy configuration: " + e.getMessage());
+            return;
+        }
+        if (treeModel instanceof bacmman.ui.gui.configuration.ConfigurationTreeModel) ((bacmman.ui.gui.configuration.ConfigurationTreeModel) treeModel).resetLinkedBlocks(dest);
+        ((DefaultTreeModel) treeModel).nodeStructureChanged(dest);
+        updateCompareParameters();
+        localConfig.getTree().updateUI();
+        remoteConfig.getTree().updateUI();
+        checkModified();
+        if (toLocal) {
+            if (configurationChanged != null) configurationChanged.run();
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration of the original copied to the local copy");
+        } else if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration of the local copy copied to the configuration of the original. Click <Save changes (original)> to write it to the original");
+    }
+
+    /**
+     * Writes the modified configuration of the original to the original
+     *
+     * @return true if it was written
+     */
+    protected boolean saveOriginal() {
+        if (!originalMode || localCopy == null || originalXP == null || originalConfiguration == null) return false;
+        checkModified();
+        if (!sideB.modified) {
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("No modification to save in the original");
+            return false;
+        }
+        try {
+            LocalCopies.writeOriginalConfiguration(localCopy, originalXP.toJSONEntry(), originalConfiguration.stored, bacmmanLogger);
+        } catch (IOException | RuntimeException e) {
+            logger.error("Could not write the configuration of the original: {}", localCopy.original, e);
+            JOptionPane.showMessageDialog(mainPanel, "The configuration of the original could not be written:\n" + e.getMessage(), "Save changes (original)", JOptionPane.ERROR_MESSAGE);
+            return false;
+        }
+        if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration of the original saved: " + localCopy.original);
+        loadOriginal();
+        return true;
+    }
+
+    /**
+     * Before the current dataset is closed: if the configuration of the original was modified and not saved, the user can save it
+     */
+    public void promptSaveOriginal() {
+        if (!originalMode) return;
+        checkModified();
+        if (!sideB.modified) return;
+        if (Utils.promptBoolean("The configuration of the original (Configuration Library) has unsaved modifications. Write them to the original ?", mainPanel)) saveOriginal();
     }
 
     public void focusGained() {
@@ -1266,8 +1636,22 @@ public class ConfigurationLibrary {
     }
 
     public void setDB(MasterDAO db) {
+        setDB(db, null);
+    }
+
+    /**
+     * @param localCopy local copy of {@param db}, if it is a local copy
+     */
+    public void setDB(MasterDAO db, LocalCopies.LocalCopy localCopy) {
         this.db = db;
         this.xp = db == null ? null : db.getExperiment();
+        LocalCopies.LocalCopy prevCopy = this.localCopy;
+        this.localCopy = db == null ? null : localCopy;
+        updateOriginalModeItem();
+        if (originalMode) {
+            if (prevCopy != null && sideB.modified && bacmmanLogger != null) bacmmanLogger.setMessage("Unsaved modifications of the configuration of the original were discarded");
+            readOriginal();
+        }
         if (currentMode == null) {
             setWholeConfig();
         } else {
@@ -1275,6 +1659,7 @@ public class ConfigurationLibrary {
             currentMode = null;
             setMode(cur);
         }
+        if (originalMode) startTracking(sideB, null, -1);
     }
 
     protected void setMode(GistConfiguration.TYPE cur) {
@@ -1342,13 +1727,13 @@ public class ConfigurationLibrary {
         localConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Local Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         remoteConfigJSP = new JScrollPane();
         configSP.setRightComponent(remoteConfigJSP);
-        remoteConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Remote Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
+        remoteConfigJSP.setBorder(BorderFactory.createTitledBorder(null, "Library Configuration", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         selectorSP = new JSplitPane();
         selectorSP.setDividerLocation(180);
         mainSP.setLeftComponent(selectorSP);
         remoteSelectorJSP = new JScrollPane();
         selectorSP.setRightComponent(remoteSelectorJSP);
-        remoteSelectorJSP.setBorder(BorderFactory.createTitledBorder(null, "Remote Configuration File", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
+        remoteSelectorJSP.setBorder(BorderFactory.createTitledBorder(null, "Library Configuration File", TitledBorder.DEFAULT_JUSTIFICATION, TitledBorder.DEFAULT_POSITION, null, null));
         localSelectorPanel = new JPanel();
         localSelectorPanel.setLayout(new GridLayoutManager(2, 1, new Insets(0, 0, 0, 0), -1, -1));
         selectorSP.setLeftComponent(localSelectorPanel);
@@ -1465,7 +1850,7 @@ public class ConfigurationLibrary {
      */
     public ConfigurationLibrary restrict(GistRepository repository, String objectClass) {
         restricted = true;
-        if (repoMode) setRepoMode(false);
+        if (repoMode || originalMode) setLibraryMode(MODE_DATASET);
         nodePanel.setVisible(false);
         credentialsContainer.setVisible(false);
         repositoryCredentialPanel.setRepository(repository);
@@ -1614,6 +1999,10 @@ public class ConfigurationLibrary {
     }
 
     private void updateRemoteSelector() {
+        if (originalMode) {
+            updateOriginalSelector();
+            return;
+        }
         if (currentMode == null) {
             if (remoteSelectorJSP != null) remoteSelectorJSP.setViewportView(null);
             if (remoteSelector != null) remoteSelector.flush();
@@ -1633,6 +2022,7 @@ public class ConfigurationLibrary {
     }
 
     public boolean selectGist(GistConfiguration gist, GistConfiguration.TYPE configType, int remoteObjectClass) {
+        if (originalMode) return false; // the right side displays the original
         if (!configType.equals(currentMode)) setMode(configType);
         return remoteSelector.setSelectedGist(gist, remoteObjectClass);
     }
@@ -1741,6 +2131,10 @@ public class ConfigurationLibrary {
         duplicateA.setEnabled(gistSelectedA && loggedInA);
         deleteA.setEnabled(oneSelectedA && loggedInA);
         setThumbnailA.setEnabled(gistSelectedA && loggedInA);
+        if (originalMode) {
+            saveRemoteChanges.setEnabled(originalXP != null && sideB.modified);
+            reloadOriginal.setEnabled(localCopy != null);
+        }
     }
 
     private void updateCompareParameters() {

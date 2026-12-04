@@ -58,6 +58,31 @@ public interface DLEngine extends Plugin, PersistentConfiguration {
     void close();
     int[] getGPUs();
 
+    /**
+     * Problem that prevents the engine from running (error), or that the user should know before running it (warning),
+     * e.g. not enough disk space to install the engine
+     */
+    class InstallationIssue {
+        public final boolean error;
+        public final String message;
+        public InstallationIssue(boolean error, String message) {
+            this.error = error;
+            this.message = message;
+        }
+        @Override
+        public String toString() {
+            return (error ? "Error: " : "Warning: ") + message;
+        }
+    }
+
+    /**
+     * Checks, without starting the engine, that it can run on this computer. Called when a task is validated.
+     * @return null if there is no issue
+     */
+    default InstallationIssue checkInstallation() {
+        return null;
+    }
+
     enum Z_AXIS {Z, CHANNEL, BATCH}
 
     static boolean setZAxis(PluginParameter<DLEngine> pp, Z_AXIS zAxis) {

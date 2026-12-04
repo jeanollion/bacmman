@@ -100,7 +100,17 @@ public final class ProgressContext {
      */
     public static ProgressCallback.SubProgress subProgress(int steps) {
         ProgressCallback pcb = CURRENT.get();
-        return pcb == null ? ProgressCallback.SubProgress.NO_OP : pcb.subProgress(steps);
+        if (pcb == null) return ProgressCallback.SubProgress.NO_OP;
+        ProgressCallback.SubProgress sp = pcb.subProgress(steps);
+        return new ProgressCallback.SubProgress() { // progress reports are stop points (e.g. after each batch of predictions): see Core#checkStop
+            @Override public void increment(double s) {
+                sp.increment(s);
+                Core.checkStop();
+            }
+            @Override public void setMessage(String message) {
+                sp.setMessage(message);
+            }
+        };
     }
 
     /**

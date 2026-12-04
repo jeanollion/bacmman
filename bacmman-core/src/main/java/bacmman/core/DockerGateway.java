@@ -19,6 +19,19 @@ import java.util.stream.Stream;
 public interface DockerGateway {
     Logger logger = LoggerFactory.getLogger(DockerGateway.class);
     boolean dockerStarted();
+    /**
+     * @return directory where containers exchange data with bacmman when shared memory is not available (in the temporary directory of the dataset)
+     */
+    java.nio.file.Path getDataDirectory(java.nio.file.Path outputImageDir);
+    /**
+     * Creates a directory to exchange data with a container, in use until the returned object is closed: in shared memory if available, otherwise in {@link #getDataDirectory(java.nio.file.Path)}
+     */
+    bacmman.data_structure.DiskBackedImageManagerProvider.OwnedDirectory createDataDirectory(java.nio.file.Path outputImageDir) throws java.io.IOException;
+    /**
+     * Removes data directories left over (e.g. after a crash) in shared memory and in the data directory of the dataset. Directories in use (by any process) are kept.
+     */
+    void deleteDataLeftovers(java.nio.file.Path outputImageDir);
+    void removeEmptyDataDirectory(java.nio.file.Path outputImageDir);
     boolean isContainerRunning(String containerId);
     Stream<String[]> listImages();
     String buildImage(String tag, File dockerFile, Consumer<String> stdOut, Consumer<String> stdErr, BiConsumer<Integer, Integer> stepProgress);
@@ -26,6 +39,12 @@ public interface DockerGateway {
     boolean removeImage(String imageId);
     Stream<DockerContainer> listContainers();
     String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, List<UnaryPair<String>> environmentVariables, UnaryPair<String>... mountDirs);
+
+    /**
+     * @param portsOnLoopback ports are published on the loopback interface only (127.0.0.1): not reachable from other machines
+     * @param command command run in the container (replaces the image's CMD), null: image's CMD
+     */
+    String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, boolean portsOnLoopback, List<UnaryPair<String>> environmentVariables, String[] command, UnaryPair<String>... mountDirs);
     void exec(String containerId, Consumer<String> stdOut, Consumer<String> stdErr, boolean remove, String... cmds) throws InterruptedException;
 
     /**
@@ -37,6 +56,12 @@ public interface DockerGateway {
      * @return logs
      * @throws InterruptedException
      */
+    /**
+     * Streams the logs of a running container (stdout and stderr) as they are written
+     * @param lines receives each log chunk (can contain several lines)
+     * @return closing it stops following the logs
+     */
+    java.io.Closeable followContainerLogs(String containerId, Consumer<String> lines);
     List<String> logContainer(String containerId, BiPredicate<List<String>, String> stopLogging, boolean stdOut, boolean stdErr) throws InterruptedException;
     void stopContainer(String containerId);
     void authenticate(String user, String token);

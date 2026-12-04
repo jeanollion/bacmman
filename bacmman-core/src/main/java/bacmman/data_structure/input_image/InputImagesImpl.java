@@ -19,6 +19,7 @@
 package bacmman.data_structure.input_image;
 
 import bacmman.core.Core;
+import bacmman.data_structure.dao.DiskBackedTempImageDAO;
 import bacmman.data_structure.dao.ImageDAO;
 import bacmman.image.Image;
 import static bacmman.image.Image.logger;
@@ -273,6 +274,7 @@ public class InputImagesImpl implements InputImages {
         if (close) { // in case some image have been re-opened by the process of other channels -> close them
             allChannels.stream().forEachOrdered(c -> Arrays.stream(imageCT[c]).filter(InputImage::imageOpened).forEach(InputImage::freeMemory));
         }
+        if (tempCheckPoint) writeTempImagesIfNeeded();
         long tEnd = System.currentTimeMillis();
         logger.debug("apply transformation & {} save: total time: {}, for {} time points and {} channels", tempCheckPoint ? "temp":"", tEnd-tStart, getFrameNumber(), getChannelNumber() );
     }
@@ -308,6 +310,21 @@ public class InputImagesImpl implements InputImages {
             }
             System.gc();
             //logger.debug("after free memory: memory used: {}/{} remaining images: {}", Utils.getMemoryUsageProportion(), memoryProportionLimit, lastUsedImages.size());
+        }
+        writeTempImagesIfNeeded();
+    }
+
+    /**
+     * Intermediate images saved with a {@link DiskBackedTempImageDAO} stay in memory: they are written to disk only if memory usage is above the limit, until it is below the limit
+     */
+    private void writeTempImagesIfNeeded() {
+        if (memoryProportionLimit <= 0 || memoryProportionLimit >= 1) return;
+        ImageDAO daoTemp = imageCT[0][0].daoTemp;
+        if (!(daoTemp instanceof DiskBackedTempImageDAO) || Utils.getMemoryUsageProportion() <= memoryProportionLimit) return;
+        try {
+            ((DiskBackedTempImageDAO) daoTemp).freeMemory(memoryProportionLimit);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
         }
     }
 

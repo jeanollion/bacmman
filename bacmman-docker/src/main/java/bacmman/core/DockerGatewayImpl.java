@@ -3,11 +3,14 @@ package bacmman.core;
 import bacmman.docker.ExecResultCallback;
 import bacmman.docker.LogContainerResultCallback;
 import bacmman.docker.PullImageResultCallback;
+import bacmman.data_structure.DiskBackedImageManagerProvider;
+import bacmman.data_structure.DiskBackedImageManagerProvider.OwnedDirectory;
 import bacmman.plugins.DLEngine;
 import bacmman.ui.PropertyUtils;
 import bacmman.utils.UnaryPair;
 import bacmman.utils.Utils;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.*;
 import com.github.dockerjava.api.exception.ConflictException;
 import com.github.dockerjava.api.exception.NotFoundException;
@@ -240,6 +243,12 @@ public class DockerGatewayImpl implements DockerGateway {
     @SafeVarargs
     @Override
     public final String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, List<UnaryPair<String>> environmentVariables, UnaryPair<String>... mountDirs) {
+        return createContainer(image, shmSizeGb, gpuIds, portBindingHostToContainer, false, environmentVariables, null, mountDirs);
+    }
+
+    @SafeVarargs
+    @Override
+    public final String createContainer(String image, double shmSizeGb, int[] gpuIds, List<UnaryPair<Integer>> portBindingHostToContainer, boolean portsOnLoopback, List<UnaryPair<String>> environmentVariables, String[] command, UnaryPair<String>... mountDirs) {
         ensureEndpointExists();
         HostConfig hostConfig = HostConfig.newHostConfig()
                 .withAutoRemove(true)
@@ -262,7 +271,7 @@ public class DockerGatewayImpl implements DockerGateway {
             Ports portBindings = new Ports();
             for (UnaryPair<Integer> ports : portBindingHostToContainer) {
                 ExposedPort exposedPort = ExposedPort.tcp(ports.value);
-                portBindings.bind(exposedPort, Ports.Binding.bindPort(ports.key));
+                portBindings.bind(exposedPort, portsOnLoopback ? Ports.Binding.bindIpAndPort("127.0.0.1", ports.key) : Ports.Binding.bindPort(ports.key));
                 exposedPorts.add(exposedPort);
             }
             hostConfig = hostConfig.withPortBindings(portBindings);
@@ -277,6 +286,7 @@ public class DockerGatewayImpl implements DockerGateway {
         CreateContainerCmd cmd = dockerClient.createContainerCmd(image)
            .withHostConfig(hostConfig)
            .withTty(true);
+        if (command != null && command.length > 0) cmd = cmd.withCmd(command);
         if (!exposedPorts.isEmpty()) cmd = cmd.withExposedPorts(exposedPorts); // as docker run -p: a binding is only published if the port is exposed (not declared by all images)
         int defUID = -1;
         int defGID = -1;
@@ -326,6 +336,21 @@ public class DockerGatewayImpl implements DockerGateway {
         }
     }
 
+    @Override
+    public java.io.Closeable followContainerLogs(String containerId, Consumer<String> lines) {
+        return dockerClient.logContainerCmd(containerId).withStdOut(true).withStdErr(true).withFollowStream(true)
+                .exec(new ResultCallback.Adapter<Frame>() {
+                    @Override
+                    public void onNext(Frame frame) {
+                        try {
+                            lines.accept(new String(frame.getPayload(), java.nio.charset.StandardCharsets.UTF_8));
+                        } catch (RuntimeException e) {
+                            logger.debug("error handling container log", e);
+                        }
+                    }
+                });
+    }
+
     public List<String> logContainer(String containerId, BiPredicate<List<String>, String> stopLogging, boolean stdOut, boolean stdErr) throws InterruptedException {
         LogContainerResultCallback cb = new LogContainerResultCallback(stopLogging);
         dockerClient.logContainerCmd(containerId)
@@ -350,4 +375,60 @@ public class DockerGatewayImpl implements DockerGateway {
         } catch (NotFoundException e) {}
     }
 
+
+    // directories to exchange data with containers
+    static final String DATA_DIR_PREFIX = "bacmman_docker_";
+    static final String DATA_DIR_NAME = "dockerData";
+    static final Path SHM = Paths.get("/dev/shm");
+    static final long LEFTOVER_MIN_AGE_MS = 24 * 3600 * 1000L; // for directories without lock file
+
+    /**
+     * @return directory where docker containers exchange data when shared memory is not available
+     */
+    @Override
+    public Path getDataDirectory(Path outputImageDir) {
+        return DiskBackedImageManagerProvider.getTempParent(outputImageDir).resolve(DATA_DIR_NAME);
+    }
+
+    /**
+     * Creates a data directory in use until the returned object is closed: in shared memory if available, otherwise in {@link #getDataDirectory(Path)}
+     */
+    @Override
+    public OwnedDirectory createDataDirectory(Path outputImageDir) throws IOException {
+        Path parent = DockerGateway.hasShm() ? SHM : getDataDirectory(outputImageDir);
+        return DiskBackedImageManagerProvider.createOwnedDirectory(parent, DATA_DIR_PREFIX);
+    }
+
+    /**
+     * Removes data directories left over (e.g. after a crash) in shared memory and in the data directory of the dataset. Directories in use (by any process) are kept.
+     */
+    @Override
+    public void deleteDataLeftovers(Path outputImageDir) {
+        if (outputImageDir != null) DiskBackedImageManagerProvider.deleteUnusedDirectories(getDataDirectory(outputImageDir), DockerGatewayImpl::isDataDirectory, DockerGatewayImpl::isLeftover);
+        if (DockerGateway.hasShm()) DiskBackedImageManagerProvider.deleteUnusedDirectories(SHM, DockerGatewayImpl::isDataDirectory, DockerGatewayImpl::isLeftover);
+        removeEmptyDataDirectory(outputImageDir);
+    }
+
+    @Override
+    public void removeEmptyDataDirectory(Path outputImageDir) {
+        if (outputImageDir != null) DiskBackedImageManagerProvider.deleteIfEmpty(getDataDirectory(outputImageDir));
+    }
+
+    static boolean isDataDirectory(Path dir) {
+        String name = dir.getFileName().toString();
+        return name.startsWith(DATA_DIR_PREFIX) || name.matches("[0-9a-f]{24}"); // directories of previous versions are named by a 24-character id
+    }
+
+    /**
+     * Directory without lock: lock not supported by the file system, or created by a previous version. Removed when not modified for 24h, and for previous versions, only if it contains files of docker engines
+     */
+    static boolean isLeftover(Path dir) {
+        if (DiskBackedImageManagerProvider.getTimeSinceModification(dir) < LEFTOVER_MIN_AGE_MS) return false;
+        if (dir.getFileName().toString().startsWith(DATA_DIR_PREFIX)) return true;
+        try (Stream<Path> s = Files.list(dir)) {
+            return s.map(f -> f.getFileName().toString()).anyMatch(n -> n.equals("bacmman_dl_server.py") || n.equals("model_specs.json") || n.endsWith(".h5"));
+        } catch (IOException e) {
+            return false;
+        }
+    }
 }

@@ -19,6 +19,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -30,6 +31,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import bacmman.utils.LockFile;
 import java.util.stream.Stream;
 
 public class ObjectBoxDAO implements ObjectDAO<Long> {
@@ -50,8 +52,7 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
 
     public final boolean readOnly;
     protected boolean safeMode;
-    private java.nio.channels.FileLock lock;
-    private FileChannel lockChannel;
+    private LockFile lock;
     protected final HashMapGetCreate.HashMapGetCreateRedirectedSync<Integer, LongIDGenerator> idGenerator = new HashMapGetCreate.HashMapGetCreateRedirectedSync<>(this::makeGenerator);
 
     public ObjectBoxDAO(MasterDAO<Long, ? extends ObjectDAO<Long>> mDAO, String positionName, String outputDir, boolean readOnly) {
@@ -64,19 +65,40 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
         } else this.readOnly = true;
     }
 
+    protected static String storeName(int ocIdx, boolean object) {
+        return (object ? "objects_" : "measurements_")+ocIdx;
+    }
+
+    /**
+     * Deletes the files of a store without opening it: an open store is closed first; a store that is not open is deleted from disk if it exists.
+     * Opening a store only to delete it would (re-)create the object folder, which fails e.g. on Windows when the folder is pending deletion.
+     */
+    protected void deleteStore(int ocIdx, boolean object) {
+        Map<Integer, BoxStore> stores = object ? objectStores : measurementStores;
+        BoxStore s = stores.getOrDefault(ocIdx, null); // does not create the store
+        if (s != null) {
+            if (!s.isClosed()) s.close();
+            s.deleteAllFiles();
+        } else if (!readOnly && Files.isDirectory(dir.resolve(storeName(ocIdx, object)))) {
+            BoxStore.deleteAllFiles(dir.toFile(), storeName(ocIdx, object));
+        }
+    }
+
     protected BoxStore makeStore(int ocIdx, boolean object) {
         if (!Files.exists(dir)) {
             synchronized (this) {
                 if (!Files.exists(dir)) {
                     try {
                         Files.createDirectories(dir);
+                    } catch (FileAlreadyExistsException e) { // reported as non-existing, but cannot be created because it exists
+                        throw new RuntimeException("Cannot access object folder: "+dir+" : it exists but cannot be read as a folder. On a network drive this indicates a connection problem (e.g. stale file handle after a process was interrupted, or server not responding): check the connection to the drive or remount it. On Windows: the folder may be pending deletion because a file is still in use by another program", e);
                     } catch (IOException e) {
-                        throw new RuntimeException(e);
+                        throw new RuntimeException("Cannot create object folder: "+dir+" (access denied, or on Windows: the folder may be pending deletion because a file is still in use by another program)", e);
                     }
                 }
             }
         }
-        String name = (object ? "objects_" : "measurements_")+ocIdx;
+        String name = storeName(ocIdx, object);
         if (readOnly) { // cannot create file in read only mode
             Path dbDir = dir.resolve(name);
             try {
@@ -303,13 +325,7 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
         closeThreadResources();
         cache.clear();
         measurementCache.clear();
-        for (int oc : streamObjectClasses(true).toArray()) {
-            BoxStore s = objectStores.get(oc);
-            if (s != null) {
-                s.close();
-                s.deleteAllFiles();
-            }
-        }
+        for (int oc : streamObjectClasses(true).toArray()) deleteStore(oc, true);
         objectStores.clear();
         objectBoxes.clear();
         deleteAllMeasurements();
@@ -634,13 +650,7 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
     @Override
     public void deleteAllMeasurements() {
         closeThreadResources();
-        for (int oc : streamObjectClasses(true).toArray()) {
-            BoxStore s = measurementStores.get(oc);
-            if (s != null) {
-                s.close();
-                s.deleteAllFiles();
-            }
-        }
+        for (int oc : streamObjectClasses(true).toArray()) deleteStore(oc, false);
         measurementStores.clear();
         measurementBoxes.clear();
         measurementCache.clear();
@@ -815,51 +825,20 @@ public class ObjectBoxDAO implements ObjectDAO<Long> {
         return p.resolve(".lock");
     }
     protected synchronized boolean lock() { // lock can only be called at creation to be consistent with readonly. to lock a readonly dao re-create it
-        if (lock!=null) return true;
-        try {
-            Path p = getLockedFilePath();
-            lockChannel = FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            lock = lockChannel.tryLock();
-            if (Files.exists(p)) p.toFile().deleteOnExit(); // shutdown hook
-        } catch (IOException | OverlappingFileLockException ex) {
-            return false;
-        }
+        if (lock!=null && lock.isHeld()) return true;
+        Path p = getLockedFilePath();
+        lock = LockFile.tryAcquire(p);
         if (lock==null) {
-            if (lockChannel!=null) {
-                try {
-                    lockChannel.close();
-                } catch (IOException ex) {
-                    return false;
-                }
-            }
-            return false;
-        } else return true;
+            String holder = LockFile.getHolder(p);
+            logger.info("position {} could not be locked{}", getPositionName(), holder==null ? "" : " (locked by: "+holder+")");
+        }
+        return lock!=null;
     }
     @Override public synchronized void unlock() {
         clearCache();
-        if (this.lock!=null) {
-            try {
-                lock.release();
-                lock = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock", ex);
-            }
-        }
-        if (this.lockChannel!=null && lockChannel.isOpen()) {
-            try {
-                lockChannel.close();
-                lockChannel = null;
-            } catch (IOException ex) {
-                logger.debug("error releasing dao lock channel", ex);
-            }
-        }
-        Path p = getLockedFilePath();
-        if (Files.exists(p)) {
-            try {
-                Files.delete(p);
-            } catch (IOException ex) {
-                logger.debug("error erasing lock file", ex);
-            }
+        if (this.lock!=null) { // the lock file is deleted only by the holder of the lock
+            lock.release();
+            lock = null;
         }
     }
 

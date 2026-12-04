@@ -61,6 +61,7 @@ public class PropertyUtils {
     public final static String LAST_IO_CONFIG_DIR = "last_io_config_dir";
     public final static String LAST_EXTRACT_MEASUREMENTS_DIR = "last_extract_measurement_dir";
     public final static String LOCAL_DATA_PATH = "local_data_path";
+    public final static String LOCAL_TEMP_DIRECTORY = "local_temp_directory"; // directory on a local disk for temporary files. empty: temporary files are stored in the dataset's output directory
     public final static String HOSTNAME = "hostname";
     public final static String DATABASE_TYPE = "database_type";
     public final static String OPEN_DB_LIMIT = "open_db_limit";
@@ -71,6 +72,8 @@ public class PropertyUtils {
     public final static String DOCKER_SHM_GB ="docker_shm_gb";
     public final static String DOCKER_MEM_GB ="docker_mem_gb";
     public final static String DEFAULT_DL_ENGINE ="default_dl_engine";
+    public final static String UNIX_ENGINE_DIR ="unix_engine_environment_dir"; // list, most recent first
+    public final static String PYTHON_ENGINE_GPU_LIST ="python_engine_gpu_list";
     public static Properties getProps() { 
         if (props == null) { 
             props = new Properties();  

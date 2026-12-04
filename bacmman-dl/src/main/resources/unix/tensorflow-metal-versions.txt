@@ -1,0 +1,39 @@
+# TensorFlow versions that run on the GPU (graphics processor) of Macs with Apple processors (M1, M2, M3...).
+#
+# On these Macs, TensorFlow uses the GPU through a plugin made by Apple, "tensorflow-metal". Each release of the plugin
+# only works with some TensorFlow versions, and this information is not available to the installer in a form it can
+# read: it is only published by Apple, as a table on https://pypi.org/project/tensorflow-metal/ (that table has a
+# mistake: the release for TensorFlow 2.18 is 1.2.0, not 1.1.0).
+#
+# This file is the only list of tested pairs. It is read by BACMMAN (UnixEngine: choice of the TensorFlow version) and by
+# the installer (install-bacmman-unixengine.sh). When Apple publishes a new release of tensorflow-metal, add a line here.
+#
+# TensorFlow versions more recent than the most recent version of this list are allowed, as "untested": the installer
+# then installs the most recent tensorflow-metal and keeps the installation only if a check passes (the plugin loads and
+# computes the same results on the GPU as on the CPU). Older versions that are not in this list are refused: they have
+# no compatible plugin, or no macOS release.
+#
+# Format: <TensorFlow version> <tensorflow-metal version (pip syntax: x.y.* = most recent x.y release)>
+# TensorFlow <= 2.12 is installed from the package "tensorflow-macos" (Apple), more recent versions from "tensorflow".
+2.5.0  0.1.2
+2.6.0  0.2.0
+2.7.0  0.3.0
+2.8.0  0.4.0
+2.9.0  0.5.*
+2.9.1  0.5.*
+2.9.2  0.5.*
+2.10.0 0.6.0
+2.11.0 0.7.*
+2.12.0 0.8.0
+2.13.0 1.0.*
+2.13.1 1.0.*
+2.14.0 1.1.0
+2.14.1 1.1.0
+2.15.0 1.1.0
+2.15.1 1.1.0
+2.16.1 1.1.0
+2.16.2 1.1.0
+2.17.0 1.1.0
+2.17.1 1.1.0
+2.18.0 1.2.0
+2.18.1 1.2.0

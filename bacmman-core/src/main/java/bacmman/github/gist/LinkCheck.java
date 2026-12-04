@@ -37,6 +37,8 @@ public class LinkCheck {
         GistConfiguration linked; // null if it could not be read
         GistDLModel model; // DL model of the library that uses the model file, if any
         String previousCopyId; // id of a copy of the linked item in the target repository, made by a previous synchronization or link check
+        java.io.File localFile; // DL model parameter without link: model file of the dataset
+        String contentSignature; // of the linked model file, see LargeFileGist#getContentSignature. Empty: not available
 
         Link(KIND kind, String url, GistRepository repository, String itemId) {
             this.kind = kind;
@@ -45,11 +47,46 @@ public class LinkCheck {
             this.itemId = itemId;
         }
 
+        Link(java.io.File modelFile) {
+            this(KIND.DL_MODEL, modelFile.getAbsolutePath(), null, null);
+            this.localFile = modelFile;
+        }
+
+        String remoteName() {
+            if (GistRepository.TYPE.GITHUB.equals(repository.getType())) return "GitHub";
+            if (GistRepository.TYPE.GITLAB.equals(repository.getType())) { // server
+                int i = url.indexOf(GitLabRepository.SNIPPET_PATH);
+                return "GitLab" + (i > 0 ? " " + url.substring(0, i) : "");
+            }
+            return String.valueOf(repository);
+        }
+
+        /**
+         * @return whether the linked item is stored in a remote repository (GitHub, GitLab): its users can read it
+         */
+        public boolean isRemote() {
+            return repository != null && !GistRepository.TYPE.LOCAL.equals(repository.getType());
+        }
+
+        /**
+         * @return model file of the dataset, for a DL model parameter that is not linked to a repository, or null
+         */
+        public java.io.File getLocalFile() {
+            return localFile;
+        }
+
         /**
          * @return the DL model of the local library that uses the linked model file, or null
          */
         public GistDLModel getModel() {
             return model;
+        }
+
+        /**
+         * @param model DL model that uses the linked model file (e.g. found in a library that is open): its folder, name and metadata are proposed when the model is copied
+         */
+        public void setModel(GistDLModel model) {
+            if (KIND.DL_MODEL.equals(kind)) this.model = model;
         }
 
         /**
@@ -91,7 +128,8 @@ public class LinkCheck {
          * @return "folder/name" of the linked configuration
          */
         public String getName() {
-            if (KIND.DL_MODEL.equals(kind)) return model == null ? "model file " + itemId : model.folder + "/" + model.name;
+            if (localFile != null) return "model file " + localFile.getName();
+            if (KIND.DL_MODEL.equals(kind)) return model == null ? "model file " + itemId + (isRemote() ? " (" + remoteName() + ")" : "") : model.folder + "/" + model.name;
             return linked == null ? itemId : linked.folder() + "/" + linked.name();
         }
 
@@ -99,7 +137,8 @@ public class LinkCheck {
          * @return location of the linked configuration: folder of the local repository
          */
         public String getLocation() {
-            return repository instanceof LocalRepository ? ((LocalRepository) repository).getFolder().toString() : repository.toString();
+            if (localFile != null) return localFile.getParent();
+            return repository instanceof LocalRepository && !isRemote() ? ((LocalRepository) repository).getFolder().toString() : remoteName();
         }
 
         /**
@@ -141,12 +180,21 @@ public class LinkCheck {
      * @return links of {@param content} that the users of {@param target} cannot read, with the linked configuration and the previous copy in {@param target} if any
      */
     public static List<Link> unreachableLinks(JSONObject content, GistConfiguration.TYPE type, GistRepository target) {
+        return unreachableLinks(content, type, target, null);
+    }
+
+    /**
+     * When {@param target} is a local repository (library), the DL models of other repositories (local or remote, see {@link Link#isRemote()}), and the model files of the dataset, are returned so that they can be copied to the library: a library contains the models it uses. Links to other configurations are kept
+     * @param datasetDir folder of the dataset the configuration comes from, or null: DL model parameters without link whose model file exists in the dataset are returned (the model can be copied)
+     */
+    public static List<Link> unreachableLinks(JSONObject content, GistConfiguration.TYPE type, GistRepository target, java.nio.file.Path datasetDir) {
         Map<String, Link> links = new LinkedHashMap<>();
-        collect(content, describeRoot(type), content, target, links);
+        collect(content, describeRoot(type), new ArrayList<>(), content, target, datasetDir, links);
         if (links.isEmpty()) return new ArrayList<>();
         // linked configurations, and DL models of the libraries that use the linked model files
         Map<String, List<GistDLModel>> models = new HashMap<>();
         for (Link l : links.values()) {
+            if (l.localFile != null) continue;
             if (KIND.DL_MODEL.equals(l.kind)) { // DL model that uses the model file: in the repository of the model file, or in another local library (model file stored in another account / folder)
                 for (LocalRepository repo : modelLibraries(l.repository)) {
                     try {
@@ -186,6 +234,7 @@ public class LinkCheck {
             Set<String> targetIds = new HashSet<>();
             for (GistItem i : targetItems) targetIds.add(i.getID());
             for (Link l : links.values()) {
+                if (l.repository == null || !GistRepository.TYPE.LOCAL.equals(l.repository.getType())) continue; // model file of the dataset, or model of a remote repository (no requests)
                 try {
                     SyncState s = states.get(l.repository.getKey());
                     if (s == null) {
@@ -202,14 +251,38 @@ public class LinkCheck {
         return new ArrayList<>(links.values());
     }
 
-    static void collect(Object json, String description, JSONObject root, GistRepository target, Map<String, Link> res) {
+    /**
+     * @param path plugins and parameters that contain {@param json}, e.g. [DLObjectClassifier, DLEngine, DefaultEngine, Model]: describes where a DL model is used
+     */
+    static void collect(Object json, String description, List<String> path, JSONObject root, GistRepository target, java.nio.file.Path datasetDir, Map<String, Link> res) {
         if (json instanceof JSONObject) {
             JSONObject o = (JSONObject) json;
             add(o, o.get(ConfigIDAware.key), KIND.CONFIGURATION, description, target, res);
-            if (o.containsKey("file")) add(o, o.get(MODEL_LINK_KEY), KIND.DL_MODEL, description, target, res); // DL model parameter
+            if (o.containsKey("file")) { // DL model parameter
+                String d = path.isEmpty() ? description : description + " > " + String.join(" > ", path);
+                Object link = o.get(MODEL_LINK_KEY);
+                if (link instanceof String && !((String) link).isEmpty()) add(o, link, KIND.DL_MODEL, d, target, res);
+                else addLocalModel(o, datasetDir, d, res);
+            }
+            List<String> p = path;
+            if (o.get("pluginName") instanceof String) {
+                p = new ArrayList<>(path);
+                p.add((String) o.get("pluginName"));
+            }
             for (Object e : o.entrySet()) {
                 Map.Entry<?, ?> entry = (Map.Entry<?, ?>) e;
-                collect(entry.getValue(), describeChild(description, String.valueOf(entry.getKey()), entry.getValue(), o == root), root, target, res);
+                String key = String.valueOf(entry.getKey());
+                String childDescription = describeChild(description, key, entry.getValue(), o == root);
+                if (("params".equals(key) || "addParams".equals(key)) && entry.getValue() instanceof JSONArray) { // parameters of a plugin: [{name: value}, ...]
+                    for (Object pe : (JSONArray) entry.getValue()) {
+                        if (pe instanceof JSONObject && ((JSONObject) pe).size() == 1) {
+                            Map.Entry<?, ?> param = (Map.Entry<?, ?>) ((JSONObject) pe).entrySet().iterator().next();
+                            List<String> pp = new ArrayList<>(p);
+                            pp.add(String.valueOf(param.getKey()));
+                            collect(param.getValue(), childDescription, pp, root, target, datasetDir, res);
+                        } else collect(pe, childDescription, p, root, target, datasetDir, res);
+                    }
+                } else collect(entry.getValue(), childDescription, p, root, target, datasetDir, res);
             }
         } else if (json instanceof JSONArray) {
             for (Object v : (JSONArray) json) {
@@ -218,7 +291,7 @@ public class LinkCheck {
                     if ("Processing pipeline".equals(description)) d = "Processing pipeline of " + ((JSONObject) v).get("name");
                     else if ("Pre-processing of positions".equals(description)) d = "Pre-processing of position " + ((JSONObject) v).get("name");
                 }
-                collect(v, d, root, target, res);
+                collect(v, d, path, root, target, datasetDir, res);
             }
         }
     }
@@ -245,15 +318,76 @@ public class LinkCheck {
     }
 
     static void add(JSONObject block, Object link, KIND kind, String description, GistRepository target, Map<String, Link> res) {
-        if (!(link instanceof String) || !((String) link).contains("/") || target.idFromURL((String) link) != null) return;
-        GistRepository r = GistRepository.fromURL((String) link, null);
-        if (r == null || isReachable(r, target)) return;
-        String itemId = r.idFromURL((String) link);
+        if (!(link instanceof String) || !((String) link).contains("/")) return;
+        String abs = (String) link;
+        if (LocalLinks.isRelative(abs) && target instanceof LocalRepository && GistRepository.TYPE.LOCAL.equals(target.getType())) abs = LocalLinks.resolve(abs, ((LocalRepository) target).getFolder().toPath()); // stored relative to the folder of the target library
+        if (target.idFromURL(abs) != null) return;
+        GistRepository r = GistRepository.fromURL(abs, null);
+        if (r == null) return;
+        boolean modelOfOtherRepository = KIND.DL_MODEL.equals(kind) && GistRepository.TYPE.LOCAL.equals(target.getType()); // local library: models of other local libraries are copied, models of remote repositories can be copied
+        if (!modelOfOtherRepository && isReachable(r, target)) return;
+        String itemId = r.idFromURL(abs);
         if (itemId == null) return;
-        Link l = res.computeIfAbsent(kind + ":" + link, u -> new Link(kind, (String) link, r, itemId));
+        String url = abs;
+        Link l = res.computeIfAbsent(kind + ":" + url, u -> new Link(kind, url, r, itemId));
+        addBlock(l, block, kind, description);
+    }
+
+    static void addBlock(Link l, JSONObject block, KIND kind, String description) {
         l.blocks.add(block);
         String d = KIND.DL_MODEL.equals(kind) ? description + " (DL model)" : description;
         if (!l.descriptions.contains(d)) l.descriptions.add(d);
+    }
+
+    /**
+     * DL model parameter without link: its model file, if it exists in the dataset
+     */
+    static void addLocalModel(JSONObject block, java.nio.file.Path datasetDir, String description, Map<String, Link> res) {
+        if (datasetDir == null) return;
+        Object f = block.get("file");
+        String path = f instanceof String ? (String) f : (f instanceof JSONArray && !((JSONArray) f).isEmpty() && ((JSONArray) f).get(0) instanceof String ? (String) ((JSONArray) f).get(0) : null);
+        if (path == null || path.isEmpty()) return;
+        java.io.File file = new java.io.File(bacmman.utils.FileIO.fromPortablePath(path));
+        if (!file.isAbsolute()) file = datasetDir.resolve(file.toPath()).toFile();
+        try {
+            file = file.getCanonicalFile();
+        } catch (IOException e) {
+            file = file.getAbsoluteFile();
+        }
+        if (!file.exists()) return;
+        java.io.File mf = file;
+        Link l = res.computeIfAbsent("file:" + mf.getAbsolutePath(), u -> new Link(mf));
+        addBlock(l, block, KIND.DL_MODEL, description);
+    }
+
+    /**
+     * Checks, without request to a remote repository, whether the model file of a DL model of {@param target} is the linked model file: same link, copy made by a previous synchronization, or same content (checksums of the master files) when both are in local repositories
+     * @param targetModelLink link to the model file of a DL model of {@param target}: bare id of an item of {@param target} (GitHub: bare GitHub id), or url
+     */
+    public static boolean sameModelFile(Link l, GistRepository target, String targetModelLink) {
+        if (!KIND.DL_MODEL.equals(l.kind) || l.localFile != null || targetModelLink == null || targetModelLink.isEmpty()) return false;
+        boolean github = GistRepository.TYPE.GITHUB.equals(target.getType());
+        String abs = targetModelLink.contains("/") || github ? targetModelLink : target.toURL(targetModelLink);
+        if (GistConfiguration.sameLink(abs, l.url)) return true;
+        String targetId = abs.contains("/") ? target.idFromURL(abs) : abs;
+        if (targetId == null) return false; // model file stored in another repository
+        if (targetId.equals(l.previousCopyId)) return true;
+        if (!(l.repository instanceof LocalRepository) || !GistRepository.TYPE.LOCAL.equals(l.repository.getType()) || !(target instanceof LocalRepository) || !GistRepository.TYPE.LOCAL.equals(target.getType())) return false;
+        if (l.contentSignature == null) {
+            String sig = contentSignature(l.repository, l.itemId);
+            l.contentSignature = sig == null ? "" : sig;
+        }
+        if (l.contentSignature.isEmpty()) return false;
+        return l.contentSignature.equals(contentSignature(target, targetId));
+    }
+
+    static String contentSignature(GistRepository repository, String id) {
+        try {
+            return new LargeFileGist(repository, id).getContentSignature();
+        } catch (IOException | RuntimeException e) {
+            logger.debug("could not read model file {} of {}", id, repository, e);
+            return null;
+        }
     }
 
     static String describeRoot(GistConfiguration.TYPE type) {
@@ -293,7 +427,10 @@ public class LinkCheck {
      * @return id of the copy in {@param target}
      */
     public static String copy(Link link, GistRepository target, ProgressDisplay pcb) throws IOException {
-        if (KIND.DL_MODEL.equals(link.kind)) return copyModel(link, target, pcb);
+        if (KIND.DL_MODEL.equals(link.kind)) {
+            if (link.localFile != null) throw new IOException("The model file " + link.localFile + " must be stored with the DL model library");
+            return copyModel(link, target, pcb);
+        }
         RepositorySync.Result r = new RepositorySync(link.repository, target)
                 .setFilter(RepositorySync.CONFIGURATIONS)
                 .setSelection(Collections.singletonList(link.itemId))

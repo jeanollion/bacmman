@@ -119,6 +119,8 @@ public class Processor {
     
     public static void preProcessImages(Position position, ObjectDAO dao, boolean deleteObjects, double memoryLimit, ProgressCallback pcb) throws IOException {
         if (!dao.getPositionName().equals(position.getName())) throw new IllegalArgumentException("field name should be equal");
+        // local copy whose pre-processed images are read from the original: from now on, images of this position are stored in the local copy
+        if (bacmman.core.localcopy.LocalCopies.setPreProcessedLocally(position.getExperiment().getPath(), position.getName())) position.freeMemoryImages(true, true);
         InputImagesImpl images = position.getInputImages();
         images.setMemoryProportionLimit(memoryLimit);
         try {
@@ -423,6 +425,7 @@ public class Processor {
             int[] count = new int[2];
             long t0 = System.currentTimeMillis();
             ThreadRunner.executeAndThrowErrors(allParentTracks.values().stream(), pt -> { // sequential: a single parent track is processed at a time
+                Core.checkStop(); // stopped: objects are not stored (Core.StopException is not caught)
                 if (pcb !=null) pcb.setSubTaskMessage(total>1 ? "Parent track "+(count[0]+1)+"/"+total : "Frames: "+pt.size());
                 ProgressContext.run(pcb, () -> execute(xp.getStructure(structureIdx).getProcessingScheme(), structureIdx, pt, trackOnly, deleteChildren, dao));
                 if (pcb !=null) pcb.incrementSubTask();
@@ -740,6 +743,8 @@ public class Processor {
                     ThreadRunner.executeAndThrowErrors(callObjectStream.filter(o->measurementMissing.test(o, m)), o->m.performMeasurement(o));
                 } catch(MultipleException me) {
                     globE.addExceptions(me.getExceptions());
+                } catch (Core.StopException se) { // stopped: measurements are not stored
+                    throw se;
                 } catch (Throwable t) {
                     globE.addExceptions(new Pair<>(dao.getPositionName()+"/objectClassIdx:"+e.getKey()+"/measurement"+m.getClass().getSimpleName(), t));
                 } finally {
@@ -760,6 +765,7 @@ public class Processor {
         }
         logger.debug("measurements on field: {}: computation time: {}, #modified objects: {}", dao.getPositionName(), t1-t0, allModifiedObjects.size());
         if (pcb!=null) pcb.setSubTaskMessage("Storing measurements");
+        Core.checkStop(); // stopped: measurements are not stored
         dao.upsertMeasurements(allModifiedObjects);
         if (pcb!=null) pcb.incrementProgress();
         if (!globE.isEmpty()) throw globE;

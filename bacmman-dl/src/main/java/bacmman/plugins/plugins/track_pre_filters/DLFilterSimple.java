@@ -146,8 +146,7 @@ public class DLFilterSimple implements TrackPreFilter, Transformation, Transform
 
             @Override
             public void set(int frame, Image img) throws IOException {
-                DiskBackedImage sdbi = preProcessedImagesManager.createDiskBackedImage(img, false);
-                preProcessedImagesManager.storeDiskBackedImage(sdbi);
+                DiskBackedImage sdbi = preProcessedImagesManager.createDiskBackedImage(img, false, false); // kept in memory: written to disk only when memory is needed
                 preProcessedImages.put(frame-minFrame, sdbi);
             }
         };

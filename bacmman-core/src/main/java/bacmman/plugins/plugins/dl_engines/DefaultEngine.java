@@ -54,6 +54,13 @@ public class DefaultEngine implements DLEngine {
     }
 
     @Override
+    public InstallationIssue checkInstallation() {
+        DLEngine e = engine;
+        if (e == null) e = DLEngineProvider.getDefaultEngine(ParameterUtils.getExperiment(this.modelFile), Arrays.asList(this.parameters));
+        return e == null ? null : e.checkInstallation();
+    }
+
+    @Override
     public int getNumOutputArrays() {
         return engine.getNumOutputArrays();
     }

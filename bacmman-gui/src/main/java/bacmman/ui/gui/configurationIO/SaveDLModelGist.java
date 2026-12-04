@@ -108,7 +108,7 @@ public class SaveDLModelGist {
 
     public void promptDeleteExisting(GistRepository repo) {
         if (!url.getText().isEmpty()) {
-            if (Utils.promptBoolean("A model file is already linked to this configuration, remove it from server ?", dia)) {
+            if (Utils.promptBoolean("A model file is already linked to this configuration, delete it" + (isLocal() ? "" : " from the server") + " ?", dia)) {
                 deleteFile(repo);
             }
         }
@@ -262,7 +262,7 @@ public class SaveDLModelGist {
                 }
             });
             Consumer<UserAuth> uploadFile = a -> {
-                File file = FileChooser.chooseFile("Select Model Folder/File to upload", defaultDirectory, FileChooser.FileChooserOption.FILE_OR_DIRECTORY, parent);
+                File file = FileChooser.chooseFile("Select Model Folder/File to " + (isLocal() ? "copy" : "upload"), defaultDirectory, FileChooser.FileChooserOption.FILE_OR_DIRECTORY, parent);
                 if (file != null) {
                     uploadFile(file, a, true);
                 }
@@ -299,7 +299,7 @@ public class SaveDLModelGist {
         private boolean allowCloseCheckUploading() {
             if (uploader != null && uploader.value != null) {
                 String currentURL = url.getText();
-                boolean cancel = Utils.promptBoolean("Uploading in process... Click Yes to cancel it", this);
+                boolean cancel = Utils.promptBoolean((isLocal() ? "Copy" : "Upload") + " in progress... Click Yes to cancel it", this);
                 if (cancel) {
                     if (uploader != null) { // if process finishes before answer -> uploader is set to null
                         String id = uploader.key;
@@ -336,7 +336,19 @@ public class SaveDLModelGist {
     public SaveDLModelGist setRepository(GistRepository repository) {
         this.repository = repository;
         if (repository != null && repository.isWritable()) uploadButton.setEnabled(true);
+        boolean local = isLocal();
+        uploadButton.setText(local ? "Copy From Disk" : "Upload From Disk");
+        uploadButton.setToolTipText(local ? "Copy the selected file to the folder where model files are stored (model file account if set, repository of the library otherwise). If the selected file is a directory it will be zipped first." : "Upload the selected file to the repository where model files are stored (model file account if set, repository of the library otherwise).  If the selected file is a directory it will be zipped first.");
+        deleteFromServer.setText(local ? "Delete Model File" : "Delete From Server");
         return this;
+    }
+
+    /**
+     * @return whether model files are stored in a folder of this computer (local repository): they are copied, not uploaded
+     */
+    boolean isLocal() {
+        GistRepository r = uploaderRepository != null ? uploaderRepository : repository;
+        return r != null && GistRepository.TYPE.LOCAL.equals(r.getType());
     }
 
     public SaveDLModelGist setAuthAndDefaultDirectory(UserAuth auth, String defaultDir, ProgressDisplay pcb) {
