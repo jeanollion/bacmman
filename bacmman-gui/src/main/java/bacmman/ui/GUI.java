@@ -2387,6 +2387,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     /**
      * @return the DL model library of the main window if it is open, null otherwise
      */
+    /**
+     * @return the configuration library if it is displayed, null otherwise
+     */
+    public ConfigurationLibrary getConfigurationLibraryIfOpen() {
+        return configurationLibrary != null && configurationLibrary.isDisplayed() ? configurationLibrary : null;
+    }
+
     public DLModelsLibrary getDLModelLibraryIfOpen() {
         return dlModelLibrary;
     }

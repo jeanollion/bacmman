@@ -714,9 +714,7 @@ public class ConfigurationTreeGenerator {
      * Removes the link of a block to a configuration of a library: the content is kept
      */
     public static void removeLink(ConfigIDAware block) {
-        block.setConfigID(null);
-        block.setConfigItemIdx(-1);
-        if (block.getAutoUpdate() != null) block.getAutoUpdate().setSelected(false);
+        ConfigIDAware.removeLink(block);
     }
 
     /**
@@ -748,6 +746,24 @@ public class ConfigurationTreeGenerator {
             }
         });
         addToMenu("Configuration:", link, linkMenu);
+        // link to the configuration displayed in the configuration library (blocks of the current dataset)
+        ConfigurationLibrary lib = GUI.hasInstance() ? GUI.getInstance().getConfigurationLibraryIfOpen() : null;
+        MasterDAO db = GUI.getDBConnection();
+        boolean datasetBlock = db != null && db.getExperiment() != null && ParameterUtils.getExperiment((Parameter) block) == db.getExperiment();
+        if (lib != null && datasetBlock) {
+            bacmman.utils.Pair<String, Integer> displayed = lib.getDisplayedLink(block.getType());
+            JMenuItem linkDisplayed = new JMenuItem("Link to the library configuration displayed" + (displayed != null && lib.getDisplayedName() != null ? " (" + lib.getDisplayedName() + ")" : ""));
+            linkDisplayed.setToolTipText(formatHint("Links this block to the configuration displayed on the right of the configuration library (its content is not modified, auto-update is not changed)", true));
+            linkDisplayed.setEnabled(displayed != null);
+            linkDisplayed.addActionListener(ae -> {
+                block.setConfigID(displayed.key);
+                block.setConfigItemIdx(displayed.value);
+                link.setText(displayed.key);
+                treeModel.resetLinkedBlocks((Parameter) block);
+                treeModel.nodeChanged((Parameter) block);
+            });
+            linkMenu.add(linkDisplayed);
+        }
         if (GistConfiguration.TYPE.PROCESSING.equals(block.getType())) {
             JSpinner itemIdx = new JSpinner(new SpinnerNumberModel(Math.max(-1, block.getConfigItemIdx()), -1, 1000, 1));
             itemIdx.addChangeListener(e -> {

@@ -240,9 +240,35 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
      * @param externalLinks true if xp is outside of the repository (e.g. a dataset): links to the repository are stored as urls for repositories other than GitHub. false if xp belongs to the repository (auto-update of library configurations)
      */
     public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks) {
+        copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, externalLinks, LINK_MODE.UPDATE);
+    }
+
+    /**
+     * How a block copied from a configuration of a library is linked to it.
+     * NONE: not linked (the blocks it contains are not linked either). LINK: linked, without auto update. LINK_AUTO_UPDATE: linked with auto update. UPDATE: linked, the block keeps its auto update setting (update of a block from the configuration it is linked to)
+     */
+    public enum LINK_MODE {NONE, LINK, LINK_AUTO_UPDATE, UPDATE}
+
+    /**
+     * @param mode see {@link LINK_MODE}
+     */
+    public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks, LINK_MODE mode) {
         String link = externalLinks ? externalLink(repository, remoteID) : remoteID;
+        Map<ConfigIDAware, Boolean> autoUpdate = new IdentityHashMap<>(); // UPDATE: auto update of the blocks before the copy
+        java.util.function.Consumer<ConfigIDAware> saveAutoUpdate = b -> {
+            if (b.getAutoUpdate() != null) autoUpdate.put(b, b.getAutoUpdate().getSelected());
+        };
         java.util.function.Consumer<ConfigIDAware> setLink = b -> {
-            if (b.getConfigID() != null && sameLink(b.getConfigID(), remoteID)) b.setConfigID(link);
+            if (LINK_MODE.NONE.equals(mode)) {
+                ConfigIDAware.removeLinks((Parameter) b, true);
+                return;
+            }
+            b.setConfigID(link);
+            if (b.getAutoUpdate() == null) return;
+            if (LINK_MODE.UPDATE.equals(mode)) {
+                Boolean au = autoUpdate.get(b);
+                if (au != null) b.getAutoUpdate().setSelected(au);
+            } else b.getAutoUpdate().setSelected(LINK_MODE.LINK_AUTO_UPDATE.equals(mode));
         };
         switch (configBlockType) {
             case WHOLE: {
@@ -255,7 +281,8 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 xp.initFromJSONEntry(content);
                 xp.setOutputDirectory(outputPath);
                 xp.setOutputImageDirectory(outputImagePath);
-                xp.setConfigID(link);
+                if (LINK_MODE.NONE.equals(mode)) ConfigIDAware.removeLinks(xp, true);
+                else xp.setConfigID(link);
                 boolean differ = xp.getPositions().stream().anyMatch(p -> !p.getPreProcessingChain().sameContent(xp.getPreProcessingTemplate()));
                 if (differ && (ui==null || Utils.promptBoolean("Also copy pre-processing template to all positions ?", ui))) {
                     xp.getPositions().forEach(p -> p.getPreProcessingChain().setContentFrom(xp.getPreProcessingTemplate()));
@@ -267,22 +294,26 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 Experiment remoteXP = getExperiment(content, configBlockType, remoteID, repository, false);
                 int pIdx = localItemIdx - 1;
                 if (pIdx < 0) { // template is selected
+                    saveAutoUpdate.accept(xp.getPreProcessingTemplate());
                     xp.getPreProcessingTemplate().setContentFrom(remoteXP.getPreProcessingTemplate());
                     setLink.accept(xp.getPreProcessingTemplate());
                     boolean differ = xp.getPositions().stream().anyMatch(p -> !p.getPreProcessingChain().sameContent(remoteXP.getPreProcessingTemplate()));
                     if (differ && (ui==null || Utils.promptBoolean("Also copy pre-processing to all positions ?", ui))) {
                         xp.getPositions().forEach(p -> {
+                            saveAutoUpdate.accept(p.getPreProcessingChain());
                             p.getPreProcessingChain().setContentFrom(remoteXP.getPreProcessingTemplate());
                             setLink.accept(p.getPreProcessingChain());
                         });
                     }
                 } else { // one position is selected
+                    saveAutoUpdate.accept(xp.getPosition(pIdx).getPreProcessingChain());
                     xp.getPosition(pIdx).getPreProcessingChain().setContentFrom(remoteXP.getPreProcessingTemplate());
                     setLink.accept(xp.getPosition(pIdx).getPreProcessingChain());
                 }
                 break;
             }
             case MEASUREMENTS: {
+                saveAutoUpdate.accept(xp.getMeasurements());
                 xp.getMeasurements().initFromJSONEntry(remote.toJSONEntry());
                 setLink.accept(xp.getMeasurements());
                 break;
@@ -290,9 +321,10 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
             case PROCESSING: {
                 JSONObject content = (JSONObject) remote.toJSONEntry();
                 Experiment remoteXP = getExperiment(content, configBlockType, remoteID, repository, false);
+                saveAutoUpdate.accept(xp.getStructure(localItemIdx).getProcessingPipelineParameter());
                 xp.getStructure(localItemIdx).getProcessingPipelineParameter().setContentFrom(remoteXP.getStructure(0).getProcessingPipelineParameter());
-                xp.getStructure(localItemIdx).getProcessingPipelineParameter().setConfigItemIdx(remoteIdx);
                 setLink.accept(xp.getStructure(localItemIdx).getProcessingPipelineParameter());
+                if (!LINK_MODE.NONE.equals(mode)) xp.getStructure(localItemIdx).getProcessingPipelineParameter().setConfigItemIdx(remoteIdx);
                 break;
             }
         }

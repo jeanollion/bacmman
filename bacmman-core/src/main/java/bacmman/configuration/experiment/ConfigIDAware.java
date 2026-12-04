@@ -44,9 +44,31 @@ public interface ConfigIDAware<P extends Parameter<P>> extends Parameter<P>, JSO
         return bacmman.github.gist.LocalLinks.isAbsolute(link) ? bacmman.github.gist.LocalLinks.relativize(link, getLinkRefPath(p)) : link;
     }
 
+    /**
+     * Removes the link of a block to a configuration of a library: its content is kept
+     */
+    static void removeLink(ConfigIDAware block) {
+        block.setConfigID(null);
+        block.setConfigItemIdx(-1);
+        if (block.getAutoUpdate() != null) block.getAutoUpdate().setSelected(false);
+    }
+
+    /**
+     * Removes the links of the blocks contained in {@param p} (copy without link)
+     * @param includeRoot whether the link of {@param p} itself is removed
+     */
+    static void removeLinks(Parameter p, boolean includeRoot) {
+        if (p == null) return;
+        if (includeRoot && p instanceof ConfigIDAware && ((ConfigIDAware) p).getConfigID() != null) removeLink((ConfigIDAware) p);
+        for (int i = 0; i < p.getChildCount(); ++i) {
+            Object c = p.getChildAt(i);
+            if (c instanceof Parameter) removeLinks((Parameter) c, true);
+        }
+    }
+
     static BooleanParameter getAutoUpdateParameter() {
-        return new BooleanParameter("Auto Update Config", true)
-                .setHint("If true, this configuration block will be automatically updated each time it is downloaded from configuration library");
+        return new BooleanParameter("Auto Update Config", false) // enabled manually: a linked block keeps its content unless the user chooses to follow the linked configuration
+                .setHint("If true, this configuration block will be automatically updated each time it is downloaded from configuration library. Disabled by default, and disabled automatically when the block is modified");
     }
 
 }

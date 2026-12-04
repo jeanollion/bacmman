@@ -235,35 +235,12 @@ public class ConfigurationLibrary {
         addThumbnailMenu(setThumbnailA, sideA);
         addThumbnailMenu(setThumbnailButton, sideB);
         // copy actions between left and right sides
-        copyToLocal.addActionListener(e -> {
-            if (remoteConfig == null) return;
-            if (originalMode) {
-                copyBetweenLocalCopyAndOriginal(true);
-                return;
-            }
-            if (repoMode) {
-                copyTree(remoteConfig.getRoot(), sideB.repository(), sideA, "Configuration B copied to A");
-                return;
-            }
-            if (localConfig == null) return;
-            String remoteID = remoteSelector.getSelectedGist().getID();
-            int remoteIdx = remoteSelector.getSelectedGistNode().getObjectClassIdx();
-            GistConfiguration.copyRemoteToLocal(xp, this.localSelectorJCB.getSelectedIndex(), currentMode, remoteConfig.getRoot(), remoteID, remoteIdx, remoteSelector.getSelectedGist().getRepository().withAuth(getAuth()), this.mainPanel);
-            updateCompareParameters();
-            localConfig.getTree().updateUI();
-            remoteConfig.getTree().updateUI();
-            if (configurationChanged != null) configurationChanged.run();
-        });
+        copyToLocal.addActionListener(e -> copyRightToLeft(GistConfiguration.LINK_MODE.NONE));
+        addCopyMenu(copyToLocal, this::copyRightToLeft);
         copyNewToA.addActionListener(e -> duplicate(sideB, sideA.repository(), sideA));
         copyNewToB.addActionListener(e -> duplicate(sideA, sideB.repository(), sideB));
-        copyToRemote.addActionListener(e -> {
-            if (localConfig == null || remoteConfig == null) return;
-            if (originalMode) {
-                copyBetweenLocalCopyAndOriginal(false);
-                return;
-            }
-            copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Dataset configuration copied to the library configuration");
-        });
+        copyToRemote.addActionListener(e -> copyLeftToRight(GistConfiguration.LINK_MODE.NONE));
+        addCopyMenu(copyToRemote, this::copyLeftToRight);
         setWholeConfig();
 
         // tool tips
@@ -605,6 +582,13 @@ public class ConfigurationLibrary {
      * @param sourceRepository repository of the source (null: the current dataset)
      */
     protected void copyTree(ContainerParameter source, GistRepository sourceRepository, Side to, String description) {
+        copyTree(source, sourceRepository, to, description, GistConfiguration.LINK_MODE.NONE);
+    }
+
+    /**
+     * @param linkMode NONE: copy without link (the copied blocks are not linked). LINK / LINK_AUTO_UPDATE: the configuration receiving the copy is linked to the configuration the source is linked to (the displayed configuration of a library), with or without auto update
+     */
+    protected void copyTree(ContainerParameter source, GistRepository sourceRepository, Side to, String description, GistConfiguration.LINK_MODE linkMode) {
         ConfigurationTreeGenerator target = to.config();
         if (source == null || target == null) return;
         ContainerParameter dest = target.getRoot();
@@ -622,11 +606,19 @@ public class ConfigurationLibrary {
         json = JSONValue.parse(JSONValue.toJSONString(json)); // copy
         if (sourceRepository == null) LocalLinks.resolveAll(json, xp == null ? null : xp.getPath()); // dataset: links to local repositories are relative to the dataset folder
         Object destJSON = dest.toJSONEntry();
-        if (json instanceof JSONObject) { // the displayed configuration keeps its own link
-            for (String k : LINK_KEYS) ((JSONObject) json).remove(k);
-            if (destJSON instanceof JSONObject) for (String k : LINK_KEYS)
-                if (((JSONObject) destJSON).containsKey(k)) ((JSONObject) json).put(k, ((JSONObject) destJSON).get(k));
+        boolean link = GistConfiguration.LINK_MODE.LINK.equals(linkMode) || GistConfiguration.LINK_MODE.LINK_AUTO_UPDATE.equals(linkMode);
+        boolean linkedToSource = link && json instanceof JSONObject && ((JSONObject) json).get(ConfigIDAware.key) instanceof String;
+        if (json instanceof JSONObject) {
+            JSONObject root = (JSONObject) json;
+            if (linkedToSource) root.put(ConfigIDAware.autoUpdateKey, String.valueOf(GistConfiguration.LINK_MODE.LINK_AUTO_UPDATE.equals(linkMode))); // linked to the configuration the source is linked to
+            else { // the displayed configuration keeps its own link
+                for (String k : LINK_KEYS) root.remove(k);
+                if (destJSON instanceof JSONObject) for (String k : LINK_KEYS)
+                    if (((JSONObject) destJSON).containsKey(k)) root.put(k, ((JSONObject) destJSON).get(k));
+            }
         }
+        if (!link) removeNestedLinks(json, true); // copy without link: the blocks of the copy are not linked
+        if (link && !linkedToSource && bacmmanLogger != null) bacmmanLogger.setMessage("The copied configuration is not linked to a library configuration: it is copied without link");
         GistConfiguration.convertLinks(json, sourceRepository, to.repository());
         GistRepository targetRepository = to.repository();
         if (json instanceof JSONObject && targetRepository != null && GistRepository.TYPE.LOCAL.equals(targetRepository.getType())) { // DL models used by the configuration: stored in the library now (before Save changes)
@@ -653,6 +645,111 @@ public class ConfigurationLibrary {
         updateCompareParameters();
         checkModified();
         if (bacmmanLogger != null) bacmmanLogger.setMessage(description + ". Click <Save changes> to store it");
+    }
+
+    /**
+     * @param type type of a block of the current dataset
+     * @return link to the library configuration displayed on the right, and index of the object class in it (whole configuration linked by a processing pipeline, -1 otherwise), if a block of type {@param type} can be linked to it, null otherwise
+     */
+    public bacmman.utils.Pair<String, Integer> getDisplayedLink(GistConfiguration.TYPE type) {
+        if (repoMode || originalMode || remoteSelector == null || type == null) return null;
+        GistConfiguration gist = remoteSelector.getSelectedGist();
+        if (gist == null || gist.getType() == null || gist.getRepository() == null) return null;
+        int idx = -1;
+        if (!gist.getType().equals(type)) {
+            if (!GistConfiguration.TYPE.WHOLE.equals(gist.getType()) || GistConfiguration.TYPE.WHOLE.equals(type)) return null;
+            if (GistConfiguration.TYPE.PROCESSING.equals(type)) {
+                idx = remoteSelector.getSelectedGistNode() == null ? -1 : remoteSelector.getSelectedGistNode().getObjectClassIdx();
+                if (idx < 0) return null; // object class of the whole configuration not selected
+            }
+        }
+        return new bacmman.utils.Pair<>(GistConfiguration.externalLink(gist.getRepository(), gist.getID()), idx);
+    }
+
+    /**
+     * @return "folder/name" of the library configuration displayed on the right, or null
+     */
+    public String getDisplayedName() {
+        GistConfiguration gist = remoteSelector == null ? null : remoteSelector.getSelectedGist();
+        return gist == null ? null : gist.folder() + "/" + gist.name();
+    }
+
+    /**
+     * Copies the configuration displayed on the right (library) to the left (dataset, or configuration A)
+     * @param linkMode see {@link GistConfiguration.LINK_MODE}
+     */
+    protected void copyRightToLeft(GistConfiguration.LINK_MODE linkMode) {
+        if (remoteConfig == null) return;
+        if (originalMode) {
+            copyBetweenLocalCopyAndOriginal(true);
+            return;
+        }
+        if (repoMode) {
+            copyTree(remoteConfig.getRoot(), sideB.repository(), sideA, "Configuration B copied to A", linkMode);
+            return;
+        }
+        if (localConfig == null) return;
+        String remoteID = remoteSelector.getSelectedGist().getID();
+        int remoteIdx = remoteSelector.getSelectedGistNode().getObjectClassIdx();
+        GistConfiguration.copyRemoteToLocal(xp, this.localSelectorJCB.getSelectedIndex(), currentMode, remoteConfig.getRoot(), remoteID, remoteIdx, remoteSelector.getSelectedGist().getRepository().withAuth(getAuth()), this.mainPanel, true, linkMode);
+        javax.swing.tree.TreeModel model = localConfig.getTree().getModel();
+        if (model instanceof bacmman.ui.gui.configuration.ConfigurationTreeModel) ((bacmman.ui.gui.configuration.ConfigurationTreeModel) model).resetLinkedBlocks(localConfig.getRoot()); // copied content: not a modification of linked blocks
+        updateCompareParameters();
+        localConfig.getTree().updateUI();
+        remoteConfig.getTree().updateUI();
+        if (configurationChanged != null) configurationChanged.run();
+        if (bacmmanLogger != null) bacmmanLogger.setMessage("Library configuration copied to the dataset" + (GistConfiguration.LINK_MODE.NONE.equals(linkMode) ? "" : GistConfiguration.LINK_MODE.LINK.equals(linkMode) ? ", linked to it" : ", linked to it with auto-update"));
+    }
+
+    /**
+     * Copies the configuration displayed on the left (dataset, or configuration A) to the right (library)
+     * @param linkMode see {@link GistConfiguration.LINK_MODE}
+     */
+    protected void copyLeftToRight(GistConfiguration.LINK_MODE linkMode) {
+        if (localConfig == null || remoteConfig == null) return;
+        if (originalMode) {
+            copyBetweenLocalCopyAndOriginal(false);
+            return;
+        }
+        copyTree(localConfig.getRoot(), repoMode ? sideA.repository() : null, sideB, repoMode ? "Configuration A copied to B" : "Dataset configuration copied to the library configuration", linkMode);
+    }
+
+    /**
+     * Removes the links of the configuration blocks contained in {@param json}
+     * @param root whether {@param json} is the root (its link is not removed)
+     */
+    static void removeNestedLinks(Object json, boolean root) {
+        if (json instanceof JSONObject) {
+            if (!root) for (String k : LINK_KEYS) ((JSONObject) json).remove(k);
+            for (Object v : ((JSONObject) json).values()) removeNestedLinks(v, false);
+        } else if (json instanceof JSONArray) for (Object v : (JSONArray) json) removeNestedLinks(v, false);
+    }
+
+    /**
+     * Right-click menu of a copy button: copy without link (as a click), copy and link, copy and link with auto update
+     */
+    protected void addCopyMenu(JButton button, java.util.function.Consumer<GistConfiguration.LINK_MODE> copy) {
+        button.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mousePressed(java.awt.event.MouseEvent e) {show(e);}
+            @Override public void mouseReleased(java.awt.event.MouseEvent e) {show(e);}
+            void show(java.awt.event.MouseEvent e) {
+                if (!e.isPopupTrigger() || !button.isEnabled() || originalMode) return;
+                JPopupMenu menu = new JPopupMenu();
+                JMenuItem plain = new JMenuItem("Copy");
+                plain.setToolTipText("Copies the content, without link to the library configuration (as a click on the button)");
+                plain.addActionListener(a -> copy.accept(GistConfiguration.LINK_MODE.NONE));
+                JMenuItem linked = new JMenuItem("Copy and link");
+                linked.setToolTipText("The copy is linked to the library configuration: it can be updated from it on request (right-click on the block > Update from configuration library)");
+                linked.addActionListener(a -> copy.accept(GistConfiguration.LINK_MODE.LINK));
+                JMenuItem auto = new JMenuItem("Copy and link with auto-update");
+                auto.setToolTipText("The copy is linked to the library configuration and replaced by it each time the configuration is loaded");
+                auto.addActionListener(a -> copy.accept(GistConfiguration.LINK_MODE.LINK_AUTO_UPDATE));
+                menu.add(plain);
+                menu.add(linked);
+                menu.add(auto);
+                menu.show(button, e.getX(), e.getY());
+            }
+        });
     }
 
     /**
@@ -848,8 +945,9 @@ public class ConfigurationLibrary {
         copyNewToB.setToolTipText(formatHint("Creates a new configuration in repository B, copy of configuration A (including unsaved modifications). The folder selected in repository B, if any, is proposed as folder of the new configuration", true));
         String left = repoMode ? "configuration A (left)" : "the configuration of the current dataset (left)";
         String right = repoMode ? "configuration B (right)" : "the library configuration (right)";
-        copyToLocal.setToolTipText(formatHint(repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed library configuration to the current dataset", true));
-        copyToRemote.setToolTipText(formatHint("Replaces " + right + " by " + left + (repoMode ? "" : ", except positions and notes") + ".<br/>The copy is only made in the tree: click <em>Save changes" + (repoMode ? " (B)" : "") + "</em> to store it", true));
+        String linkHint = "<br/>The copy is not linked to the configuration it comes from. <b>Right-click</b>: copy and link (with or without auto-update)";
+        copyToLocal.setToolTipText(formatHint((repoMode ? "Replaces configuration A (left) by configuration B (right).<br/>The copy is only made in the tree of A: click <em>Save changes (A)</em> to store it" : "Copies the displayed library configuration to the current dataset") + linkHint, true));
+        copyToRemote.setToolTipText(formatHint("Replaces " + right + " by " + left + (repoMode ? "" : ", except positions and notes") + ".<br/>The copy is only made in the tree: click <em>Save changes" + (repoMode ? " (B)" : "") + "</em> to store it" + linkHint, true));
         saveToRemote.setToolTipText(formatHint("Saves the configuration of the current dataset as a new configuration of the repository.<br />A password must be provided to perform this action", true));
         for (Side side : new Side[]{sideA, sideB}) {
             String repo = side.a ? "repository A" : (repoMode ? "repository B" : "the repository");
@@ -1236,13 +1334,13 @@ public class ConfigurationLibrary {
     }
 
     /**
-     * Collects the links of a configuration (configuration ids or urls)
+     * Collects the links of the blocks of a configuration that are updated automatically (auto update): the linked configurations of the other blocks are read only on request (no query)
      */
     protected static void collectLinks(Object json, Set<String> res) {
         if (json instanceof JSONObject) {
             JSONObject o = (JSONObject) json;
             Object id = o.get(ConfigIDAware.key);
-            if (id instanceof String) res.add((String) id);
+            if (id instanceof String && "true".equals(String.valueOf(o.get(ConfigIDAware.autoUpdateKey)))) res.add((String) id); // stored as "true" (choice parameter)
             for (Object v : o.values()) collectLinks(v, res);
         } else if (json instanceof JSONArray) {
             for (Object v : (JSONArray) json) collectLinks(v, res);
@@ -1616,6 +1714,13 @@ public class ConfigurationLibrary {
 
     public void toFront() {
         dia.toFront();
+    }
+
+    /**
+     * @return whether the window of the library is displayed
+     */
+    public boolean isDisplayed() {
+        return dia != null && dia.isDisplayable() && dia.isVisible();
     }
 
     public void setDB(MasterDAO db) {

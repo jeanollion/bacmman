@@ -146,7 +146,8 @@ public class TransformationPluginParameter<T extends Transformation> extends Plu
     
     public int getInputChannel() {
         if (inputChannel!=null) return inputChannel.getSelectedIndex();
-        else if (Transformation.Filter.class.isAssignableFrom(getSelectedPluginClass())) return outputChannel.getSelectedIndex();
+        Class<?> pluginClass = getSelectedPluginClass(); // null if no plugin is selected or the plugin is not installed
+        if (pluginClass != null && Transformation.Filter.class.isAssignableFrom(pluginClass) && outputChannel != null) return outputChannel.getSelectedIndex();
         return -1;
     }
     

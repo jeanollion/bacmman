@@ -157,6 +157,7 @@ public class ConfigurationDrop {
                 try {
                     item.setContentFrom(s);
                     item.setName(s.getName());
+                    ConfigIDAware.removeLinks(item, true); // plain copy: not linked (link from the block menu if needed)
                     convertLinks(item, sourceRepository, targetRepository);
                 } catch (RuntimeException e) {
                     logger.error("Could not copy {} into {}", s, list, e);
@@ -181,6 +182,7 @@ public class ConfigurationDrop {
             }
             try {
                 target.setContentFrom(plan.sources.get(0));
+                ConfigIDAware.removeLinks(target, false); // plain copy: the blocks it contains are not linked
                 convertLinks(target, sourceRepository, targetRepository);
                 if (target instanceof ConfigIDAware) {
                     ConfigIDAware cia = (ConfigIDAware) target;
