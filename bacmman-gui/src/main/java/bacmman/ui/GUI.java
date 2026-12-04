@@ -1932,7 +1932,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             setObjectClassJCB(interactiveStructure, true);
         });
         timed("populate test object classes", this::populateTestObjectClassJCB);
-        if (configurationLibrary!=null) configurationLibrary.setDB(db);
+        if (configurationLibrary!=null) configurationLibrary.setDB(db, openLocalCopy);
         logger.debug("open dataset: total {}ms", System.currentTimeMillis() - tOpen);
         if (openLocalCopy!=null) { // output folders of a local copy are those of the local copy: they are synchronized with the output folders of the original
             String reason = "output folders of a local copy cannot be modified (modify them in the original, after Return to Original)";
@@ -2028,6 +2028,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     public void closeDataset(boolean silently) {
         if (!silently) promptSaveUnsavedChanges();
+        if (!silently && configurationLibrary!=null) configurationLibrary.promptSaveOriginal(); // configuration of the original of the local copy (before it is sent)
         LocalCopies.LocalCopy toSend = null;
         if (!silently && openLocalCopy!=null) toSend = promptSendUnsentChanges(openLocalCopy);
         openLocalCopy = null;
@@ -2337,7 +2338,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 updateTestConfigurationTree();
                 updateConfigurationTree();
             };
-            configurationLibrary = new ConfigurationLibrary(db, Core.getCore().getGithubGateway(), onClose, onConfigurationChanged, this);
+            configurationLibrary = new ConfigurationLibrary(db, openLocalCopy, Core.getCore().getGithubGateway(), onClose, onConfigurationChanged, this);
         }
         /*if (configurationLibrary!=null) configurationLibrary.toFront();
         else {

@@ -666,6 +666,59 @@ public class LocalCopies {
         return norm(workingDirectory).resolve(hash).resolve(o.getFileName().toString());
     }
 
+    // ------------------------------------------------------------------ configuration of the original
+
+    /**
+     * Configuration of the original of a local copy, with the paths of the local copy (see {@link #readOriginalConfiguration(LocalCopy)})
+     */
+    public static class OriginalConfiguration {
+        public final LocalCopy copy;
+        public final JSONObject stored; // as stored in the original
+        public final JSONObject relocated; // with the paths of the local copy
+        OriginalConfiguration(LocalCopy copy, JSONObject stored, JSONObject relocated) {
+            this.copy = copy;
+            this.stored = stored;
+            this.relocated = relocated;
+        }
+        /**
+         * @return the configuration of the original with the paths of the local copy, located in the local copy so that paths are resolved in the local copy
+         */
+        public Experiment getExperiment() {
+            return ConfigRelocation.load(relocated, copy.local);
+        }
+    }
+
+    /**
+     * Reads the configuration of the original of {@param copy}, with paths re-written as in the local copy (as an update of the local copy would write it), so that it can be compared with the configuration of the local copy and that parts of it can be copied to it
+     */
+    public static OriginalConfiguration readOriginalConfiguration(LocalCopy copy) throws IOException {
+        if (!copy.isOriginalAvailable()) throw new IOException("The original is not available: " + copy.original);
+        Path f = ConfigRelocation.getConfigFile(copy.original);
+        if (f == null) throw new IOException("No configuration found in the original: " + copy.original);
+        JSONObject stored = ConfigRelocation.readConfig(f);
+        List<Root> roots = computeRoots(copy, ConfigRelocation.load(stored, copy.original));
+        return new OriginalConfiguration(copy, stored, relocateToLocal(copy, stored, roots));
+    }
+
+    /**
+     * Writes a configuration with the paths of the local copy (e.g. obtained from {@link #readOriginalConfiguration(LocalCopy)} and modified) to the original of {@param copy}. Paths are re-written for the original, as when the local copy is sent.
+     * The configuration of the original is locked while it is written. It is then modified at the original since the last synchronization: it will be synchronized (or be a conflict if the configuration of the local copy was also modified)
+     * @param read configuration of the original that was read (see {@link OriginalConfiguration#stored}): if the original was modified since, nothing is written and an IOException is thrown. null: not checked
+     * @throws LockedException if the configuration of the original is in use
+     */
+    public static synchronized void writeOriginalConfiguration(LocalCopy copy, JSONObject relocated, JSONObject read, ProgressDisplay pd) throws IOException {
+        if (!copy.isOriginalAvailable()) throw new IOException("The original is not available: " + copy.original);
+        try (DatasetLocks locks = new DatasetLocks()) {
+            locks.lockConfiguration(copy.original, "original");
+            Path f = ConfigRelocation.getConfigFile(copy.original);
+            if (f == null) throw new IOException("No configuration found in the original: " + copy.original);
+            JSONObject current = ConfigRelocation.readConfig(f);
+            if (read != null && !read.equals(current)) throw new IOException("The configuration of the original was modified since it was read: reload it");
+            List<Root> roots = computeRoots(copy, ConfigRelocation.load(current, copy.original));
+            ConfigRelocation.writeConfig(f, relocateToOriginal(copy, relocated, current, roots, pd, null));
+        }
+    }
+
     // ------------------------------------------------------------------ change of local working directory
 
     /**

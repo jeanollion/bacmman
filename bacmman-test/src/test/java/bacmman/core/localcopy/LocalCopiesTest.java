@@ -193,6 +193,59 @@ public class LocalCopiesTest {
     }
 
     @Test
+    public void configurationOfTheOriginal() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
+        // read with the paths of the local copy: same as the configuration of the local copy
+        LocalCopies.OriginalConfiguration oc = LocalCopies.readOriginalConfiguration(copy);
+        assertEquals(ConfigRelocation.readConfig(original.resolve("config.json")), oc.stored);
+        assertEquals(ConfigRelocation.readConfig(copy.local.resolve("config.json")), org.json.simple.JSONValue.parse(oc.relocated.toJSONString())); // number types may differ before serialization
+        Experiment oxp = oc.getExperiment();
+        assertEquals(copy.local.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(oxp, false).toString());
+        assertEquals(raw.resolve("img.tif").toString(), inputPath(oxp));
+        // modified (e.g. in the configuration library) then written: paths of the original
+        oxp.setNote("modified in the original from the local copy");
+        String localConfig = read(copy.local.resolve("config.json"));
+        LocalCopies.writeOriginalConfiguration(copy, oxp.toJSONEntry(), oc.stored, null);
+        Experiment written = loadConfig(original);
+        assertEquals("modified in the original from the local copy", written.getNote());
+        assertEquals(original.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(written, false).toString());
+        assertEquals(raw.resolve("img.tif").toString(), inputPath(written));
+        assertEquals(flat.toString(), flatField(written));
+        JSONObject stored = ConfigRelocation.readConfig(original.resolve("config.json"));
+        assertFalse("no path of the local copy in the original: " + stored.toJSONString(), stored.toJSONString().replace("\\/", "/").contains(workingDir.toString()));
+        assertEquals("the local copy is not modified", localConfig, read(copy.local.resolve("config.json")));
+        assertFalse("lock released", Files.exists(original.resolve("config.json.lock")));
+        // modified at the original since it was read: not written
+        oxp.setNote("second modification");
+        try {
+            LocalCopies.writeOriginalConfiguration(copy, oxp.toJSONEntry(), oc.stored, null);
+            fail("modified since it was read");
+        } catch (IOException e) {
+            assertFalse(e instanceof LocalCopies.LockedException);
+        }
+        assertEquals("modified in the original from the local copy", loadConfig(original).getNote());
+        // original in use: not written
+        LocalCopies.OriginalConfiguration oc2 = LocalCopies.readOriginalConfiguration(copy);
+        bacmman.utils.LockFile lock = bacmman.utils.LockFile.tryAcquire(original.resolve("config.json.lock"));
+        assertNotNull(lock);
+        try {
+            LocalCopies.writeOriginalConfiguration(copy, oxp.toJSONEntry(), oc2.stored, null);
+            fail("original in use");
+        } catch (LocalCopies.LockedException e) {
+            // expected
+        } finally {
+            lock.release();
+        }
+        assertEquals("modified in the original from the local copy", loadConfig(original).getNote());
+        LocalCopies.writeOriginalConfiguration(copy, oxp.toJSONEntry(), oc2.stored, null);
+        assertEquals("second modification", loadConfig(original).getNote());
+        // next update of the local copy: configuration of the original received
+        LocalCopies.update(copy, false, null, null);
+        assertEquals("second modification", loadConfig(copy.local).getNote());
+        assertEquals(copy.local.resolve("Output").toString(), ConfigRelocation.getOutputDirectory(loadConfig(copy.local), false).toString());
+    }
+
+    @Test
     public void selectedChanges() throws Exception {
         LocalCopy copy = LocalCopies.create(original, new Options(), null, null);
         assertTrue("nothing to send after creation", LocalCopies.getChanges(copy, false).isEmpty());
