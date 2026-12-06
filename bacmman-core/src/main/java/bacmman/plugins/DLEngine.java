@@ -7,6 +7,7 @@ import bacmman.processing.ResizeUtils;
 
 import java.util.Arrays;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 import java.util.stream.IntStream;
 
@@ -129,12 +130,17 @@ public interface DLEngine extends Plugin, PersistentConfiguration {
 
     static void setZAxisValidation(PluginParameter<DLEngine> pp, IntSupplier rankSupplier) {
         pp.addValidationFunctionToChildren(ppp -> {
+            Predicate<Z_AXIS> isValid = zAxis  -> {
+                if (rankSupplier.getAsInt()<0) return true;
+                if (!DLEngine.Z_AXIS.Z.equals(zAxis)) return rankSupplier.getAsInt()<3;
+                else return true;
+            };
             if (ppp instanceof ConditionalParameter && ((ConditionalParameter)ppp).getActionValue() instanceof DLEngine.Z_AXIS) {
                 ConditionalParameter<DLEngine.Z_AXIS> zAxisParam = (ConditionalParameter<DLEngine.Z_AXIS>) ppp;
-                return rankSupplier.getAsInt()<0 || zAxisParam.getActionValue().equals(DLEngine.Z_AXIS.Z) == (rankSupplier.getAsInt()==3);
+                return isValid.test(zAxisParam.getActionValue());
             } else if (ppp instanceof EnumChoiceParameter && ((EnumChoiceParameter<?>) ppp).getSelectedEnum() instanceof DLEngine.Z_AXIS) {
                 EnumChoiceParameter<DLEngine.Z_AXIS> zAxisParam = (EnumChoiceParameter<DLEngine.Z_AXIS>) ppp;
-                return rankSupplier.getAsInt()<0 || zAxisParam.getSelectedEnum().equals(DLEngine.Z_AXIS.Z) == (rankSupplier.getAsInt()==3);
+                return isValid.test(zAxisParam.getSelectedEnum());
             }
             return true;
         });

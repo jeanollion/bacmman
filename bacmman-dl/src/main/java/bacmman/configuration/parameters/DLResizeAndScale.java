@@ -99,11 +99,15 @@ public class DLResizeAndScale extends ConditionalParameterAbstract<DLResizeAndSc
 
     public DLResizeAndScale addRankValidation(IntSupplier rankSupplier) {
         if (rankSupplier != null) {
-            targetShape.addValidationFunction(a -> a.getChildCount() == rankSupplier.getAsInt() || rankSupplier.getAsInt()<0);
-            contraction.addValidationFunction(a -> a.getChildCount() == rankSupplier.getAsInt() || rankSupplier.getAsInt()<0);
-            tileShape.addValidationFunction(a -> a.getChildCount() == rankSupplier.getAsInt() || rankSupplier.getAsInt()<0);
-            minOverlap.addValidationFunction(a -> a.getChildCount() == rankSupplier.getAsInt() || rankSupplier.getAsInt()<0);
-            minPad.addValidationFunction(a -> a.getChildCount() == rankSupplier.getAsInt() || rankSupplier.getAsInt()<0);
+            Predicate<ArrayNumberParameter> isValid = (a) -> {
+                if (rankSupplier.getAsInt()<0) return true;
+                return rankSupplier.getAsInt() >= a.getChildCount();
+            };
+            targetShape.addValidationFunction(isValid);
+            contraction.addValidationFunction(isValid);
+            tileShape.addValidationFunction(isValid);
+            minOverlap.addValidationFunction(isValid);
+            minPad.addValidationFunction(isValid);
         }
         return this;
     }
