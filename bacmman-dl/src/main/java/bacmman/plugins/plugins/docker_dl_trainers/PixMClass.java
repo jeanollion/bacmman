@@ -7,10 +7,11 @@ import bacmman.data_structure.Selection;
 import bacmman.data_structure.SelectionOperations;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.DLModelMetadata;
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.DLEngine;
 import bacmman.plugins.ManualSegmenter;
 import bacmman.plugins.plugins.dl_engines.DockerEngine;
+import bacmman.plugins.plugins.dl_engines.HumanInTheLoopEngine;
 import bacmman.plugins.plugins.segmenters.ProbabilityMapSegmenter;
 import bacmman.hitl.HITLParameters;
 import bacmman.hitl.HumanInTheLoopTrainer;
@@ -27,7 +28,7 @@ import java.util.stream.IntStream;
 
 import static bacmman.configuration.parameters.InputShapesParameter.getInputShapeParameter;
 
-public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecision, DockerDLTrainer.TestPredict, HumanInTheLoopTrainer {
+public class PixMClass implements DLTrainer, DLTrainer.MixedPrecision, DLTrainer.TestPredict, HumanInTheLoopTrainer {
     HITLParameters hitlParameters = new HITLParameters();
     BooleanParameter mixedPrecision = TrainingConfigurationParameter.getMixedPrecisionParameter(true);
     EnumChoiceParameter<TrainingConfigurationParameter.EXPORT_PRECISION> exportPrecision = TrainingConfigurationParameter.getExportPrecisionParameter();
@@ -101,7 +102,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
 
     @Override
     public String minimalScriptVersion() {
-        return "1.1.6";
+        return "1.1.7";
     }
 
     @Override
@@ -162,11 +163,17 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
 
     @Override
     public ManualSegmenter getHITLManualSegmenter(ManualSegmenter current, int margin) {
-        ProbabilityMapSegmenter res = isHITLManualSegmenter(current) ? (ProbabilityMapSegmenter)current : new ProbabilityMapSegmenter().configure(new DockerEngine().setHumanInTheLoop(true).setZAxis(DLEngine.Z_AXIS.BATCH), null, 1, margin); // output channel 1: foreground probability
-        DockerEngine engine = (DockerEngine)res.getEngine();
-        if (DLEngine.Z_AXIS.Z.equals(engine.getZAxis())) { // 2D model: Z planes are processed as a batch
-            engine.setZAxis(DLEngine.Z_AXIS.BATCH);
+        ProbabilityMapSegmenter res = isHITLManualSegmenter(current) ? (ProbabilityMapSegmenter)current : new ProbabilityMapSegmenter().configure(new HumanInTheLoopEngine().setZAxis(DLEngine.Z_AXIS.BATCH), null, 1, margin); // output channel 1: foreground probability
+        DLEngine engine = res.getEngine();
+        if (engine instanceof DockerEngine) { // segmenter of a former session: replaced by the dedicated engine, with the same settings
+            DockerEngine de = (DockerEngine)engine;
+            engine = new HumanInTheLoopEngine().setZAxis(de.getZAxis());
             res.setEngine(engine);
+        }
+        HumanInTheLoopEngine he = (HumanInTheLoopEngine)engine;
+        if (DLEngine.Z_AXIS.Z.equals(he.getZAxis())) { // 2D model: Z planes are processed as a batch
+            he.setZAxis(DLEngine.Z_AXIS.BATCH);
+            res.setEngine(he);
         }
         return res.setInputChannels(getHITLChannels());
     }
@@ -175,7 +182,7 @@ public class PixMClass implements DockerDLTrainer, DockerDLTrainer.MixedPrecisio
     public boolean isHITLManualSegmenter(ManualSegmenter segmenter) {
         if (!(segmenter instanceof ProbabilityMapSegmenter)) return false;
         DLEngine engine = ((ProbabilityMapSegmenter)segmenter).getEngine();
-        return engine instanceof DockerEngine && ((DockerEngine)engine).isHumanInTheLoop();
+        return engine instanceof HumanInTheLoopEngine || engine instanceof DockerEngine && ((DockerEngine)engine).isHumanInTheLoop(); // DockerEngine: segmenter of former sessions
     }
 
     @Override

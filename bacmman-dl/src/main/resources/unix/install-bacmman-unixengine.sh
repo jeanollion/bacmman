@@ -16,6 +16,14 @@
 #   <root>/bin/uv                        uv (https://docs.astral.sh/uv), downloaded if not found on the PATH
 #   <root>/python, <root>/cache          python installations and package cache of uv
 # --update: the environment is re-created (latest compatible packages)
+# Training environments (python environments in which BACMMAN trains models, see PythonTrainingContainer) are installed by
+# the same script, with these optional environment variables:
+#   BACMMAN_ENV_DIR        directory of the environment (default: <root>/tensorflow-<version>)
+#   BACMMAN_REQUIREMENTS   file of pip requirements installed after TensorFlow (one per line; TensorFlow's version is kept)
+#   BACMMAN_DOWNLOADS      file of scripts downloaded to the environment directory: one "<url> <file name>" per line
+#   BACMMAN_ENV_VARS       file of environment variables set by run-python.sh: one "NAME=value" per line
+#   BACMMAN_UPGRADE        if not empty, the packages of BACMMAN_REQUIREMENTS are upgraded (latest compatible versions)
+#   BACMMAN_ENV_ID         identifier of the content of the environment, written in the marker file VERSION
 # Environment variable BACMMAN_METAL_TABLE: path of tensorflow-metal-versions.txt (default: next to this script)
 # The whole environment can be removed by deleting <root>.
 # Compatible with bash 3.2 (default bash of macOS).
@@ -25,7 +33,7 @@ ENV_LAYOUT_VERSION=1
 ROOT="${1:?root directory}"
 TF_VERSION="${2:?tensorflow version}"
 UPDATE="${3:-}"
-ENV_DIR="$ROOT/tensorflow-$TF_VERSION"
+ENV_DIR="${BACMMAN_ENV_DIR:-$ROOT/tensorflow-$TF_VERSION}"
 VENV="$ENV_DIR/venv"
 
 step() { echo "--- $*"; }
@@ -77,56 +85,65 @@ latest_tested_version() {
 
 # ---------------------------------------------------------------------------------------------------- versions
 # python version and packages compatible with the TensorFlow version and the platform
-[[ "$TF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid TensorFlow version: \"$TF_VERSION\" (expected 2.x.y, e.g. 2.18.0)"
-IFS=. read -r TF_MAJOR TF_MINOR _ <<< "$TF_VERSION"
-[ "$TF_MAJOR" = "2" ] || fail "only TensorFlow 2.x is supported (requested: $TF_VERSION)"
+NO_TF=""
 EXTRA=()
 METAL_TESTED=""
-if [ "$TF_MINOR" -ge 16 ]; then PY=3.12
-elif [ "$TF_MINOR" -ge 12 ]; then PY=3.11
-else PY=3.9
-fi
-case "$PLATFORM" in
-  linux)
-    # from 2.14, the CUDA libraries are installed as python packages. Older versions would need CUDA and cuDNN installed
-    # on the system in the exact versions they were built for, otherwise they silently run on the CPU: not supported
-    [ "$TF_MINOR" -ge 14 ] || fail "TensorFlow $TF_VERSION is not supported on Linux (oldest version: 2.14.0, which installs the CUDA libraries needed to use the GPU). Use DockerEngine for older versions"
-    TF_PACKAGE="tensorflow[and-cuda]==$TF_VERSION"
-    ;;
-  mac-arm64)
-    METAL="$(metal_version "$TF_VERSION")"
-    METAL_TESTED=yes
-    if [ -z "$METAL" ]; then
-      LATEST="$(latest_tested_version)"
-      if version_gt "$TF_VERSION" "$LATEST"; then
-        METAL_TESTED=no
-        echo "WARNING: TensorFlow $TF_VERSION has not been tested with the GPU of Apple processors (most recent tested version: $LATEST)."
-        echo "         The most recent tensorflow-metal plugin is installed, and kept only if it gives the same results on the GPU as on the CPU."
-      else
-        fail "TensorFlow $TF_VERSION cannot run on the GPU of Apple processors (no compatible tensorflow-metal plugin). Choose one of: $(tested_versions)or a version more recent than $LATEST"
+if [ "$TF_VERSION" = "none" ]; then  # environment without TensorFlow (e.g. jupyter for data analysis)
+  NO_TF=yes
+  PY=3.12
+  TF_PACKAGE=""
+else
+  [[ "$TF_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid TensorFlow version: \"$TF_VERSION\" (expected 2.x.y, e.g. 2.18.0)"
+  IFS=. read -r TF_MAJOR TF_MINOR _ <<< "$TF_VERSION"
+  [ "$TF_MAJOR" = "2" ] || fail "only TensorFlow 2.x is supported (requested: $TF_VERSION)"
+  EXTRA=()
+  METAL_TESTED=""
+  if [ "$TF_MINOR" -ge 16 ]; then PY=3.12
+  elif [ "$TF_MINOR" -ge 12 ]; then PY=3.11
+  else PY=3.9
+  fi
+  case "$PLATFORM" in
+    linux)
+      # from 2.14, the CUDA libraries are installed as python packages. Older versions would need CUDA and cuDNN installed
+      # on the system in the exact versions they were built for, otherwise they silently run on the CPU: not supported
+      [ "$TF_MINOR" -ge 14 ] || fail "TensorFlow $TF_VERSION is not supported on Linux (oldest version: 2.14.0, which installs the CUDA libraries needed to use the GPU). Use DockerEngine for older versions"
+      TF_PACKAGE="tensorflow[and-cuda]==$TF_VERSION"
+      ;;
+    mac-arm64)
+      METAL="$(metal_version "$TF_VERSION")"
+      METAL_TESTED=yes
+      if [ -z "$METAL" ]; then
+        LATEST="$(latest_tested_version)"
+        if version_gt "$TF_VERSION" "$LATEST"; then
+          METAL_TESTED=no
+          echo "WARNING: TensorFlow $TF_VERSION has not been tested with the GPU of Apple processors (most recent tested version: $LATEST)."
+          echo "         The most recent tensorflow-metal plugin is installed, and kept only if it gives the same results on the GPU as on the CPU."
+        else
+          fail "TensorFlow $TF_VERSION cannot run on the GPU of Apple processors (no compatible tensorflow-metal plugin). Choose one of: $(tested_versions)or a version more recent than $LATEST"
+        fi
       fi
-    fi
-    if [ "$TF_MINOR" -le 12 ]; then TF_PACKAGE="tensorflow-macos==$TF_VERSION"   # Apple's build, before arm64 wheels of tensorflow
-    else TF_PACKAGE="tensorflow==$TF_VERSION"
-    fi
-    # python versions with wheels of both packages
-    if [ "$TF_MINOR" -le 8 ]; then PY=3.9
-    elif [ "$TF_MINOR" -le 12 ]; then PY=3.10
-    elif [ "$TF_MINOR" -le 17 ]; then PY=3.11   # tensorflow-metal 1.1.0: python <= 3.11
-    else PY=3.12                                # tensorflow-metal 1.2.0: python <= 3.12
-    fi
-    if [ "$METAL_TESTED" = "yes" ]; then EXTRA+=("tensorflow-metal==$METAL")
-    else EXTRA+=("tensorflow-metal")   # most recent release
-    fi
-    ;;
-  mac-x86_64)
-    [ "$TF_MINOR" -le 16 ] || fail "TensorFlow > 2.16 is not available for Macs with Intel processors (requested: $TF_VERSION, most recent: 2.16.2)"
-    TF_PACKAGE="tensorflow==$TF_VERSION"
-    echo "WARNING: on Macs with Intel processors, TensorFlow runs on the CPU"
-    ;;
-esac
-if [ "$TF_MINOR" -lt 18 ]; then EXTRA+=("numpy<2"); fi
-if [ "$TF_MINOR" -lt 10 ]; then EXTRA+=("protobuf<3.20"); fi
+      if [ "$TF_MINOR" -le 12 ]; then TF_PACKAGE="tensorflow-macos==$TF_VERSION"   # Apple's build, before arm64 wheels of tensorflow
+      else TF_PACKAGE="tensorflow==$TF_VERSION"
+      fi
+      # python versions with wheels of both packages
+      if [ "$TF_MINOR" -le 8 ]; then PY=3.9
+      elif [ "$TF_MINOR" -le 12 ]; then PY=3.10
+      elif [ "$TF_MINOR" -le 17 ]; then PY=3.11   # tensorflow-metal 1.1.0: python <= 3.11
+      else PY=3.12                                # tensorflow-metal 1.2.0: python <= 3.12
+      fi
+      if [ "$METAL_TESTED" = "yes" ]; then EXTRA+=("tensorflow-metal==$METAL")
+      else EXTRA+=("tensorflow-metal")   # most recent release
+      fi
+      ;;
+    mac-x86_64)
+      [ "$TF_MINOR" -le 16 ] || fail "TensorFlow > 2.16 is not available for Macs with Intel processors (requested: $TF_VERSION, most recent: 2.16.2)"
+      TF_PACKAGE="tensorflow==$TF_VERSION"
+      echo "WARNING: on Macs with Intel processors, TensorFlow runs on the CPU"
+      ;;
+  esac
+  if [ "$TF_MINOR" -lt 18 ]; then EXTRA+=("numpy<2"); fi
+  if [ "$TF_MINOR" -lt 10 ]; then EXTRA+=("protobuf<3.20"); fi
+fi
 if [ -n "${BACMMAN_INSTALLER_DRY_RUN:-}" ]; then  # for tests: prints the choices and exits
   echo "PLATFORM=$PLATFORM PYTHON=$PY PACKAGES=$TF_PACKAGE ${EXTRA[*]+${EXTRA[*]}} TESTED=$METAL_TESTED"
   exit 0
@@ -167,7 +184,7 @@ if [ ! -x "$VENV/bin/python" ]; then
   step "creating the python $PY environment $VENV"
   "$UV" venv --python "$PY" --python-preference only-managed "$VENV"
 fi
-step "installing TensorFlow $TF_VERSION (several hundred MB to 3 GB downloaded the first time, this can take several minutes)"
+[ -n "$NO_TF" ] || step "installing TensorFlow $TF_VERSION (several hundred MB to 3 GB downloaded the first time, this can take several minutes)"
 PIP_OPTIONS=()
 if [ "$PLATFORM" = "linux" ]; then
   # TensorFlow 2.14.x and 2.15.0 require TensorRT with their CUDA libraries. TensorRT is not on PyPI (only on NVIDIA's
@@ -176,7 +193,35 @@ if [ "$PLATFORM" = "linux" ]; then
   PIP_OPTIONS+=(--override "$ENV_DIR/exclude-tensorrt.txt")
 fi
 # ${EXTRA[@]+...}: an empty array is "unbound" for bash < 4.4 with set -u
-"$UV" pip install --python "$VENV/bin/python" ${PIP_OPTIONS[@]+"${PIP_OPTIONS[@]}"} "$TF_PACKAGE" ${EXTRA[@]+"${EXTRA[@]}"}
+if [ -z "$NO_TF" ]; then
+  "$UV" pip install --python "$VENV/bin/python" ${PIP_OPTIONS[@]+"${PIP_OPTIONS[@]}"} "$TF_PACKAGE" ${EXTRA[@]+"${EXTRA[@]}"}
+fi
+
+# training environments: packages and scripts of the dockerfile of the environment
+if [ -n "${BACMMAN_REQUIREMENTS:-}" ] && [ -s "$BACMMAN_REQUIREMENTS" ]; then
+  step "installing the packages of the environment: $(tr '\n' ' ' < "$BACMMAN_REQUIREMENTS")"
+  # the version of TensorFlow (and of numpy, for TensorFlow < 2.18) must not be changed by the packages
+  if [ -n "$NO_TF" ]; then : > "$ENV_DIR/constraints.txt"
+  else { echo "tensorflow==$TF_VERSION"; if [ "$TF_MINOR" -lt 18 ]; then echo "numpy<2"; fi; } > "$ENV_DIR/constraints.txt"
+  fi
+  "$UV" pip install --python "$VENV/bin/python" ${PIP_OPTIONS[@]+"${PIP_OPTIONS[@]}"} ${BACMMAN_UPGRADE:+--upgrade} --constraint "$ENV_DIR/constraints.txt" -r "$BACMMAN_REQUIREMENTS"
+fi
+if [ -n "${BACMMAN_DOWNLOADS:-}" ] && [ -s "$BACMMAN_DOWNLOADS" ]; then
+  while read -r URL NAME; do
+    [ -n "$URL" ] || continue
+    step "downloading $NAME"
+    if command -v curl >/dev/null 2>&1; then curl -fLsS "$URL" -o "$ENV_DIR/$NAME" || fail "could not download $URL"
+    else wget -q "$URL" -O "$ENV_DIR/$NAME" || fail "could not download $URL"
+    fi
+  done < "$BACMMAN_DOWNLOADS"
+fi
+ENV_EXPORTS=""
+if [ -n "${BACMMAN_ENV_VARS:-}" ] && [ -s "$BACMMAN_ENV_VARS" ]; then
+  while IFS= read -r KV; do
+    case "$KV" in *=*) ENV_EXPORTS="${ENV_EXPORTS}export ${KV%%=*}=\"${KV#*=}\"
+";; esac
+  done < "$BACMMAN_ENV_VARS"
+fi
 
 # launcher: on Linux, the CUDA libraries installed as python packages (nvidia-*) are put on the library path, and their
 # binaries (e.g. ptxas, used by XLA) on the PATH
@@ -190,8 +235,9 @@ for d in "$ENV_DIR"/venv/lib/python3*/site-packages/nvidia/*/bin; do
   [ -d "$d" ] && PATH="$d:$PATH"
 done
 export LD_LIBRARY_PATH PATH
-exec "$ENV_DIR/venv/bin/python" "$@"
 LAUNCHER
+printf '%s' "$ENV_EXPORTS" >> "$ENV_DIR/run-python.sh"
+echo 'exec "$ENV_DIR/venv/bin/python" "$@"' >> "$ENV_DIR/run-python.sh"
 chmod +x "$ENV_DIR/run-python.sh"
 
 # ---------------------------------------------------------------------------------------------------- check
@@ -200,7 +246,8 @@ step "checking the installation"
 # matrix product) runs on the GPU and on the CPU, and the results are compared: this detects an incompatible
 # tensorflow-metal plugin (not loaded, or wrong results), including for untested TensorFlow versions.
 CHECK_OK=yes
-BACMMAN_PLATFORM="$PLATFORM" "$ENV_DIR/run-python.sh" - <<'CHECK' || CHECK_OK=no
+if [ -n "$NO_TF" ]; then "$ENV_DIR/run-python.sh" -c "import sys; print(sys.version)" || CHECK_OK=no; fi
+[ -n "$NO_TF" ] || BACMMAN_PLATFORM="$PLATFORM" "$ENV_DIR/run-python.sh" - <<'CHECK' || CHECK_OK=no
 import os, sys
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import numpy as np
@@ -265,5 +312,6 @@ if [ "$PLATFORM" = "mac-arm64" ]; then
   METAL_INSTALLED="$("$VENV/bin/python" -c 'from importlib.metadata import version; print(version("tensorflow-metal"))' 2>/dev/null || echo "?")"
   MARKER="$MARKER tensorflow-metal=$METAL_INSTALLED tested=$METAL_TESTED"
 fi
+if [ -n "${BACMMAN_ENV_ID:-}" ]; then MARKER="$MARKER content=$BACMMAN_ENV_ID"; fi
 echo "$MARKER" > "$ENV_DIR/VERSION"
-step "TensorFlow $TF_VERSION is installed in $ENV_DIR"
+step "environment installed in $ENV_DIR (TensorFlow: $TF_VERSION)"

@@ -1644,6 +1644,8 @@ public class ParameterTuningPanel {
         JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "" : h.getWorkDir()),
                 java = new JTextField(h == null ? "java" : h.getJavaCommand()), opts = new JTextField(h == null ? "-Xmx16g" : (h.getJavaOptions() == null ? "" : h.getJavaOptions())), cp = new JTextField(h == null || h.getClasspath() == null ? "" : h.getClasspath(), 30);
         work.setToolTipText("Directory on the host where datasets and runs are copied, e.g. ~/bacmman-remote or /storage/bacmman-remote (relative paths are relative to the home directory)");
+        JTextField pyEnv = new JTextField(h == null || h.getPythonEnvDir().equals(h.getDefaultPythonEnvDir()) ? "" : h.getPythonEnvDir());
+        pyEnv.setToolTipText("Folder of the host where python environments are installed, when training runs without Docker (Container: Python Environment). Leave empty to use the folder " + RemoteHost.DEFAULT_PYTHON_ENV_SUBDIR + " of the Work directory (default), so that all files of BACMMAN on the host are in the same folder. Several GB per environment; downloaded packages are shared by the environments of a folder");
         cp.setToolTipText("Classpath of a bacmman installation on the host, of the same version as this one, e.g. ~/bacmman-remote/lib/*. Leave empty and use Install bacmman to copy the libraries of this application");
         JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
         p.add(new JLabel("Name *"));
@@ -1652,6 +1654,8 @@ public class ParameterTuningPanel {
         p.add(dest);
         p.add(new JLabel("Work directory on the host *"));
         p.add(work);
+        p.add(new JLabel("Python environments folder (empty: dl-env in the work directory)"));
+        p.add(pyEnv);
         p.add(new JLabel("Java command"));
         p.add(java);
         p.add(new JLabel("Java options"));
@@ -1676,7 +1680,7 @@ public class ParameterTuningPanel {
             break;
         }
         if (h != null && !h.getName().equals(name.getText().trim())) RemoteHosts.remove(h.getName());
-        return new RemoteHost(name.getText().trim(), dest.getText().trim()).setWorkDir(work.getText().trim()).setJava(java.getText().trim(), opts.getText().trim().isEmpty() ? null : opts.getText().trim(), cp.getText().trim().isEmpty() ? null : cp.getText().trim());
+        return new RemoteHost(name.getText().trim(), dest.getText().trim()).setWorkDir(work.getText().trim()).setJava(java.getText().trim(), opts.getText().trim().isEmpty() ? null : opts.getText().trim(), cp.getText().trim().isEmpty() ? null : cp.getText().trim()).setPythonEnvDir(pyEnv.getText());
     }
 
     // ---------- lifecycle ----------

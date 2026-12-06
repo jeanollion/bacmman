@@ -30,7 +30,7 @@ import java.util.stream.Collectors;
  * <ul>
  *     <li>Annotations are the objects of the foreground / background selections, that are tracked (see {@link SelectionTracker}). Adding (or re-adding), removing or deleting objects triggers a (debounced) update of the training set</li>
  *     <li>Training samples are crops of the parent images around annotations (see {@link CropManager}), written as one .h5 file per crop version in {@code <working dir>/hitl/samples}, indexed by {@code manifest.json}</li>
- *     <li>The training script (option --hitl) reloads the samples when the manifest changes, and serves predictions in the exchange directory, with the file protocol of {@link bacmman.plugins.plugins.dl_engines.DockerEngine}</li>
+ *     <li>The training script (option --hitl) reloads the samples when the manifest changes, and serves predictions in the exchange directory: requests are written by the manual segmenter, through {@link bacmman.plugins.plugins.dl_engines.HumanInTheLoopEngine}</li>
  * </ul>
  */
 public class HITLSession implements SelectionTracker.Listener {
@@ -437,7 +437,7 @@ public class HITLSession implements SelectionTracker.Listener {
             int i = e.signature.lastIndexOf('|');
             long size;
             try {
-                size = i < 0 ? 0 : Long.parseLong(e.signature.substring(i + 1));
+                size = i < 0 ? 0 : Math.round(Double.parseDouble(e.signature.substring(i + 1))); // size of the region: written as a decimal number (e.g. 619.0)
             } catch (NumberFormatException ex) {
                 size = 0;
             }
@@ -680,7 +680,7 @@ public class HITLSession implements SelectionTracker.Listener {
         int margin = (int)Math.round(params.getPredictionMarginFactor() * Math.max(tileX, tileY));
         s.setManualSegmenter(trainer.getHITLManualSegmenter(current, margin)); // user-defined parameters (thresholds, margin) are kept if the segmenter is already set
         // configure parameters from the model metadata, as when configuring from the DL model library
-        DLModelMetadata metadata = trainer.getDLModelMetadata(hitlDir.getParent().toString()).setDockerDLTrainer(trainer);
+        DLModelMetadata metadata = trainer.getDLModelMetadata(hitlDir.getParent().toString()).setDLTrainer(trainer);
         MLModelFileParameter modelFile = findParameter(msParam, MLModelFileParameter.class);
         if (modelFile != null) DLMetadataConfigurable.configureParentsAndSiblings(metadata, modelFile);
         else logger.error("Model parameter not found in manual segmenter: could not configure it from metadata");

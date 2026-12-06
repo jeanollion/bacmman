@@ -359,6 +359,16 @@ public class UnixInstallation {
      * @return exit code of the installer (0: success)
      */
     public static int runInstaller(String root, String tensorflowVersion, boolean update, Consumer<String> log) throws IOException, InterruptedException {
+        return runInstaller(root, tensorflowVersion, update, null, log);
+    }
+
+    /**
+     * Runs the installer; its output is sent to {@code log} line by line
+     * @param update the environment is re-created
+     * @param environment environment variables of the installer (e.g. BACMMAN_ENV_DIR, BACMMAN_REQUIREMENTS: training environments, see the installer)
+     * @return exit code of the installer (0: success)
+     */
+    public static int runInstaller(String root, String tensorflowVersion, boolean update, Map<String, String> environment, Consumer<String> log) throws IOException, InterruptedException {
         Path dir = Paths.get(System.getProperty("java.io.tmpdir"), "bacmman-unix-engine");
         Files.createDirectories(dir);
         Path script = dir.resolve("install-bacmman-unixengine_" + UUID.get().toHexString() + ".sh");
@@ -377,6 +387,7 @@ public class UnixInstallation {
             logger.debug("running Unix engine installer: {}", cmd);
             ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
             pb.environment().put("BACMMAN_METAL_TABLE", table.toString());
+            if (environment != null) pb.environment().putAll(environment);
             Process p = pb.start();
             p.getOutputStream().close();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {

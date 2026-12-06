@@ -7,7 +7,7 @@ import bacmman.data_structure.Selection;
 import bacmman.data_structure.SelectionOperations;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.DLModelMetadata;
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.Hint;
 import bacmman.py_dataset.DatasetExportTasks;
 import bacmman.ui.PropertyUtils;

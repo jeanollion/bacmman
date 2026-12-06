@@ -2,7 +2,7 @@ package bacmman.github.gist;
 
 import bacmman.configuration.parameters.*;
 import bacmman.core.DockerGateway;
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.HistogramScaler;
 import org.json.simple.JSONObject;
 
@@ -22,7 +22,7 @@ public class DLModelMetadata extends ContainerParameterImpl<DLModelMetadata>  {
     ArrayNumberParameter contraction = InputShapesParameter.getInputShapeParameter(false, true,  new int[]{8, 8}, null).setEmphasized(true).setName("Contraction Factor").setHint("Size ratio between the smallest tensor in the network and the input tensor. <br />For a network that performs 3 contractions with each contraction dividing the image by two, enter 8 on each axis").addValidationFunction(a -> inputs.getChildren().stream().mapToInt(c-> c.is3D()?3:2).max().orElse(2) == a.getChildCount());
     TextParameter exportLibrary = new TextParameter("Export Library", "", true).setHint("DL Library the model was exported with");
     SimpleListParameter<CustomParameter<Parameter>> miscParameters = new SimpleListParameter<>("Other Parameters", new CustomParameter<>("Parameter", Parameter.class, ObjectClassOrChannelParameter.class::isAssignableFrom));
-    PluginParameter<DockerDLTrainer> dockerTrainer = new PluginParameter<>("Docker Training Configuration", DockerDLTrainer.class, true);
+    PluginParameter<DLTrainer> dockerTrainer = new PluginParameter<>("Docker Training Configuration", DLTrainer.class, true);
     public DLModelMetadata() {
         super("Metadata");
     }
@@ -103,15 +103,27 @@ public class DLModelMetadata extends ContainerParameterImpl<DLModelMetadata>  {
         return this;
     }
 
-    public DLModelMetadata setDockerDLTrainer(DockerDLTrainer trainer) {
+    public DLModelMetadata setDLTrainer(DLTrainer trainer) {
         this.dockerTrainer.setPlugin(trainer);
-        DockerGateway.DockerImage im = trainer.getConfiguration().getTrainingParameters().getDockerImage(true);
+        DockerGateway.DockerImage im = trainer.getConfiguration().getTrainingParameters().getSelectedDockerImage(true); // version of export, or of training if none is set for export (whatever the container: docker or python environment)
         if (im!=null) this.exportLibrary.setValue(im.getVersion());
         return this;
     }
 
-    public DockerDLTrainer getDockerDLTrainer() {
+    public DLTrainer getDLTrainer() {
         return this.dockerTrainer.instantiatePlugin();
+    }
+
+    /** @deprecated use {@link #setDLTrainer(DLTrainer)} */
+    @Deprecated
+    public DLModelMetadata setDockerDLTrainer(DLTrainer trainer) {
+        return setDLTrainer(trainer);
+    }
+
+    /** @deprecated use {@link #getDLTrainer()} */
+    @Deprecated
+    public DLTrainer getDockerDLTrainer() {
+        return getDLTrainer();
     }
 
     public List<DLModelInputParameter> getInputs() {

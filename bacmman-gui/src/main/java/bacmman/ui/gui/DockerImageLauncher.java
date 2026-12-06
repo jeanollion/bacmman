@@ -58,6 +58,14 @@ public class DockerImageLauncher {
     private String workingDir;
     protected DefaultWorker runner;
     protected Map<String, String> containerIdMapWD = new HashMap<>();
+    // container type: docker container or python environment (without docker)
+    static final String DOCKER = bacmman.core.training.DockerTrainingContainer.NAME, PYTHON = bacmman.dl.training.PythonTrainingContainer.NAME;
+    final ChoiceParameter containerType = new ChoiceParameter("Container", new String[]{DOCKER, PYTHON}, DOCKER, false)
+            .setHint("Where the server runs.<br><b>Docker</b>: in a docker container (Docker must be installed and started).<br><b>Python Environment</b>: without Docker, in a python environment installed automatically with the same software as the docker image (only Python images: R images require Docker). On Windows, it is installed in a WSL Linux distribution");
+    final bacmman.dl.training.PythonTrainingContainer pythonContainer = new bacmman.dl.training.PythonTrainingContainer();
+    protected volatile bacmman.dl.training.PythonTrainingContainer.PythonSession pythonSession;
+    protected volatile String pythonSessionWD;
+    protected java.util.function.BiFunction<String, int[], String[]> pythonCommand; // (working directory seen by the server, ports) -> command
 
     public DockerImageLauncher(DockerGateway gateway, String workingDir, String containerDir, boolean shm, int[] ports, BiConsumer<String, int[]> startCb, Consumer<String> changeWorkingDir, ProgressCallback bacmmanLogger, UnaryPair<String>... environmentVariables) {
         this.gateway = gateway;
@@ -94,6 +102,14 @@ public class DockerImageLauncher {
                     }
                 });
         List<Parameter> params = new ArrayList<>();
+        ConditionalParameter<String> containerChoice = new ConditionalParameter<>(containerType);
+        List<Parameter> dockerParams = new ArrayList<>();
+        if (shm) dockerParams.add(this.shm);
+        dockerParams.add(dockerContainer);
+        containerChoice.setActionParameters(DOCKER, dockerParams);
+        containerChoice.setActionParameters(PYTHON, pythonContainer.getParameters());
+        containerType.addListener(c -> updateButtons());
+        params.add(containerChoice);
         params.add(dockerImage);
         if (nPorts == 1) {
             this.port.setValue(ports[0]);
@@ -102,8 +118,6 @@ public class DockerImageLauncher {
             this.ports.setValue(ports).setMaxChildCount(ports.length).setMinChildCount(ports.length);
             params.add(this.ports);
         }
-        if (shm) params.add(this.shm);
-        params.add(dockerContainer);
         configuration = new GroupParameter("Configuration", params);
         setWorkingDirectory(workingDir);
         start.addActionListener(ae -> {
@@ -131,10 +145,24 @@ public class DockerImageLauncher {
     }
 
     public boolean hasContainer() {
+        if (isPython()) return pythonSession != null;
         return dockerContainer.getValue() != null;
     }
 
+    public boolean isPython() {
+        return PYTHON.equals(containerType.getSelectedItem());
+    }
+
+    /**
+     * @param command command that starts the server in a python environment: (working directory as seen by the server, host ports) -> command ("python" as first element: python of the environment)
+     */
+    public DockerImageLauncher setPythonCommand(java.util.function.BiFunction<String, int[], String[]> command) {
+        this.pythonCommand = command;
+        return this;
+    }
+
     public boolean hasContainer(String workingDir) {
+        if (isPython()) return pythonSession != null && workingDir.equals(pythonSessionWD);
         DockerGateway.DockerContainer container = dockerContainer.getValue();
         if (container == null) return false;
         else return workingDir.equals(getWorkingDir(container));
@@ -169,6 +197,10 @@ public class DockerImageLauncher {
     }
 
     public void startContainer() {
+        if (isPython()) {
+            startPythonServer();
+            return;
+        }
         runLater(() -> {
             dockerImage.refreshImageList();
             String image = ensureImage(dockerImage.getValue());
@@ -199,7 +231,71 @@ public class DockerImageLauncher {
         });
     }
 
+    /**
+     * Starts the server in a python environment, installed if needed from the dockerfile of the selected image. The server runs until {@link #stopContainer()}
+     */
+    protected void startPythonServer() {
+        if (pythonCommand == null) {
+            bacmmanLogger.log("No command to run in a python environment");
+            return;
+        }
+        if (pythonSession != null) pythonSession.stop();
+        String wd = workingDir;
+        Thread t = new Thread(() -> {
+            bacmman.core.training.TrainingContainer.Log log = new bacmman.core.training.TrainingContainer.Log() {
+                public void message(String message) {bacmmanLogger.log(message);}
+                public void output(String line) {logger.info("installation: {}", line);}
+                public void error(String line) {bacmmanLogger.log(line);}
+            };
+            bacmman.dl.training.PythonTrainingContainer.PythonSession session = null;
+            try {
+                dockerImage.refreshImageList();
+                bacmman.core.training.TrainingContainer.Environment env = new bacmman.core.training.TrainingContainer.Environment(DockerImageLauncher.class, dockerImage.getValue(), false);
+                session = (bacmman.dl.training.PythonTrainingContainer.PythonSession) pythonContainer.start(env, Paths.get(wd), null, null, log);
+                if (session == null) return;
+                PythonGateway pyGtw = GUI.ensurePythonGateway(); // started on demand
+                Map<String, String> envVars = new HashMap<>();
+                if (pyGtw != null) pyGtw.getEnv(false).forEach(p -> envVars.put(p.key, p.value));
+                envVars.put("BACMMAN_WD", wd);
+                envVars.put("BACMMAN_CONTAINER_DIR", session.workDir());
+                session.addEnvironment(envVars);
+                pythonSession = session;
+                pythonSessionWD = wd;
+                SwingUtilities.invokeLater(this::updateButtons);
+                int[] ports = getHostPorts();
+                if (startCb != null) {
+                    String id = session.getId();
+                    Thread cb = new Thread(() -> startCb.accept(id, ports)); // waits for the server
+                    cb.setDaemon(true);
+                    cb.start();
+                }
+                session.exec(l -> logger.info("server: {}", l), l -> logger.info("server: {}", l), true, pythonCommand.apply(session.workDir(), ports));
+            } catch (InterruptedException e) {
+                // stopped
+            } catch (Exception e) {
+                bacmmanLogger.log("Error starting server: " + e.getMessage());
+                logger.error("Error starting server in python environment", e);
+            } finally {
+                if (session != null && pythonSession == session) {
+                    pythonSession = null;
+                    pythonSessionWD = null;
+                }
+                SwingUtilities.invokeLater(this::updateButtons);
+            }
+        }, "python-environment-server");
+        t.setDaemon(true);
+        t.start();
+    }
+
     public void stopContainer() {
+        if (isPython()) {
+            bacmman.dl.training.PythonTrainingContainer.PythonSession s = pythonSession;
+            if (s != null) new Thread(s::stop).start();
+            pythonSession = null;
+            pythonSessionWD = null;
+            updateButtons();
+            return;
+        }
         String containerId = dockerContainer.getSelectedContainerId();
         if (containerId == null) return;
         try {
@@ -374,7 +470,7 @@ public class DockerImageLauncher {
 
     public void updateButtons() {
         start.setEnabled(configuration.isValid());
-        stop.setEnabled(dockerContainer.getValue() != null);
+        stop.setEnabled(isPython() ? pythonSession != null : dockerContainer.getValue() != null);
     }
 
     public DockerImageLauncher setImageRequirements(String imageName, String versionPrefix, int[] minimalVersion, int[] maximalVersion) {

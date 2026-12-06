@@ -1,16 +1,16 @@
 package bacmman.hitl;
 
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.ManualSegmenter;
 import bacmman.github.gist.DLModelMetadata;
 
 /**
- * A {@link DockerDLTrainer} that supports human-in-the-loop training (see {@link HITLSession}).
+ * A {@link DLTrainer} that supports human-in-the-loop training (see {@link HITLSession}).
  * Annotations: objects of the foreground / background selections (see {@link HITLParameters}); background selection contains objects of class {@link #getHITLObjectClasses()}[0], foreground selection objects of class [1].
  * Training samples: images of the parent object class, possibly cropped (see {@link CropManager}), with channels {@link #getHITLChannels()} and a label image (0 = not annotated, 1 = background, 2 = foreground, 3 = contours if {@link #autoContours()}).
  * The training script is launched with the option --hitl.
  */
-public interface HumanInTheLoopTrainer extends DockerDLTrainer {
+public interface HumanInTheLoopTrainer extends DLTrainer {
     HITLParameters getHITLParameters();
     int[] getHITLChannels();
     /**

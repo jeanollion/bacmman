@@ -254,7 +254,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     PlotPanel[] plotPanels = new PlotPanel[100];
     enum TAB {HOME, CONFIGURATION, CONFIGURATION_TEST, DATA_BROWSING, TRAINING, PARAMETER_TUNING, MODEL_LIBRARY, CONFIGURATION_LIBRARY, PLOT_PANEL, JUPYTER_PANEL}
     List<String> tabIndex = new ArrayList<>();
-    DockerTrainingWindow dockerTraining;
+    TrainingWindow dockerTraining;
     bacmman.ui.gui.ParameterTuningPanel parameterTuning;
     /**
      * Creates new form GUI
@@ -301,6 +301,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             public void windowClosing(WindowEvent evt) {
                 // unsaved modifications of the configuration library: closing can be canceled (the close operation is read after the listeners)
                 if (configurationLibrary!=null && !configurationLibrary.confirmClose("Close BACMMAN")) {
+                    setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+                    return;
+                }
+                if (dockerTraining!=null && !dockerTraining.confirmClose()) { // training in progress: keep it running, stop it, or cancel
                     setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
                     return;
                 }
@@ -1570,7 +1574,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     } // end of constructor
 
     public void ensureTrainTab() {
-        if (dockerTraining == null) dockerTraining = new DockerTrainingWindow(Core.getCore().getDockerGateway(), ProgressCallback.get(this));
+        if (dockerTraining == null) dockerTraining = new TrainingWindow(Core.getCore().getDockerGateway(), ProgressCallback.get(this));
         if (!tabIndex.contains(TAB.TRAINING.name())) {
             tabs.addTab("Training", dockerTraining.getMainPanel());
             dockerTraining.setParent(INSTANCE);
@@ -3667,7 +3671,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         JMenuItem runDockerTrainer = new JMenuItem("Train Neural Network");
         runDockerTrainer.addActionListener(new java.awt.event.ActionListener() {
             public void actionPerformed(java.awt.event.ActionEvent evt) {
-                //DockerTrainingWindow win = new DockerTrainingWindow(Core.getCore().getDockerGateway());
+                //TrainingWindow win = new TrainingWindow(Core.getCore().getDockerGateway());
                 //win.display(INSTANCE);
                 ensureTrainTab();
             }
@@ -5120,6 +5124,11 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
 
     public void appendTask(Task t) {
         actionPoolListModel.addElement(t);
+    }
+
+    /** @return tasks of the task list */
+    public List<Task> getTaskList() {
+        return Collections.list(actionPoolListModel.elements());
     }
 
     private void actionPoolListMousePressed(java.awt.event.MouseEvent evt) {//GEN-FIRST:event_actionPoolListMousePressed

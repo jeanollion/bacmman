@@ -31,7 +31,7 @@ Revision 2 changes (from review):
 | Need | Existing component | Use in HITL |
 |---|---|---|
 | Train in docker | `DockerTrainingWindow`: container, `/data` mount, `train.py`, stdout progress parsing | Same lifecycle; adds a HITL start/stop mode |
-| Trainer plugin | `DockerDLTrainer` / `PixMClass` + `TrainingConfigurationParameter` | New optional interface `DockerDLTrainer.HumanInTheLoop` + a HITL parameter section |
+| Trainer plugin | `DLTrainer` / `PixMClass` + `TrainingConfigurationParameter` | New optional interface `DockerDLTrainer.HumanInTheLoop` + a HITL parameter section |
 | Labels | `MultiClass` feature extractor (label order = class order; 0 = not annotated → weight 0) | Labels built from the **fg/bck selections** |
 | Annotation curation | Selection groups 0/1: **Shift+Z / Alt+Z** add/remove group 0, **Shift+E / Alt+E** group 1, Ctrl+Z/E toggle display (`GUI.addToSelectionActionPerformed`, `SelectionUtils`) | fg selection = active in group 0, bck selection = active in group 1 |
 | Object creation from points | `CREATE` (**Ctrl+C**) → `ManualEdition.manualSegmentation` → object class manual segmenter | `ProbabilityMapSegmenter` with the HITL engine → model proposals |

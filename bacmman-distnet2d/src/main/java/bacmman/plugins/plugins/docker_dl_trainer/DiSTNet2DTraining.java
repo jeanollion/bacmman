@@ -8,7 +8,7 @@ import bacmman.data_structure.Selection;
 import bacmman.data_structure.SelectionOperations;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.DLModelMetadata;
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.Hint;
 import bacmman.py_dataset.DatasetExportTasks;
 import bacmman.ui.PropertyUtils;
@@ -23,7 +23,7 @@ import java.util.stream.Collectors;
 
 import static bacmman.configuration.parameters.InputShapesParameter.getInputShapeParameter;
 
-public class DiSTNet2DTraining implements DockerDLTrainer, DockerDLTrainer.ComputeMetrics, DockerDLTrainer.TestPredict, DockerDLTrainer.MixedPrecision, Hint {
+public class DiSTNet2DTraining implements DLTrainer, DLTrainer.ComputeMetrics, DLTrainer.TestPredict, DLTrainer.MixedPrecision, Hint {
     BooleanParameter mixedPrecision = TrainingConfigurationParameter.getMixedPrecisionParameter(true);
     EnumChoiceParameter<TrainingConfigurationParameter.EXPORT_PRECISION> exportPrecision = TrainingConfigurationParameter.getExportPrecisionParameter();
     Parameter[] trainingParameters = new Parameter[]{TrainingConfigurationParameter.getMinLearningRateParameter(1e-6), TrainingConfigurationParameter.getStartEpochParameter(), TrainingConfigurationParameter.getValidationStepParameter(100), TrainingConfigurationParameter.getValidationFreqParameter(1), new HardSampleMiningParameter("Hard Sample Mining", 6, new FloatParameter("Scale", 8).setHint("Scale of the segmented objects (thickness). Set the thickness (in the smallest axis) of common small objects.")), mixedPrecision, exportPrecision};
@@ -279,7 +279,7 @@ public class DiSTNet2DTraining implements DockerDLTrainer, DockerDLTrainer.Compu
 
     @Override
     public String minimalScriptVersion() {
-        return "1.1.5";
+        return "1.1.8";
     }
 
     @Override

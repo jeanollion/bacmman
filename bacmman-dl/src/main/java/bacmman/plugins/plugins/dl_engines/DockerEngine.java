@@ -62,7 +62,7 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
             .setActionParameters(Z_AXIS.CHANNEL, channelIdx)
             .setLegacyParameter((p, a) -> a.setActionValue( ((BooleanParameter)p[0]).getSelected()? Z_AXIS.CHANNEL : Z_AXIS.Z), new BooleanParameter("Z as Channel", false));
     GroupParameter dockerParameters = new GroupParameter("Docker Parameters", dockerVisibleGPUList, initTimeout, processTimeout);
-    BooleanParameter hitl = new BooleanParameter("Human-in-the-loop", false).setHint("If true, predictions are performed by the model currently trained in a human-in-the-loop session (started from the training tab), in the training container. Model, Docker image and Docker parameters are then ignored");
+    BooleanParameter hitl = new BooleanParameter("Human-in-the-loop", false).setHint("If true, predictions are performed by the model currently trained in a human-in-the-loop session (started from the training tab). Model, Docker image and Docker parameters are then ignored.<br>Former option, kept for existing configurations: use the engine <em>HumanInTheLoopEngine</em> instead (it does not require Docker)");
     public enum TRANSFER {STREAM, FILES}
     EnumChoiceParameter<TRANSFER> transfer = new EnumChoiceParameter<>("Data Transfer", TRANSFER.values(), TRANSFER.STREAM)
             .setHint("How images are exchanged with the container. <ul><li>STREAM: images are streamed through a network connection on this computer (fast): the prediction server bundled with BACMMAN runs in the container. The model is called through its <em>serving_default</em> signature, as with TF2Engine</li><li>FILES: images are exchanged through HDF5 files, read by the prediction script of the docker image (slower, former behavior)</li></ul>");
@@ -129,44 +129,20 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
         return this;
     }
 
+    HumanInTheLoopEngine hitlEngine;
+
     /**
-     * Human-in-the-loop mode: prediction requests are written in the exchange directory of the active session, and processed by the training process
+     * Human-in-the-loop mode (configurations of former versions; the manual segmenter of a human-in-the-loop session now uses {@link HumanInTheLoopEngine}): predictions are delegated to a {@link HumanInTheLoopEngine}
      */
-    protected synchronized void initHITL() {
-        bacmman.hitl.HITLSession session = bacmman.hitl.HITLSession.getActive();
-        if (session == null || !session.isRunning()) throw new RuntimeException("No active human-in-the-loop session: start it from the training tab");
-        dataDir = session.getExchangeDir();
-        Path model_specs = dataDir.resolve("model_specs.json");
-        Path model_specs_lock = dataDir.resolve("model_specs.lock");
-        int nIterMax = (int)Math.ceil(1000 * initTimeout.getDoubleValue() / (double)loopFreqMs);
-        for (int i = 0; i<nIterMax; ++i) {
-            if (Files.exists(model_specs) && !Files.exists(model_specs_lock)) {
-                List<String> lines = FileIO.readFromFile(model_specs.toString(), s->s, null);
-                if (!lines.isEmpty()) {
-                    try {
-                        JSONObject o = JSONUtils.parse(lines.get(0));
-                        this.inputNames = ((Stream<String>) ((JSONArray)o.get("inputs")).stream()).toArray(String[]::new);
-                        this.outputNames = ((Stream<String>) ((JSONArray)o.get("outputs")).stream()).toArray(String[]::new);
-                        return; // model specs are not deleted: shared by all engines
-                    } catch (ParseException e) {
-                        logger.debug("could not parse model specs", e);
-                    }
-                }
-            }
-            if (i == 0) Core.userLog("Waiting for the human-in-the-loop model (training must have started)...");
-            try {
-                Thread.sleep(loopFreqMs);
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
-        }
-        throw new RuntimeException("Timeout: human-in-the-loop model not available. Training starts when there are enough annotations");
+    protected synchronized HumanInTheLoopEngine hitlEngine() {
+        if (hitlEngine == null) hitlEngine = new HumanInTheLoopEngine().setBatchSize(batchSize.getIntValue()).setZAxis(zAxisCond.getActionValue()).setChannelIndex(channelIdx.getIntValue()).setTimeouts(initTimeout.getDoubleValue(), processTimeout.getDoubleValue());
+        return hitlEngine;
     }
 
     @Override
     public synchronized void init() {
         if (hitl.getSelected()) {
-            if (inputNames == null) initHITL();
+            hitlEngine().init();
             return;
         }
         if (stream()) {
@@ -270,12 +246,8 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public synchronized Image[][][] process(ProgressCallback.SubProgress progress, double steps, Image[][]... inputNC) {
-        if (hitl.getSelected()) {
-            if (inputNames == null || bacmman.hitl.HITLSession.getActive() == null || !bacmman.hitl.HITLSession.getActive().getExchangeDir().equals(dataDir)) {
-                inputNames = null;
-                initHITL();
-            }
-        } else {
+        if (hitl.getSelected()) return hitlEngine().process(progress, steps, inputNC);
+        else {
             if (stream()) {
                 initStream(); // (re)starts the container if necessary
                 return ServerPrediction.process(server, inputNames, outputNames, inputNC, zAxis.getSelectedEnum(), channelIdx.getValue().intValue(),
@@ -388,11 +360,6 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
         deleteSilently(ds_path_lock);
         int t=0;
         int nIterMax = (int)Math.ceil(1000 * processTimeout.getDoubleValue() / (double)loopFreqMs);
-        if (hitl.getSelected()) { // training process on another computer: the request is sent and the output received by the relay of the session
-            bacmman.hitl.HITLSession session = bacmman.hitl.HITLSession.getActive();
-            bacmman.hitl.ExchangeRelay relay = session == null ? null : session.getRelay();
-            if (relay != null) relay.requestWritten(ds_path, (long)(1000 * processTimeout.getDoubleValue()));
-        }
         Path ds_path_out = dataDir.resolve(ds_name_out);
         Path ds_path_error = dataDir.resolve(ds_name.replace("h5", "error"));
         int openFailures = 0;
@@ -502,19 +469,21 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
 
     @Override
     public int getNumOutputArrays() {
+        if (hitl.getSelected()) return hitlEngine().getNumOutputArrays();
         return outputNames.length;
     }
 
     @Override
     public int getNumInputArrays() {
+        if (hitl.getSelected()) return hitlEngine().getNumInputArrays();
         return inputNames.length;
     }
 
     @Override
-    public String[] getOutputNames() {return outputNames;}
+    public String[] getOutputNames() {return hitl.getSelected() ? hitlEngine().getOutputNames() : outputNames;}
 
     @Override
-    public String[] getInputNames() {return inputNames;}
+    public String[] getInputNames() {return hitl.getSelected() ? hitlEngine().getInputNames() : inputNames;}
 
     @Override
     public DLEngine setOutputNumber(int outputNumber) { // TODO can this method be removed ?
@@ -529,9 +498,7 @@ public class DockerEngine implements DLEngine, DLMetadataConfigurable, Hint {
     @Override
     public synchronized void close() {
         if (hitl.getSelected()) { // container and exchange directory are managed by the human-in-the-loop session
-            this.dataDir = null;
-            this.inputNames = null;
-            this.outputNames = null;
+            if (hitlEngine != null) hitlEngine.close();
             return;
         }
         if (server != null) {

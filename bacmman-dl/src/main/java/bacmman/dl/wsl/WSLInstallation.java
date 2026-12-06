@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -171,5 +173,67 @@ public class WSLInstallation {
                 Files.deleteIfExists(unixScript);
             } catch (IOException e) { }
         }
+    }
+
+    /**
+     * Runs the Linux installer (install-bacmman-unixengine.sh) inside an existing distribution (created by {@link #runInstaller}),
+     * as root, in the directory {@link WSLPredictionServer#BASE}. Used for training environments: the variables of
+     * {@code environment} are passed to the installer, local files given as values of {@code fileEnvironment} are
+     * converted to paths of the distribution. The output is sent to {@code log} line by line.
+     * @return exit code of the installer (0: success)
+     */
+    public static int runUnixInstaller(String distribution, String tensorflowVersion, boolean update, Map<String, String> environment, Map<String, Path> fileEnvironment, Consumer<String> log) throws IOException, InterruptedException {
+        Path dir = Paths.get(System.getProperty("java.io.tmpdir"), "bacmman-wsl");
+        Files.createDirectories(dir);
+        String id = UUID.get().toHexString();
+        Path unixScript = dir.resolve("install-bacmman-unixengine_" + id + ".sh");
+        Path table = dir.resolve("tensorflow-metal-versions_" + id + ".txt");
+        try (InputStream is = WSLInstallation.class.getResourceAsStream(UNIX_INSTALLER_RESOURCE)) {
+            if (is == null) throw new IOException("resource not found: " + UNIX_INSTALLER_RESOURCE);
+            // windows line endings would break bash
+            String content = new String(readAll(is), StandardCharsets.UTF_8).replace("\r\n", "\n");
+            Files.write(unixScript, content.getBytes(StandardCharsets.UTF_8));
+        }
+        try (InputStream is = WSLInstallation.class.getResourceAsStream("/unix/tensorflow-metal-versions.txt")) {
+            if (is != null) Files.copy(is, table, StandardCopyOption.REPLACE_EXISTING);
+        }
+        try {
+            List<String> cmd = new ArrayList<>(Arrays.asList("wsl.exe", "-d", distribution, "-u", "root", "--cd", "/", "--exec", "env"));
+            if (Files.exists(table)) cmd.add("BACMMAN_METAL_TABLE=" + WSLPredictionServer.toWSLPath(table.toString(), distribution));
+            if (environment != null) environment.forEach((k, v) -> cmd.add(k + "=" + v));
+            if (fileEnvironment != null) fileEnvironment.forEach((k, v) -> cmd.add(k + "=" + WSLPredictionServer.toWSLPath(v.toString(), distribution)));
+            cmd.addAll(Arrays.asList("bash", WSLPredictionServer.toWSLPath(unixScript.toString(), distribution), WSLPredictionServer.BASE, tensorflowVersion));
+            if (update) cmd.add("--update");
+            logger.debug("running Unix installer in WSL: {}", cmd);
+            ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+            pb.environment().put("WSL_UTF8", "1");
+            Process p = pb.start();
+            p.getOutputStream().close();
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.replace("\u0000", "");
+                    logger.info("WSL installer: {}", line);
+                    if (log != null && !line.trim().isEmpty()) log.accept(line);
+                }
+            } catch (java.io.InterruptedIOException e) {
+                p.destroy();
+                throw new InterruptedException("installation interrupted");
+            }
+            return p.waitFor();
+        } finally {
+            try {
+                Files.deleteIfExists(unixScript);
+                Files.deleteIfExists(table);
+            } catch (IOException e) { }
+        }
+    }
+
+    static byte[] readAll(InputStream is) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int r;
+        while ((r = is.read(buf)) > 0) bos.write(buf, 0, r);
+        return bos.toByteArray();
     }
 }

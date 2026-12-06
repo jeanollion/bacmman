@@ -4,7 +4,7 @@ import bacmman.configuration.parameters.*;
 import bacmman.core.AbstractDatasetExportTask;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.DLModelMetadata;
-import bacmman.plugins.DockerDLTrainer;
+import bacmman.plugins.DLTrainer;
 import bacmman.plugins.Hint;
 import bacmman.plugins.SpotPositionProjection;
 import bacmman.plugins.plugins.segmenters.BackgroundEstimation;
@@ -24,7 +24,7 @@ import java.util.List;
  * <br>Dataset: candidates of the curated parent tracks (segmentation of the spot object class with the processing pipeline of the dataset, as the processing optimization), labelled by matching with the curated spots, and links of the curated spots (see {@link bacmman.processing.spot_dnn.SpotCandidateExporter}).
  * <br>Training modes: SPOT (crops only, label: matched to a curated spot) and SPOT_AND_PAIRS (also pairs of candidates linked / not linked in the curation, balanced batches, auxiliary loss on the vectors).
  */
-public class SpotClassTraining implements DockerDLTrainer, DockerDLTrainer.MixedPrecision, DockerDLTrainer.TestPredict, Hint {
+public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, DLTrainer.TestPredict, Hint {
     public enum SPLIT_MODE {ALTERNATE_TRACKS, SELECTION_NAME}
     public enum MODE {SPOT, SPOT_AND_PAIRS}
     public enum PAIR_LOSS {PAIR_LOGISTIC, CONTRASTIVE}

@@ -29,6 +29,26 @@ import java.util.function.Consumer;
 public class RemoteHITLExecution extends RemoteDockerExecution implements ExchangeRelay {
     static final Logger logger = LoggerFactory.getLogger(RemoteHITLExecution.class);
     public static final String CONTAINER_EXCHANGE = "/hitl_exchange";
+
+    /**
+     * @return exchange directory as seen by the training process: in the container (docker) or on the host (python environment)
+     */
+    public String getRemoteExchange() {
+        return remoteExchange;
+    }
+
+    public String getExchangeDirectory() {
+        return useDocker ? CONTAINER_EXCHANGE : remoteExchange;
+    }
+
+    /**
+     * @param remoteExchange exchange directory of the host of a session started earlier (to attach to it), null: a new one is created at connection
+     */
+    public RemoteHITLExecution setRemoteExchange(String remoteExchange) {
+        this.presetExchange = remoteExchange;
+        return this;
+    }
+    String presetExchange;
     static final long POLL_MS = 100, SPECS_MS = 1000, STATUS_MS = 2000;
     // files of the local training directory that are not sent: written by the training process, local state of the session, or sent separately (manifest)
     static final String[] HITL_DIR_EXCLUDES = new String[]{"/" + HITLSession.SAMPLES_DIR + "/" + HITLSession.MANIFEST, "/" + HITLSession.STATUS, "/hitl_weights*", "/exchange/", "*.tmp", "*.part", "/" + HITLSession.CROPS, "/" + HITLSession.EXPORTED};
@@ -60,7 +80,8 @@ public class RemoteHITLExecution extends RemoteDockerExecution implements Exchan
     public RemoteHITLExecution connect() throws IOException {
         super.connect();
         String sessionId = Long.toHexString(System.currentTimeMillis()) + Integer.toHexString(new Random().nextInt(1 << 16));
-        RemoteHost.Result ex = host.execShell(60, null, null, "if [ -d /dev/shm ] && [ -w /dev/shm ]; then d=/dev/shm/bacmman_hitl_" + sessionId + "; else d=" + RemoteHost.quote(remoteWd + "/" + HITLSession.HITL_DIR + "/exchange") + "; fi; mkdir -p \"$d\" && echo \"$d\"");
+        RemoteHost.Result ex = presetExchange != null ? host.execShell(60, null, null, "mkdir -p " + RemoteHost.quote(presetExchange) + " && echo " + RemoteHost.quote(presetExchange))
+                : host.execShell(60, null, null, "if [ -d /dev/shm ] && [ -w /dev/shm ]; then d=/dev/shm/bacmman_hitl_" + sessionId + "; else d=" + RemoteHost.quote(remoteWd + "/" + HITLSession.HITL_DIR + "/exchange") + "; fi; mkdir -p \"$d\" && echo \"$d\"");
         if (!ex.ok()) throw new IOException("Could not create the exchange directory on " + host.getName() + ": " + ex);
         remoteExchange = ex.stdout.trim();
         exchangeInShm = remoteExchange.startsWith("/dev/shm/");
@@ -151,6 +172,44 @@ public class RemoteHITLExecution extends RemoteDockerExecution implements Exchan
     }
 
     protected void relayRequest(Path inputFile, long timeoutMs) {
+        if (useDocker) relayRequestDocker(inputFile, timeoutMs);
+        else relayRequestSsh(inputFile, timeoutMs);
+    }
+
+    /**
+     * Training process in a python environment of the host (no container): the request is copied to the exchange directory of the host, the host waits for the result (one ssh command), which is copied back. ssh connections are shared, so each step is fast.
+     */
+    protected void relayRequestSsh(Path inputFile, long timeoutMs) {
+        String name = inputFile.getFileName().toString();
+        String upload = remoteExchange + "/" + name.replace(".h5", ".upload"), in = remoteExchange + "/" + name;
+        String out = name.replace("inputs", "outputs"), err = name.replace(".h5", ".error");
+        Path dir = inputFile.getParent();
+        try {
+            host.pushFileTo(inputFile, upload, new RemoteHost.Sync().compress(false));
+            Files.deleteIfExists(inputFile);
+            int n = (int) Math.max(1, timeoutMs / POLL_MS);
+            String wait = "mv " + RemoteHost.quote(upload) + " " + RemoteHost.quote(in) + " && for i in $(seq " + n + "); do if [ -f " + RemoteHost.quote(remoteExchange + "/" + out) + " ]; then echo OUT; exit 0; fi; if [ -f " + RemoteHost.quote(remoteExchange + "/" + err) + " ]; then echo ERR; exit 0; fi; sleep 0." + POLL_MS / 100 + "; done; echo TIMEOUT";
+            RemoteHost.Result res = host.execShell((int) (timeoutMs / 1000) + 60, null, null, wait);
+            String status = res.stdout.trim();
+            String file = status.endsWith("OUT") ? out : (status.endsWith("ERR") ? err : null);
+            if (file != null && !closed) {
+                Path tmp = dir.resolve(file + ".relay");
+                host.pullFile(remoteExchange + "/" + file, tmp, new RemoteHost.Sync().compress(false));
+                Files.move(tmp, dir.resolve(file), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                host.exec("rm", "-f", remoteExchange + "/" + file);
+            } else host.exec("rm", "-f", in, remoteExchange + "/" + out);
+        } catch (Exception e) {
+            if (closed) return;
+            logger.error("Error relaying prediction request {} to {}", name, host.getName(), e);
+            try { // the engine reports the error
+                Files.write(dir.resolve(err), Collections.singletonList("Error while sending the prediction request to " + host.getName() + ": " + e.getMessage()));
+            } catch (IOException ex) {
+                logger.debug("could not write error file", ex);
+            }
+        }
+    }
+
+    protected void relayRequestDocker(Path inputFile, long timeoutMs) {
         String container = containerId;
         String name = inputFile.getFileName().toString();
         String uploadName = name.replace(".h5", ".upload"); // not processed by the training process until renamed
@@ -196,6 +255,10 @@ public class RemoteHITLExecution extends RemoteDockerExecution implements Exchan
      */
     protected void pollSpecs() {
         if (closed) return;
+        if (!useDocker) {
+            pollSpecsSsh();
+            return;
+        }
         String container = containerId;
         Path ex = localExchange;
         Path local = ex.resolve(HITLSession.MODEL_SPECS);
@@ -218,8 +281,46 @@ public class RemoteHITLExecution extends RemoteDockerExecution implements Exchan
         }
     }
 
+    /**
+     * python environment of the host: modification time of the model specs read on the host, the file is copied when it changed
+     */
+    protected void pollSpecsSsh() {
+        Path ex = localExchange;
+        Path local = ex.resolve(HITLSession.MODEL_SPECS);
+        String specs = remoteExchange + "/" + HITLSession.MODEL_SPECS;
+        try {
+            // date -r: modification time on Linux and macOS
+            RemoteHost.Result r = host.execShell(30, null, null, "if [ -f " + RemoteHost.quote(remoteExchange + "/model_specs.lock") + " ]; then echo LOCK; elif [ -f " + RemoteHost.quote(specs) + " ]; then date -r " + RemoteHost.quote(specs) + " +%s; else echo NONE; fi");
+            String o = r.stdout.trim();
+            if (o.equals("LOCK") || o.isEmpty()) return;
+            if (o.equals("NONE")) {
+                specsModTime = -1;
+                Files.deleteIfExists(local);
+                return;
+            }
+            long mod = Long.parseLong(o);
+            if (mod != specsModTime || !Files.exists(local)) {
+                Path tmp = ex.resolve(HITLSession.MODEL_SPECS + ".relay");
+                if (host.pullFile(specs, tmp, new RemoteHost.Sync())) {
+                    specsModTime = mod;
+                    Files.move(tmp, local, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                }
+            }
+        } catch (Exception e) {
+            if (!closed) logger.debug("could not poll model specs", e);
+        }
+    }
+
     protected void pollStatus() {
         if (closed) return;
+        if (!useDocker) {
+            try {
+                host.pullFile(remoteWd + "/" + HITLSession.HITL_DIR + "/" + HITLSession.STATUS, localHitlDir.resolve(HITLSession.STATUS), new RemoteHost.Sync());
+            } catch (Exception e) {
+                if (!closed) logger.debug("could not poll status", e);
+            }
+            return;
+        }
         try {
             gateway.copyFromContainer(containerId, CONTAINER_DATA + "/" + HITLSession.HITL_DIR + "/" + HITLSession.STATUS, localHitlDir.resolve(HITLSession.STATUS));
         } catch (Exception e) {

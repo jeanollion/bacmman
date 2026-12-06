@@ -156,7 +156,8 @@ public class DataAnalysisPanel {
             workingDirPanel.setWorkingDirectory(wd);
             this.updateWD();
         }, ProgressCallback.get(bacmmanLogger), new UnaryPair<>("NOTEBOOK_ARGS", "--IdentityProvider.token='" + jupyterToken + "'"), new UnaryPair<>("NB_UID", uid+""), new UnaryPair<>("NB_GID", gid+"")) //new UnaryPair<>("DOCKER_STACKS_JUPYTER_CMD", "notebook")
-                .setImageRequirements("data_analysis", null, null, null).setJupyterHints();
+                .setImageRequirements("data_analysis", null, null, null).setJupyterHints()
+                .setPythonCommand((wd, ports) -> new String[]{"python", "-m", "jupyter", "lab", "--no-browser", "--ip=localhost", "--port=" + ports[0], "--IdentityProvider.token=" + jupyterToken, "--ServerApp.root_dir=" + wd}); // python environment (without docker)
         workingDirPanel.setSingleButton("Set", "Sets the working directory: folder containing the notebooks, and available as /data in the Jupyter server", "Folder containing the notebooks (in sub-folders as well). Right click: recent folders, or choose a folder. Click <em>Set</em> to apply it");
 
 

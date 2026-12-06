@@ -8,7 +8,11 @@ import bacmman.github.gist.DLModelMetadata;
 
 import java.util.List;
 
-public interface DockerDLTrainer extends Plugin {
+/**
+ * Method that trains a deep-learning model by running python scripts in a training container (docker container, python
+ * environment..., see {@link bacmman.core.training.TrainingContainer})
+ */
+public interface DLTrainer extends Plugin {
     TrainingConfigurationParameter getConfiguration();
     Parameter[] getDatasetExtractionParameters();
 

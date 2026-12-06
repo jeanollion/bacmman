@@ -1,5 +1,6 @@
 package bacmman.core.remote;
 
+
 import org.json.simple.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,6 +12,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -37,6 +39,29 @@ public class RemoteHost {
     String identityFile;
     /** work directory on the host: datasets, runs and training directories are copied there */
     String workDir = "bacmman-remote";
+    /** folder of python environments, in the work directory of the host by default (see {@link #getPythonEnvDir()}) */
+    public static final String DEFAULT_PYTHON_ENV_SUBDIR = "dl-env";
+    String pythonEnvDir; // null: default
+
+    /**
+     * @return folder of the host where python environments (training without docker) are installed: by default, {@link #DEFAULT_PYTHON_ENV_SUBDIR} in the work directory of the host, so that all files of BACMMAN on the host are in one folder
+     */
+    public String getPythonEnvDir() {
+        return pythonEnvDir != null ? pythonEnvDir : getDefaultPythonEnvDir();
+    }
+
+    /** @return default folder of python environments: in the work directory of the host */
+    public String getDefaultPythonEnvDir() {
+        String wd = workDir == null || workDir.trim().isEmpty() ? "bacmman-remote" : workDir.trim();
+        while (wd.length() > 1 && wd.endsWith("/")) wd = wd.substring(0, wd.length() - 1);
+        return wd + "/" + DEFAULT_PYTHON_ENV_SUBDIR;
+    }
+
+    /** @param pythonEnvDir folder of python environments, null or empty: default (see {@link #getDefaultPythonEnvDir()}) */
+    public RemoteHost setPythonEnvDir(String pythonEnvDir) {
+        this.pythonEnvDir = pythonEnvDir == null || pythonEnvDir.trim().isEmpty() ? null : pythonEnvDir.trim();
+        return this;
+    }
     /** java command and options used to run bacmman jobs on the host */
     String javaCommand = "java", javaOptions = "-Xmx16g";
     /** classpath of bacmman on the host (e.g. ~/bacmman/lib/*) */
@@ -119,9 +144,20 @@ public class RemoteHost {
         List<String> res = new ArrayList<>(Arrays.asList("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=" + connectTimeoutSeconds, "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"));
         if (port > 0) res.addAll(Arrays.asList("-p", Integer.toString(port)));
         if (identityFile != null) res.addAll(Arrays.asList("-i", identityFile));
+        // tunnels (-N) have their own connection: through a shared connection, the ssh process would exit at once and the tunnel would look closed
+        if (!Arrays.asList(extraOptions).contains("-N")) res.addAll(connectionSharing());
         res.addAll(Arrays.asList(extraOptions));
         res.add(destination);
         return res;
+    }
+
+    /**
+     * @return ssh options that share one connection between successive commands (much faster than a new connection per command), not available on Windows
+     */
+    static List<String> connectionSharing() {
+        if (System.getProperty("os.name").toLowerCase().startsWith("windows")) return Collections.emptyList();
+        String dir = System.getProperty("java.io.tmpdir");
+        return Arrays.asList("-o", "ControlMaster=auto", "-o", "ControlPath=" + Paths.get(dir, "bacmman-ssh-%C").toString(), "-o", "ControlPersist=120");
     }
 
     /**
@@ -131,6 +167,7 @@ public class RemoteHost {
         StringBuilder sb = new StringBuilder("ssh -o BatchMode=yes -o ConnectTimeout=" + connectTimeoutSeconds);
         if (port > 0) sb.append(" -p ").append(port);
         if (identityFile != null) sb.append(" -i ").append(quote(identityFile));
+        for (String o : connectionSharing()) sb.append(' ').append(o.startsWith("-") ? o : quote(o));
         return sb.toString();
     }
 
@@ -285,6 +322,13 @@ public class RemoteHost {
         final List<String> excludes = new ArrayList<>(), includes = new ArrayList<>();
         boolean tolerateOwnership = true;
         boolean checksum, copyLinks, update;
+        boolean compress = true;
+
+        /** compression of transferred data: useless for files that are already compressed (e.g. HDF5 datasets) */
+        public Sync compress(boolean compress) {
+            this.compress = compress;
+            return this;
+        }
 
         /** files absent from the source are deleted from the destination */
         public Sync delete(boolean delete) {
@@ -331,7 +375,7 @@ public class RemoteHost {
         }
 
         List<String> options() {
-            List<String> res = new ArrayList<>(Arrays.asList("-rlptz"));
+            List<String> res = new ArrayList<>(Arrays.asList(compress ? "-rlptz" : "-rlpt"));
             if (tolerateOwnership) res.addAll(Arrays.asList("--no-owner", "--no-group", "--chmod=u+rw"));
             if (delete) res.add("--delete");
             if (checksum) res.add("--checksum");
@@ -359,10 +403,49 @@ public class RemoteHost {
      * Copies one local file into {@param remoteDir} (e.g. an index file pushed after the data it lists)
      */
     public Result pushFile(Path localFile, String remoteDir) throws IOException {
-        List<String> cmd = rsync(new Sync());
+        return pushFile(localFile, remoteDir, new Sync());
+    }
+
+    /**
+     * Copies one local file into {@param remoteDir} (created if needed). Incremental: only modified parts are sent
+     */
+    public Result pushFile(Path localFile, String remoteDir, Sync options) throws IOException {
+        Result mk = exec("mkdir", "-p", remoteDir);
+        if (!mk.ok()) throw new IOException("Could not create " + remoteDir + " on " + name + ": " + mk);
+        List<String> cmd = rsync(options);
         cmd.add(localFile.toAbsolutePath().toString());
         cmd.add(destination + ":" + rsyncPath(remoteDir) + "/");
         return checked(run(cmd, 0, null, null), "push " + localFile);
+    }
+
+    /**
+     * Copies one local file to a file of the host (directory created if needed; incremental)
+     */
+    public Result pushFileTo(Path localFile, String remoteFile, Sync options) throws IOException {
+        int i = remoteFile.lastIndexOf('/');
+        if (i > 0) {
+            Result mk = exec("mkdir", "-p", remoteFile.substring(0, i));
+            if (!mk.ok()) throw new IOException("Could not create " + remoteFile.substring(0, i) + " on " + name + ": " + mk);
+        }
+        List<String> cmd = rsync(options);
+        cmd.add(localFile.toAbsolutePath().toString());
+        cmd.add(destination + ":" + rsyncPath(remoteFile));
+        return checked(run(cmd, 0, null, null), "push " + localFile);
+    }
+
+    /**
+     * Copies one file of the host to a local file (incremental: only modified parts are transferred)
+     * @return false if the file does not exist on the host
+     */
+    public boolean pullFile(String remoteFile, Path localFile, Sync options) throws IOException {
+        Files.createDirectories(localFile.toAbsolutePath().getParent());
+        List<String> cmd = rsync(options);
+        cmd.add(destination + ":" + rsyncPath(remoteFile));
+        cmd.add(localFile.toAbsolutePath().toString());
+        Result r = run(cmd, 0, null, null);
+        if (r.exitCode == 23 && (r.stderr.contains("No such file") || r.stderr.contains("does not exist"))) return false; // partial transfer: missing source
+        checked(r, "pull " + remoteFile);
+        return true;
     }
 
     /**
@@ -622,6 +705,7 @@ public class RemoteHost {
         if (port > 0) res.put("port", port);
         if (identityFile != null) res.put("identityFile", identityFile);
         res.put("workDir", workDir);
+        if (pythonEnvDir != null) res.put("pythonEnvDir", pythonEnvDir);
         res.put("java", javaCommand);
         if (javaOptions != null) res.put("javaOptions", javaOptions);
         if (classpath != null) res.put("classpath", classpath);
@@ -633,6 +717,7 @@ public class RemoteHost {
         if (json.containsKey("port")) h.port = ((Number) json.get("port")).intValue();
         h.identityFile = (String) json.get("identityFile");
         if (json.containsKey("workDir")) h.workDir = (String) json.get("workDir");
+        if (json.containsKey("pythonEnvDir")) h.setPythonEnvDir((String) json.get("pythonEnvDir"));
         if (json.containsKey("java")) h.javaCommand = (String) json.get("java");
         h.javaOptions = (String) json.get("javaOptions");
         h.classpath = (String) json.get("classpath");

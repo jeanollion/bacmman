@@ -37,7 +37,20 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
     @Override
     public boolean isValid() {
         if (ignored.getAsBoolean()) return true;
+        if (selectedItem == null && pendingTag != null && !pendingTag.isEmpty()) return true; // version that is not listed here (e.g. image of a remote host): checked when training starts
         return super.isValid();
+    }
+
+    @Override
+    public boolean sameContent(Parameter other) { // same version, whether it is listed or not
+        if (!(other instanceof DockerImageParameter)) return false;
+        return Objects.equals(toJSONEntry(), ((DockerImageParameter) other).toJSONEntry());
+    }
+
+    @Override
+    public String toString() {
+        if (selectedItem == null && pendingTag != null && !pendingTag.isEmpty()) return name + ": " + pendingTag + " (not listed)";
+        return super.toString();
     }
 
     public DockerImageParameter(String name) {
@@ -81,6 +94,14 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
             }
         }
         return this;
+    }
+
+    /**
+     * copies the requirements (image name, version prefix and range, filter) of another parameter
+     */
+    public DockerImageParameter setImageRequirementsFrom(DockerImageParameter other) {
+        this.imageFilter = other.imageFilter;
+        return setImageRequirement(other.imageName, other.versionPrefix, other.minimalVersion, other.maximalVersion);
     }
 
     public DockerImageParameter addArchFilter() {
@@ -152,22 +173,44 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
             .distinct()
             .forEach(allImages::add);
         Collections.sort(allImages);
-        if (selectedItem != null) {
+        if (selectedItem == null && pendingTag != null) { // tag set before it was listed (e.g. image of a remote host)
+            DockerGateway.DockerImage sel = allImages.stream().filter(c -> c.getTag().equals(pendingTag)).findFirst().orElse(null);
+            if (sel != null) {
+                pendingTag = null;
+                selectedItem = sel;
+            }
+        } else if (selectedItem != null) {
             DockerGateway.DockerImage sel = allImages.stream().filter(c -> c.getTag().equals(selectedItem.getTag())).findFirst().orElse(null);
             if (sel != null) selectedItem = sel; // simply replace instance
-            else setValue(null);
+            else { // not listed (e.g. images of another host): kept, and selected again when listed
+                pendingTag = selectedItem.getTag();
+                selectedItem = null;
+            }
         } else if (notInit && !allImages.isEmpty() && !isAllowNoSelection()) {
             setValue(allImages.stream().filter(DockerGateway.DockerImage::isInstalled).findFirst().orElse(allImages.get(0)));
         }
     }
 
+    /** tag of the selected image when it is not listed (e.g. image of a remote host, listed when its daemon is connected) */
+    String pendingTag;
+
     @Override
     public void setSelectedItem(String value) {
-        setValue(mapper.apply(value));
+        DockerGateway.DockerImage im = mapper.apply(value);
+        String tag = DockerGateway.DockerImage.parseTagString(value);
+        setValue(im);
+        if (im == null && tag != null && !tag.isEmpty()) pendingTag = tag;
+    }
+
+    @Override
+    public void setContentFrom(Parameter other) {
+        super.setContentFrom(other);
+        if (other instanceof DockerImageParameter && selectedItem == null) pendingTag = ((DockerImageParameter) other).pendingTag;
     }
 
     @Override
     public void setValue(DockerGateway.DockerImage value) {
+        pendingTag = null;
         selectedItem = value;
         fireListeners();
         setCondValue();
@@ -178,9 +221,16 @@ public class DockerImageParameter extends AbstractChoiceParameter<DockerGateway.
         return selectedItem;
     }
 
+    /** @return selected image, or the image of the selected tag when it is not listed (e.g. image of a remote host, image lists not refreshed), null if none */
+    public DockerGateway.DockerImage getSelectedImage() {
+        if (selectedItem != null) return selectedItem;
+        if (pendingTag != null && !pendingTag.isEmpty()) return new DockerGateway.DockerImage(pendingTag, null);
+        return null;
+    }
+
     @Override
     public Object toJSONEntry() {
-        if (selectedItem == null) return "";
+        if (selectedItem == null) return pendingTag == null ? "" : pendingTag;
         else return selectedItem.getTag();
     }
 

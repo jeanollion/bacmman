@@ -11,6 +11,8 @@ import java.io.File;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -149,6 +151,31 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
         }
         trainingParameters.dockerImage.refreshImageList(gateway);
         return trainingParameters.dockerImage.getValue();
+    }
+
+    /**
+     * Version for a python environment: its packages are those of the dockerfile shipped with BACMMAN for this version
+     * @return selected version (for export if one is selected for export) with its dockerfile; without dockerfile if there is none for this version (e.g. docker image built on a host); the default version if none is selected
+     */
+    public DockerGateway.DockerImage getPythonEnvironmentImage(boolean export) {
+        DockerImageParameter p = export && trainingParameters.dockerImageExport.getSelectedImage() != null ? trainingParameters.dockerImageExport : trainingParameters.dockerImage;
+        DockerGateway.DockerImage sel = p.getSelectedImage();
+        if (sel == null) {
+            p.refreshImageList((DockerGateway) null); // versions that have a dockerfile: default one selected
+            return p.getValue();
+        }
+        String file = p.getDockerFileForTag(sel.getTag());
+        return file == null ? sel : new DockerGateway.DockerImage(sel.getTag(), null, file);
+    }
+
+    /**
+     * @return true if the model is exported with the version used for training (no other version selected for export): it is then exported at the end of training
+     */
+    public boolean exportWithTrainingVersion() {
+        DockerGateway.DockerImage export = trainingParameters.dockerImageExport.getSelectedImage();
+        if (export == null) return true;
+        DockerGateway.DockerImage train = trainingParameters.dockerImage.getSelectedImage();
+        return train != null && export.getTag().equals(train.getTag());
     }
 
     public DockerGateway.DockerImage getSelectedDockerImage(boolean export) {
@@ -368,8 +395,43 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
     }
 
     public static class TrainingParameter extends GroupParameterAbstract<TrainingParameter> implements PythonConfiguration {
-        DockerImageParameter dockerImage = new DockerImageParameter("Docker Image");
-        DockerImageParameter dockerImageExport = new DockerImageParameter("Docker Image (export)").setAllowNoSelection(true).setHint("Docker image used to export model only. If left to void, <em>Docker Image</em> will be used");
+        // version of the environment (docker image / python environment), for all types of container. Former name: "Docker Image" (configurations of former versions are read, see initFromJSONEntry)
+        DockerImageParameter dockerImage = new DockerImageParameter("Version")
+                .setHint("Version of the software used for training (e.g. tf-2.14.0: TensorFlow 2.14.0), whatever the container (Docker or Python Environment). By default the most recent version is selected.<br>With Docker, a version that is not installed is built when training starts (several minutes, internet connection required); with a Python Environment, it is installed.<br>Technical: docker image built from the dockerfile shipped with BACMMAN; python environments install the same packages");
+        DockerImageParameter dockerImageExport = new DockerImageParameter("Version (export)").setAllowNoSelection(true)
+                .setHint("Version used only to export the trained model (e.g. an older TensorFlow version, to use the model with older software). Leave empty to use <em>Version</em>. The version used for export is recorded with the model in the library");
+        static final Map<String, String> FORMER_NAMES = new HashMap<String, String>() {{
+            put("Docker Image", "Version");
+            put("Docker Image (export)", "Version (export)");
+        }};
+        final Parameter[] additionalParameters;
+
+        /**
+         * @param export image used to export the model
+         * @return parameter of the version of the environment
+         */
+        public DockerImageParameter getDockerImageParameter(boolean export) {
+            return export ? dockerImageExport : dockerImage;
+        }
+
+        @Override
+        public void initFromJSONEntry(Object jsonEntry) {
+            if (jsonEntry instanceof JSONArray) { // former names of the versions
+                JSONArray children = new JSONArray();
+                for (Object o : (JSONArray) jsonEntry) {
+                    if (o instanceof JSONObject && ((JSONObject) o).size() == 1) {
+                        Object key = ((JSONObject) o).keySet().iterator().next();
+                        if (FORMER_NAMES.containsKey(key)) {
+                            JSONObject renamed = new JSONObject();
+                            renamed.put(FORMER_NAMES.get(key), ((JSONObject) o).get(key));
+                            o = renamed;
+                        }
+                    }
+                    children.add(o);
+                }
+                super.initFromJSONEntry(children);
+            } else super.initFromJSONEntry(jsonEntry);
+        }
 
         /**
          * @param gatewaySupplier gateway whose images are listed (e.g. docker daemon of the remote host that runs training), null: local docker gateway
@@ -394,6 +456,7 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
         protected TrainingParameter(String name, Parameter[] additionnalParameter) {
             super(name);
             this.children = new ArrayList<>();
+            this.additionalParameters = additionnalParameter;
             children.add(dockerImage);
             children.add(dockerImageExport);
             children.add(epochNumber);
@@ -404,6 +467,14 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
             children.add(modelName);
             children.add(loadModelFile);
             initChildList();
+        }
+
+        /**
+         * @return image (version) selected for export, or for training if none is selected for export, even if it is not listed (e.g. image lists not refreshed): it is recorded in the metadata of the model
+         */
+        public DockerGateway.DockerImage getSelectedDockerImage(boolean export) {
+            DockerGateway.DockerImage im = export ? this.dockerImageExport.getSelectedImage() : null;
+            return im != null ? im : this.dockerImage.getSelectedImage();
         }
 
         public DockerGateway.DockerImage getDockerImage(boolean export) {
@@ -428,8 +499,11 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
 
         @Override
         public TrainingParameter duplicate() {
-            TrainingParameter res = new TrainingParameter(name, children.stream().limit(children.size()-3).toArray(Parameter[]::new) );
+            TrainingParameter res = new TrainingParameter(name, ParameterUtils.duplicateArray(additionalParameters));
             ParameterUtils.setContent(res.children, children);
+            res.dockerImage.setImageRequirementsFrom(dockerImage);
+            res.dockerImageExport.setImageRequirementsFrom(dockerImageExport);
+            ParameterUtils.setContent(res.children, children); // versions: after their requirements
             transferStateArguments(this, res);
             return res;
         }
@@ -437,6 +511,7 @@ public class TrainingConfigurationParameter extends GroupParameterAbstract<Train
         public JSONObject getPythonConfiguration() {
             JSONObject res = new JSONObject();
             for (Parameter p : this.children) {
+                if (p == dockerImage || p == dockerImageExport) continue; // used by BACMMAN only
                 if (p == loadModelFile) {
                     String lm = loadModelFile.getSelectedPath();
                     if (lm !=null ) res.put("load_model_file", lm);

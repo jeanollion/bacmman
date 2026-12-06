@@ -318,22 +318,42 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
      * Prediction is performed in the minimal area containing the seeds extended by a margin (see {@link DLResizeAndScale#getOptimalPredictionBoundingBox(BoundingBox, BoundingBox)}), then watershed is performed from the seeds
      */
     protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ) {
-        return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, manualSegMargin.getIntValue(), 0);
+        Image[] wholeInputs = getInputImages(parent, objectClassIdx, input);
+        int m = manualSegMargin.getIntValue();
+        return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, new int[]{m, m, m, m}, 0, wholeImageScaling(wholeInputs), wholeInputs);
     }
 
     /**
-     * If a segmented object touches the border of the prediction area (and this border is not the border of the image), the object is likely truncated: the margin is doubled and segmentation is performed again (at most 4 times)
+     * Manual actions (object creation, split) predict only an area around the points / object: the intensity scaling of the inputs is computed on the whole image, and applied to the area with constant scalers (see {@link DLResizeAndScale#withGlobalScaling}), so that the area is scaled as the whole image, and only the area is sent to the engine
+     * @param wholeInputs whole images of the inputs
+     * @return resize and scale with constant scaling (or the configured one if <em>Scale Image by Image</em> is selected, or scalers cannot be converted)
      */
-    protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ, int margin, int attempt) {
-        MutableBoundingBox minimalBounds = new MutableBoundingBox();
-        seedsXYZ.forEach(minimalBounds::union);  // landmark = relative to parent
-        minimalBounds.extend(new SimpleBoundingBox(-margin, margin, -margin, margin, 0, 0));
+    protected DLResizeAndScale wholeImageScaling(Image[] wholeInputs) {
+        return dlResample.withGlobalScaling(1, wholeInputs[0].getBoundingBox(), (inputIdx, frames) -> Stream.of(wholeInputs[inputIdx]));
+    }
+
+    /**
+     * @return area to predict around {@code minimalBounds} (relative to the parent), adjusted to the constraints of the network (see {@link DLResizeAndScale#getOptimalPredictionBoundingBox})
+     */
+    protected BoundingBox getPredictionBounds(BoundingBox minimalBounds, Image input) {
         BoundingBox inputBounds = input.getBoundingBox().duplicate().resetOffset();
         BoundingBox predBB = dlResample.getOptimalPredictionBoundingBox(minimalBounds, inputBounds);
         if (input.sizeZ() > 1 && predBB.sizeZ() < input.sizeZ()) predBB = new MutableBoundingBox(predBB).copyZ(inputBounds);
-        BoundingBox predBBF = predBB;
-        Image[] inputs = Arrays.stream(getInputImages(parent, objectClassIdx, input)).map(im -> im.crop(predBBF)).toArray(Image[]::new);
-        Image probaMap = predict(inputs)[0];
+        return predBB;
+    }
+
+    /**
+     * If a segmented object touches an edge of the prediction area (and this edge is not the border of the image), the object is likely truncated: the area is extended by the <em>Manual Segmentation Margin</em> on the touched edges only, and segmentation is performed again (at most 4 times)
+     * @param margins margin added around the points on each edge: xMin, xMax, yMin, yMax
+     */
+    protected RegionPopulation manualSegmentInArea(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedsXYZ, int[] margins, int attempt, DLResizeAndScale dl, Image[] wholeInputs) {
+        MutableBoundingBox minimalBounds = new MutableBoundingBox();
+        seedsXYZ.forEach(minimalBounds::union);  // landmark = relative to parent
+        minimalBounds.extend(new SimpleBoundingBox(-margins[0], margins[1], -margins[2], margins[3], 0, 0));
+        BoundingBox inputBounds = input.getBoundingBox().duplicate().resetOffset();
+        BoundingBox predBB = getPredictionBounds(minimalBounds, input);
+        Image[] inputs = Arrays.stream(wholeInputs).map(im -> im.crop(predBB)).toArray(Image[]::new);
+        Image probaMap = predict(dl, inputs)[0]; // only the area is predicted, scaled as the whole image
         probaMap.resetOffset();
         Offset rev = predBB.duplicate().reverseOffset();
         List<Point> seeds = seedsXYZ.stream().map(p -> p.duplicate().translate(rev)).collect(Collectors.toList());
@@ -349,18 +369,37 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
         RegionPopulation res = WatershedTransform.watershed(probaMap, pMask, seedObjects, config);
         res.filter(new RegionPopulation.Size().setMin(2)); // remove seeds outside mask
         if (attempt < 4 && !predBB.sameBounds(inputBounds)) {
-            BoundingBox pb = predBB;
-            boolean truncated = res.getRegions().stream().map(Region::getBounds).anyMatch(b -> {
-                int xMin = res.isAbsoluteLandmark() ? b.xMin() : b.xMin() + pb.xMin(), xMax = res.isAbsoluteLandmark() ? b.xMax() : b.xMax() + pb.xMin();
-                int yMin = res.isAbsoluteLandmark() ? b.yMin() : b.yMin() + pb.yMin(), yMax = res.isAbsoluteLandmark() ? b.yMax() : b.yMax() + pb.yMin();
-                return xMin <= pb.xMin() && pb.xMin() > inputBounds.xMin() || xMax >= pb.xMax() && pb.xMax() < inputBounds.xMax()
-                        || yMin <= pb.yMin() && pb.yMin() > inputBounds.yMin() || yMax >= pb.yMax() && pb.yMax() < inputBounds.yMax();
-            });
-            if (truncated) return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, Math.max(1, margin) * 2, attempt + 1);
+            boolean[] touched = touchedEdges(res, predBB, inputBounds);
+            if (touched[0] || touched[1] || touched[2] || touched[3]) {
+                int step = Math.max(1, manualSegMargin.getIntValue());
+                int[] newMargins = margins.clone();
+                for (int i = 0; i < 4; ++i) if (touched[i]) newMargins[i] += step; // only the touched edges are moved
+                return manualSegmentInArea(input, parent, segmentationMask, objectClassIdx, seedsXYZ, newMargins, attempt + 1, dl, wholeInputs);
+            }
         }
         if (!res.isAbsoluteLandmark()) res.translate(predBB, false); // relative to parent
         res.translate(parent.getBounds(), true);
         res.sortBySpatialOrder(ObjectOrderTracker.IndexingOrder.YXZ);
+        return res;
+    }
+
+    /**
+     * @param pop segmented objects (relative to the prediction area, or absolute)
+     * @param area prediction area (relative to the parent)
+     * @param image bounds of the image (relative to the parent)
+     * @return for each edge of the prediction area (xMin, xMax, yMin, yMax): true if an object touches it and it is not the border of the image
+     */
+    static boolean[] touchedEdges(RegionPopulation pop, BoundingBox area, BoundingBox image) {
+        boolean[] res = new boolean[4];
+        for (Region r : pop.getRegions()) {
+            BoundingBox b = r.getBounds();
+            int xMin = pop.isAbsoluteLandmark() ? b.xMin() : b.xMin() + area.xMin(), xMax = pop.isAbsoluteLandmark() ? b.xMax() : b.xMax() + area.xMin();
+            int yMin = pop.isAbsoluteLandmark() ? b.yMin() : b.yMin() + area.yMin(), yMax = pop.isAbsoluteLandmark() ? b.yMax() : b.yMax() + area.yMin();
+            res[0] |= xMin <= area.xMin() && area.xMin() > image.xMin();
+            res[1] |= xMax >= area.xMax() && area.xMax() < image.xMax();
+            res[2] |= yMin <= area.yMin() && area.yMin() > image.yMin();
+            res[3] |= yMax >= area.yMax() && area.yMax() < image.yMax();
+        }
         return res;
     }
 
@@ -383,7 +422,33 @@ public class ProbabilityMapSegmenter implements Segmenter, GlobalHistogramConfig
     // Object Splitter implementation
     @Override
     public RegionPopulation splitObject(Image input, SegmentedObject parent, int objectClassIdx, Region object) {
+        if (predict.getSelected() && manualSegMargin.getIntValue() > 0) return splitObjectInArea(input, parent, objectClassIdx, object);
         return splitObject(input, parent, objectClassIdx, object, initSplitAndMerge(input, objectClassIdx, parent) );
+    }
+
+    /**
+     * Manual split: only the area around the object (+ <em>Manual Segmentation Margin</em>) is predicted, scaled as the whole image (see {@link #wholeImageScaling(Image[])})
+     */
+    protected RegionPopulation splitObjectInArea(Image input, SegmentedObject parent, int objectClassIdx, Region object) {
+        if (input == null) input = parent.getPreFilteredImage(objectClassIdx);
+        int margin = manualSegMargin.getIntValue();
+        MutableBoundingBox minimalBounds = new MutableBoundingBox(object.getBounds());
+        if (object.isAbsoluteLandMark()) minimalBounds.translate(parent.getBounds().duplicate().reverseOffset()); // relative to parent
+        minimalBounds.extend(new SimpleBoundingBox(-margin, margin, -margin, margin, 0, 0));
+        BoundingBox predBB = getPredictionBounds(minimalBounds, input);
+        Image[] wholeInputs = getInputImages(parent, objectClassIdx, input);
+        Image[] inputs = Arrays.stream(wholeInputs).map(im -> im.crop(predBB)).toArray(Image[]::new);
+        Image probaMap = predict(wholeImageScaling(wholeInputs), inputs)[0];
+        probaMap.resetOffset();
+        SplitAndMergeEDM sm = (SplitAndMergeEDM)new SplitAndMergeEDM(probaMap, probaMap, splitThreshold.getValue().doubleValue(), SplitAndMergeEDM.INTERFACE_VALUE.MEDIAN).setMapsProperties(false, false);
+        BoundingBox area = object.isAbsoluteLandMark() ? predBB.duplicate().translate(parent.getBounds()) : predBB; // area in the landmark of the object
+        ImageInteger mask = object.getMaskAsImageInteger().cropWithOffset(area);
+        if (smVerbose && stores!=null) sm.setTestMode(TestableProcessingPlugin.getAddTestImageConsumer(stores, parent));
+        RegionPopulation res = sm.splitAndMerge(mask, 10, sm.objectNumberLimitCondition(2)); // relative to the area
+        res.sortBySpatialOrder(ObjectOrderTracker.IndexingOrder.YXZ);
+        res.translate(area, object.isAbsoluteLandMark()); // landmark of the object
+        if (res.getRegions().size()>2) RegionCluster.mergeUntil(res, 2, 0); // merge most connected until 2 objects remain
+        return res;
     }
 
     public RegionPopulation splitObject(Image input, SegmentedObject parent, int objectClassIdx, Region object, SplitAndMergeEDM sm) {

@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -19,7 +20,7 @@ import java.util.function.Consumer;
  *     <li>at the end, results are copied back to the local training directory, without replacing newer local files</li>
  * </ul>
  */
-public class RemoteDockerExecution implements AutoCloseable {
+public class RemoteDockerExecution implements AutoCloseable, bacmman.core.training.AbstractRun.RemoteFiles {
     static final Logger logger = LoggerFactory.getLogger(RemoteDockerExecution.class);
     public static final String CONTAINER_DATA = "/data", MOUNTS_DIR = ".mounts";
     protected final RemoteHost host;
@@ -37,9 +38,19 @@ public class RemoteDockerExecution implements AutoCloseable {
      */
     public RemoteDockerExecution(RemoteHost host, DockerGateway localGateway, Path localWd, Consumer<String> log) {
         this.host = Objects.requireNonNull(host);
-        this.localGateway = Objects.requireNonNull(localGateway);
+        this.localGateway = localGateway; // may be null without docker
         this.localWd = localWd.toAbsolutePath().normalize();
         this.log = log == null ? s -> {} : log;
+    }
+
+    protected boolean useDocker = true;
+
+    /**
+     * @param useDocker false: training does not run in a docker container of the host (e.g. python environment): no connection to the docker daemon
+     */
+    public RemoteDockerExecution setUseDocker(boolean useDocker) {
+        this.useDocker = useDocker;
+        return this;
     }
 
     public RemoteHost getHost() {
@@ -57,7 +68,7 @@ public class RemoteDockerExecution implements AutoCloseable {
         uid = Integer.parseInt(ids[0]);
         gid = Integer.parseInt(ids[1]);
         remoteWd = absolutePath(host.getRemotePath("dnn_training", remoteName(localWd)));
-        gateway = RemoteDocker.connect(host, localGateway).getGateway();
+        if (useDocker) gateway = RemoteDocker.connect(host, localGateway).getGateway();
         logger.debug("remote docker execution: host {} wd {} uid {} gid {}", host.getName(), remoteWd, uid, gid);
         return this;
     }
@@ -87,25 +98,73 @@ public class RemoteDockerExecution implements AutoCloseable {
         return remoteWd;
     }
 
+    public Path getLocalWorkingDirectory() {
+        return localWd;
+    }
+
+    @Override
+    public String getHostName() {
+        return host.getName();
+    }
+
+    /**
+     * Copies a file of the working directory of the host to the local working directory (incremental), nothing if it does not exist
+     */
+    @Override
+    public void pull(String relativePath) throws IOException {
+        host.pullFile(remoteWd + "/" + relativePath, localWd.resolve(relativePath), new RemoteHost.Sync().compress(!isUncompressed(Paths.get(relativePath))));
+    }
+
     /**
      * Copies the local training directory to the host (incremental)
      * @param excludes rsync patterns of files not copied (e.g. "/dataset.h5")
      */
     public void pushWorkingDirectory(Collection<String> excludes) throws IOException {
         log.accept("Copying the training directory to " + host.getName() + "...");
-        RemoteHost.Sync sync = new RemoteHost.Sync().exclude("/" + MOUNTS_DIR + "/", "/docker/", "*.part");
+        // incremental: only modified files are sent, and only the modified parts of large files (rsync delta transfer).
+        // datasets (HDF5, already compressed) are sent in a second pass without compression
+        RemoteHost.Sync sync = new RemoteHost.Sync().exclude("/" + MOUNTS_DIR + "/", "/docker/", "*.part", "/" + bacmman.core.training.Run.RUN_DIR + "/").exclude(UNCOMPRESSED);
         for (String e : excludes) sync.exclude(e);
         host.push(localWd, remoteWd, sync);
+        RemoteHost.Sync data = new RemoteHost.Sync().compress(false).exclude("/" + MOUNTS_DIR + "/", "/docker/", "*.part", "/" + bacmman.core.training.Run.RUN_DIR + "/");
+        for (String e : excludes) data.exclude(e);
+        data.include("*/").include(UNCOMPRESSED).exclude("*");
+        host.push(localWd, remoteWd, data);
+    }
+
+    /** files sent without compression */
+    static final String[] UNCOMPRESSED = new String[]{"*.h5", "*.hdf5", "*.keras", "*.zip", "*.gz", "*.npz", "*.tif", "*.tiff", "*.png"};
+    public static final String DATASETS_DIR = ".datasets";
+
+    /**
+     * @return directory of the host where the files of a local directory outside the training directory are copied: the same for all trainings (a dataset used by several trainings is copied once), and fixed, so that copies are incremental
+     */
+    public String remoteDirectoryOf(Path localDir) throws IOException {
+        return absolutePath(host.getRemotePath("dnn_training", DATASETS_DIR, remoteName(localDir.toAbsolutePath().normalize())));
+    }
+
+    /**
+     * Copies local files of a directory outside the training directory to the host (incremental, see {@link #remoteDirectoryOf(Path)})
+     * @return directory of the host
+     */
+    public String pushFiles(Path localDir, Collection<Path> localFiles) throws IOException {
+        String remoteDir = remoteDirectoryOf(localDir);
+        if (!localFiles.isEmpty()) log.accept("Copying " + localFiles.size() + " file(s) to " + host.getName() + "...");
+        for (Path f : localFiles) host.pushFile(f, remoteDir, new RemoteHost.Sync().compress(!isUncompressed(f)));
+        return remoteDir;
+    }
+
+    static boolean isUncompressed(Path f) {
+        String n = f.getFileName().toString().toLowerCase();
+        for (String p : UNCOMPRESSED) if (n.endsWith(p.substring(1))) return true;
+        return false;
     }
 
     /**
      * Copies local files (e.g. a dataset or a model file outside the training directory) to a directory of the host mounted at {@param containerDir}
      */
-    public void addMount(String containerDir, Collection<Path> localFiles) throws IOException {
-        String remoteDir = remoteWd + "/" + MOUNTS_DIR + "/" + containerDir.replaceAll("[^A-Za-z0-9_.-]", "_");
-        host.exec("mkdir", "-p", remoteDir);
-        if (!localFiles.isEmpty()) log.accept("Copying " + localFiles.size() + " file(s) to " + host.getName() + "...");
-        for (Path f : localFiles) host.pushFile(f, remoteDir);
+    public void addMount(String containerDir, Path localDir, Collection<Path> localFiles) throws IOException {
+        String remoteDir = pushFiles(localDir, localFiles);
         mounts.put(remoteDir, containerDir);
     }
 
