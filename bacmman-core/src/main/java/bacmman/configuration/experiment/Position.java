@@ -149,6 +149,7 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
     }
     public boolean singleFrameChannel(int channelIdx) {
         if (sourceImages==null) return false;
+        if (channelIdx >= getExperiment().getChannelImageCount(true)) return false; // channel has been removed (e.g. when freeing images stored before removal)
         return sourceImages.singleFrame(getExperiment().getSourceChannel(channelIdx));
     }
     public double getCalibratedTimePoint(int t, int c, int z) {
