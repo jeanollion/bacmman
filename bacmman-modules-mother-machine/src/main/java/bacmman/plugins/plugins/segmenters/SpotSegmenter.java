@@ -621,13 +621,13 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
     }
     
 
-    // optimization hints: thresholds without range use the automatic range ([value / 4, value x 4]); the propagation threshold is kept proportional to the seed Laplacian threshold
+    // optimization hints: thresholds without range use the automatic range ([value / 4, value x 4], logarithmic); the propagation threshold is kept proportional to the seed Laplacian threshold
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
         double ratio = laplacianThld.getDoubleValue() != 0 ? propagationThld.getDoubleValue() / laplacianThld.getDoubleValue() : 1;
         return java.util.Arrays.asList(
                 bacmman.processing.optimization.OptimizationHint.of(laplacianThld),
-                bacmman.processing.optimization.OptimizationHint.of(gaussianThld),
+                NORMALIZATION_MODE.NO_NORM.equals(normMode.getSelectedEnum()) ? bacmman.processing.optimization.OptimizationHint.aroundValue(gaussianThld, 4, -1, 1).log(false) : bacmman.processing.optimization.OptimizationHint.of(gaussianThld), // Gaussian of the input: raw intensity without normalization (arbitrary offset): linear range; otherwise 0 is the background level: automatic (logarithmic) range. The Laplacian ignores offsets: automatic range
                 bacmman.processing.optimization.OptimizationHint.of(propagationThld).relativeTo(laplacianThld, ratio),
                 bacmman.processing.optimization.OptimizationHint.of(qualityFormula),
                 bacmman.processing.optimization.OptimizationHint.of(minSpotSize).range(1, 50).log(true).selectedByDefault(false)

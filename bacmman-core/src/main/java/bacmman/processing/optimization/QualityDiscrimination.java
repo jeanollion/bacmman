@@ -38,6 +38,33 @@ public class QualityDiscrimination {
         }
     }
 
+    /**
+     * Average precision of a quality-based selection: the detected objects are ranked by decreasing quality, and the precision is averaged over the ranks of the true positives (area under the precision-recall curve of the detected objects).
+     * False positives ranked below all true positives do not change it; tied qualities are ranked pessimistically (precision at the end of the group of ties)
+     * @param tp qualities of the true positives
+     * @param fp qualities of the false positives
+     * @return average precision, 0 if there is no true positive
+     */
+    public static double averagePrecision(Collection<Double> tp, Collection<Double> fp) {
+        if (tp.isEmpty()) return 0;
+        double[][] all = new double[tp.size() + fp.size()][];
+        int k = 0;
+        for (double q : tp) all[k++] = new double[]{q, 1};
+        for (double q : fp) all[k++] = new double[]{q, 0};
+        Arrays.sort(all, (a, b) -> Double.compare(b[0], a[0]));
+        double sum = 0;
+        int tpCount = 0;
+        for (int start = 0; start < all.length; ) {
+            int end = start;
+            int tpGroup = 0;
+            while (end < all.length && (all[end][0] == all[start][0] || Double.isNaN(all[end][0]) && Double.isNaN(all[start][0]))) tpGroup += (int) all[end++][1];
+            tpCount += tpGroup;
+            sum += tpGroup * (double) tpCount / end;
+            start = end;
+        }
+        return sum / tp.size();
+    }
+
     public ObjectiveScore addMetrics(ObjectiveScore score) {
         return score.put("FP", falsePositives).put("qualityThreshold", qualityThreshold).put("FPAbove", falsePositivesAboveThreshold).put("precisionAbove", precision).put("discrimination", discrimination).put("AUC", auc);
     }

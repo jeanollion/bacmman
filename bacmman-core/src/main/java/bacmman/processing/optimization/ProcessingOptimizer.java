@@ -96,6 +96,19 @@ public class ProcessingOptimizer {
         /** values of the optimized parameters by path in the processing chain (see {@link ParameterSpec#getPath()}); null when unknown (e.g. progress read from the history of a remote run) */
         public Map<List<String>, Object> pathValues;
 
+        /** separator of the elements of the path of a parameter in the keys of {@link #values} */
+        public static final String PATH_SEPARATOR = " › ";
+
+        /** @return key of a parameter in {@link #values} (also in history.csv): its path in the processing chain */
+        public static String key(List<String> path) {
+            return String.join(PATH_SEPARATOR, path);
+        }
+
+        /** @return path of a key of {@link #values} (a key without separator is a parameter name, e.g. history of an earlier version: null) */
+        public static List<String> path(String key) {
+            return key.contains(PATH_SEPARATOR) ? Arrays.asList(key.split(java.util.regex.Pattern.quote(PATH_SEPARATOR))) : null;
+        }
+
         Progress(String stage, int evaluation, int stageEvaluation, ObjectiveScore score, double bestScore, Map<String, Object> values) {
             this.stage = stage;
             this.evaluation = evaluation;
@@ -201,6 +214,21 @@ public class ProcessingOptimizer {
         return null;
     }
 
+    double scoreTolerance = 0;
+
+    /**
+     * @param tolerance score differences smaller than this are not significant: after each search, the values are moved to the center of the region of evaluations whose score is within this tolerance of the best one (stable values, away from the edges of the region), see {@link #centerOnPlateau}. 0: the best evaluation is kept
+     */
+    public ProcessingOptimizer setScoreTolerance(double tolerance) {
+        this.scoreTolerance = tolerance;
+        return this;
+    }
+
+    public double getScoreTolerance() {
+        return scoreTolerance;
+    }
+
+    /** @param maxEvaluations maximal number of evaluations per combination of choices; 0: automatic, depending on the number of parameters (see {@link OptimizationSettings#automaticEvaluations}) */
     public ProcessingOptimizer setMaxEvaluations(int maxEvaluations) {
         this.maxEvaluations = maxEvaluations;
         return this;
@@ -596,7 +624,7 @@ public class ProcessingOptimizer {
                 for (ParameterSpec s : opt) {
                     if (!s.isActive(pipeline)) continue;
                     Object v = s.isChoice(pipeline) ? s.resolveChoice(pipeline).getSelectedItem() : (Object) s.resolve(pipeline).getDoubleValue();
-                    values.put(s.getName(), v);
+                    values.put(Progress.key(s.getPath()), v); // path: parameters with the same name (e.g. Value of two thresholds) are distinguished
                     pathValues.put(s.getPath(), v);
                 }
                 Progress p = new Progress(stage, evaluationCount, stageCount[0], r, stageBest[0], values);
@@ -681,12 +709,14 @@ public class ProcessingOptimizer {
             List<CompassSearch.Evaluation> leaf = new ArrayList<>(); // evaluations of this leaf, kept if the search is cancelled
             List<CompassSearch.Evaluation> h;
             try {
-                h = getParameterSearch().minimize(params, p -> {
+                java.util.function.ToDoubleFunction<List<TunableParameter>> fn = p -> {
                     ObjectiveScore r = objective.get();
                     logger.accept(prefix + ": " + p + " -> " + r);
                     leaf.add(new CompassSearch.Evaluation(p.stream().mapToDouble(TunableParameter::get).toArray(), r.value));
                     return r.value;
-                }, maxEvaluations, m -> logger.accept(prefix + ": " + m));
+                };
+                h = getParameterSearch().minimize(params, fn, maxEvaluations > 0 ? maxEvaluations : OptimizationSettings.automaticEvaluations(params.size()), m -> logger.accept(prefix + ": " + m));
+                h = centerOnPlateau(params, h, fn, m -> logger.accept(prefix + ": " + m), scoreTolerance);
             } catch (OptimizationCancelledException e) {
                 cancel = e;
                 h = new ArrayList<>(leaf);
@@ -707,6 +737,143 @@ public class ProcessingOptimizer {
             for (ParameterSpec s : numeric) best.put(s, s.resolve(pipeline).getDoubleValue());
         }
         if (cancel != null) throw cancel;
+    }
+
+    /** distance (in fractions of the ranges, see {@link TunableParameter#toUnit}) below which two near-best evaluations belong to the same region */
+    static final double PLATEAU_LINK_DISTANCE = 0.15;
+
+    /**
+     * Stable values: the score is often flat around its minimum (e.g. counts of objects do not change for close values of a threshold), so the best evaluation is an arbitrary point of a region of equivalent values, that depends on the search (e.g. the random seed).
+     * The values whose score is within {@param scoreTolerance} of the best one form a region: its edges are searched along each parameter from the best values (expansion, then bisection to {@link #PLATEAU_PRECISION}), and each parameter is set to the middle of its edges if the score stays within the tolerance.
+     * Evaluations of the search within the tolerance that are not connected to the best one (farther than {@link #PLATEAU_LINK_DISTANCE} from each other) are logged as alternatives.
+     * @param history evaluations of the search, the last one being the best (its values are set)
+     * @return history, with the evaluation of the center of the region last if it is kept (its values are then set)
+     */
+    public static List<CompassSearch.Evaluation> centerOnPlateau(List<TunableParameter> params, List<CompassSearch.Evaluation> history, java.util.function.ToDoubleFunction<List<TunableParameter>> score, Consumer<String> log, double scoreTolerance) {
+        if (scoreTolerance <= 0 || history.isEmpty() || params.isEmpty()) return history;
+        CompassSearch.Evaluation best = history.get(history.size() - 1);
+        if (!Double.isFinite(best.score)) return history;
+        int n = params.size();
+        List<double[]> near = new ArrayList<>(); // unit coordinates, last value: score
+        Set<String> seen = new HashSet<>();
+        for (CompassSearch.Evaluation e : history) {
+            if (!(e.score <= best.score + scoreTolerance) || !seen.add(Arrays.toString(e.values))) continue;
+            double[] u = new double[n + 1];
+            for (int i = 0; i < n; ++i) u[i] = params.get(i).toUnit(e.values[i]);
+            u[n] = e.score;
+            near.add(u);
+        }
+        // regions: single linkage
+        int[] region = new int[near.size()];
+        Arrays.fill(region, -1);
+        int regions = 0;
+        for (int s = 0; s < near.size(); ++s) {
+            if (region[s] >= 0) continue;
+            Deque<Integer> q = new ArrayDeque<>(Collections.singleton(s));
+            region[s] = regions;
+            while (!q.isEmpty()) {
+                int a = q.poll();
+                for (int b = 0; b < near.size(); ++b) if (region[b] < 0 && distance(near.get(a), near.get(b), n) < PLATEAU_LINK_DISTANCE) {
+                    region[b] = regions;
+                    q.add(b);
+                }
+            }
+            ++regions;
+        }
+        double[] bestU = new double[n];
+        for (int i = 0; i < n; ++i) bestU[i] = params.get(i).toUnit(best.values[i]);
+        int bestRegion = -1;
+        for (int k = 0; k < near.size() && bestRegion < 0; ++k) if (distance(near.get(k), bestU, n) < 1e-12) bestRegion = region[k];
+        for (int r = 0; r < regions; ++r) { // alternatives
+            if (r == bestRegion) continue;
+            double[] a = null;
+            for (int k = 0; k < near.size(); ++k) if (region[k] == r && (a == null || near.get(k)[n] < a[n])) a = near.get(k);
+            StringBuilder sb = new StringBuilder("alternative values within the score tolerance (" + String.format("%.3g", scoreTolerance) + "), in another region: ");
+            for (int i = 0; i < n; ++i) sb.append(params.get(i).name).append('=').append(String.format("%.4g", params.get(i).fromUnit(a[i]))).append(' ');
+            log.accept(sb.append("(score ").append(String.format("%.4f", a[n])).append(')').toString());
+        }
+        // center of the region along each parameter: its edges are searched from the best values (expansion then bisection), the value is set to the middle of the edges
+        double tol = best.score + scoreTolerance;
+        List<CompassSearch.Evaluation> added = new ArrayList<>();
+        double[] cur = bestU.clone();
+        java.util.function.Function<double[], Double> eval = u -> {
+            double[] v = new double[n];
+            for (int i = 0; i < n; ++i) {
+                v[i] = params.get(i).fromUnit(u[i]);
+                params.get(i).set(v[i]);
+            }
+            if (!TunableParameter.allValid(params)) return Double.POSITIVE_INFINITY;
+            double sc = score.applyAsDouble(params);
+            added.add(new CompassSearch.Evaluation(v, sc));
+            return sc;
+        };
+        double curScore = best.score;
+        StringBuilder moved = new StringBuilder();
+        for (int i = 0; i < n; ++i) {
+            double[] edges = new double[2];
+            for (int dir = -1; dir <= 1; dir += 2) {
+                double in = cur[i], out = Double.NaN, step = PLATEAU_INITIAL_STEP;
+                while (true) { // expansion
+                    double t = Math.max(0, Math.min(1, in + dir * step));
+                    if (t == in) break; // bound reached inside the region
+                    double[] u = cur.clone();
+                    u[i] = t;
+                    if (eval.apply(u) <= tol) {
+                        in = t;
+                        step *= 2;
+                    } else {
+                        out = t;
+                        break;
+                    }
+                }
+                if (!Double.isNaN(out)) while (Math.abs(out - in) > PLATEAU_PRECISION) { // bisection
+                    double m = (in + out) / 2;
+                    double[] u = cur.clone();
+                    u[i] = m;
+                    if (eval.apply(u) <= tol) in = m;
+                    else out = m;
+                }
+                edges[(dir + 1) / 2] = in;
+            }
+            double c = (edges[0] + edges[1]) / 2;
+            if (Math.abs(c - cur[i]) > PLATEAU_PRECISION / 2) {
+                double[] u = cur.clone();
+                u[i] = c;
+                double sc = eval.apply(u);
+                if (sc <= tol) {
+                    cur = u;
+                    curScore = sc;
+                    moved.append(String.format("%s: [%.4g%s; %.4g%s] → %.4g ", params.get(i).name, params.get(i).fromUnit(edges[0]), edges[0] <= 0 ? " (bound of the range)" : "", params.get(i).fromUnit(edges[1]), edges[1] >= 1 ? " (bound of the range)" : "", params.get(i).fromUnit(c)));
+                    if (edges[0] <= 0 || edges[1] >= 1) moved.append("(no effect up to the bound: the center depends on the range) ");
+                }
+            }
+        }
+        double[] values = new double[n];
+        for (int i = 0; i < n; ++i) {
+            values[i] = params.get(i).fromUnit(cur[i]);
+            params.get(i).set(values[i]);
+        }
+        List<CompassSearch.Evaluation> res = new ArrayList<>(history.subList(0, history.size() - 1));
+        res.addAll(added);
+        if (moved.length() == 0) {
+            res.add(best);
+            for (int i = 0; i < n; ++i) params.get(i).set(best.values[i]);
+            log.accept(String.format("score tolerance %.3g: the best values are already at the center of the region of equivalent values (%d evaluations)", scoreTolerance, added.size()));
+        } else {
+            res.add(best);
+            res.add(new CompassSearch.Evaluation(values, curScore));
+            log.accept(String.format("score tolerance %.3g: values moved to the center of the region of equivalent values (%d evaluations): %s(score %.4f, best %.4f)", scoreTolerance, added.size(), moved, curScore, best.score));
+        }
+        return res;
+    }
+
+    /** initial step and precision of the search of the edges of the region of equivalent values (fractions of the ranges) */
+    static final double PLATEAU_INITIAL_STEP = 0.02, PLATEAU_PRECISION = 0.01;
+
+    static double distance(double[] a, double[] b, int n) {
+        double d = 0;
+        for (int i = 0; i < n; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
+        return Math.sqrt(d);
     }
 
     /**

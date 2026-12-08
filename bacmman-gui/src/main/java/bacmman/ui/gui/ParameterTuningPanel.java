@@ -47,7 +47,7 @@ public class ParameterTuningPanel {
     static class StageParameters {
         PluginParameter problem;
         PluginParameter<ParameterSearch> search;
-        BoundedNumberParameter evaluations;
+        BoundedNumberParameter evaluations, tolerance;
     }
     final Map<OptimizationHint.STAGE, StageParameters> stageParameters = new EnumMap<>(OptimizationHint.STAGE.class);
     final JComboBox<String> stageChoice = new JComboBox<>();
@@ -113,6 +113,7 @@ public class ParameterTuningPanel {
     final OptimizationExecutor.Local localExecutor = new OptimizationExecutor.Local();
     // human in the loop
     final JCheckBox hitl = new JCheckBox("HITL mode");
+    final JCheckBox applyBest = new JCheckBox("Apply best at the end", true);
     final JComboBox<String> frameAction = new JComboBox<>(new String[]{"Seg. + track", "Segment", "Track"});
     final JSpinner windowSize = new JSpinner(new SpinnerNumberModel(10, 1, 100000, 1)), contextFrames = new JSpinner(new SpinnerNumberModel(1, 0, 1000, 1));
     final JButton nextFrames = new JButton("Start"), stopFrames = new JButton("Stop");
@@ -307,6 +308,14 @@ public class ParameterTuningPanel {
         runButtons.add(addTask);
         runButtons.add(pause);
         runButtons.add(cancel);
+        applyBest.setToolTipText(formatHint("When a run ends normally, its best values are set in the processing chain of the object class (on by default).<ul>"
+                + "<li>only the optimized parameters are changed (and the quality calibration and fitted models of the run): other changes of the processing chain are kept</li>"
+                + "<li>the previous values remain available: the processing chain at the start of the run is stored in the library (revert from the library)</li>"
+                + "<li>a cancelled run or a run that failed is not applied: its best values so far are in the library</li>"
+                + "<li>the dataset configuration is modified but not saved: save it to keep the values</li></ul>"
+                + "Unchecked: the values are only stored in the library, and are applied from there"));
+        applyBest.addActionListener(e -> saveState());
+        runButtons.add(applyBest);
         runButtons.add(status);
         JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2)), nextFramesRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
         hitl.setToolTipText(formatHint("<b>Human-in-the-loop mode</b>: the processing chain follows the optimization while you curate.<ul>"
@@ -668,6 +677,7 @@ public class ParameterTuningPanel {
         if (stageChoice.getSelectedItem() != null) st.put("stage", stageChoice.getSelectedItem());
         if (executor.getSelectedItem() != null) st.put("executor", executor.getSelectedItem());
         st.put("cache", cache.getSelected());
+        st.put("applyBest", applyBest.isSelected());
         st.put("mainParametersOnly", emphasizedOnly.isSelected());
         org.json.simple.JSONObject review = new org.json.simple.JSONObject();
         review.put("mode", reviewMode.getSelectedItem());
@@ -722,6 +732,7 @@ public class ParameterTuningPanel {
                 for (int i = 0; i < executor.getItemCount(); ++i) if (executor.getItemAt(i).equals(pendingExecutor)) executor.setSelectedIndex(i);
             }
             if (st.get("cache") instanceof Boolean) cache.setSelected((Boolean) st.get("cache"));
+            applyBest.setSelected(!(st.get("applyBest") instanceof Boolean) || (Boolean) st.get("applyBest"));
             if (st.get("mainParametersOnly") instanceof Boolean && emphasizedOnly.isSelected() != (Boolean) st.get("mainParametersOnly")) {
                 emphasizedOnly.setSelected((Boolean) st.get("mainParametersOnly"));
             }
@@ -836,13 +847,24 @@ public class ParameterTuningPanel {
         sp.problem = seg ? new PluginParameter<>("Problem Type", bacmman.plugins.SegmentationProblem.class, false) : new PluginParameter<>("Problem Type", bacmman.plugins.TrackingProblem.class, false);
         sp.problem.setHint("What the " + (seg ? "segmentation" : "tracking") + " stage tries to improve, and how the result is compared to the curated data (e.g. spot detection, cell tracking). The default is chosen from the plugins of the processing pipeline; its scoring can be adjusted (e.g. the importance of missed versus false objects).<br><br>Technical: objective minimized by the stage; the default is given by the plugins of the pipeline (e.g. a spot segmenter: spot detection, then spot tracking)");
         sp.problem.setPlugin(s.getProblem(pc, stage));
-        sp.search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, false).setHint("How the values of the parameters are searched: <em>Compass</em> improves them step by step from their current values (economical); <em>Random</em> first explores the whole ranges (less dependent on the current values, more evaluations).<br><br>Technical: algorithm for the numerical parameters; choice parameters (e.g. a quality formula) are enumerated: one search per combination of choices");
+        sp.search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, false).setHint("How the values of the parameters are searched:<ul><li><em>Random</em> (default): first tries combinations spread over the whole ranges, then refines the best one. It does not depend on the current values: use it when you do not know good values yet</li><li><em>Compass</em>: improves the current values step by step. Fewer evaluations, but it only finds values close to the current ones: use it to refine settings that already work</li></ul>Technical: algorithm for the numerical parameters; choice parameters (e.g. a quality formula) are enumerated: one search per combination of choices");
         ParameterSearch ps = s.getSearch(stage);
-        sp.search.setPlugin(ps != null ? ps : new bacmman.plugins.plugins.optimization.CompassParameterSearch());
+        sp.search.setPlugin(ps != null ? ps : OptimizationSettings.defaultSearch());
         Integer max = s.getMaxEvaluations(stage);
-        sp.evaluations = new BoundedNumberParameter("Evaluations per Combination", 0, max == null ? 60 : max, 1, null).setHint("Maximal number of settings tried by the search. Each evaluation runs the processing on the curated data and scores it: more evaluations can find better values but take longer.<br><br>Technical: maximal number of evaluations of the search, for each combination of choice parameters (the current configuration is also evaluated once at the start of the stage)");
+        sp.evaluations = new BoundedNumberParameter("Max. Evaluations (0 = automatic)", 0, max == null ? OptimizationSettings.DEFAULT_MAX_EVALUATIONS : max, 0, null).setHint("Maximal number of settings tried by the search. Each evaluation runs the processing on the curated data and scores it: more evaluations can find better values but take longer."
+                + "<ul><li><b>0 (default): automatic</b>, depending on the number of tuned parameters: 20 + 30 per parameter (e.g. 80 for 2 parameters), which lets the search explore the ranges and then refine the best values until they stop changing. The search stops earlier when it has converged</li>"
+                + "<li>a smaller value: faster but the values may not be final (the score plot still decreases at the end of the run)</li>"
+                + "<li>a larger value: useful with many parameters or wide ranges, if the best score still improves at the end</li></ul>"
+                + "Technical: maximal number of evaluations of the search, for each combination of choice parameters (the current configuration is also evaluated once at the start of the stage); automatic: 20 + 30 × number of numerical parameters");
         stageParameters.put(stage, sp);
-        return new GroupParameter(name, sp.problem, sp.search, sp.evaluations).setHint("Settings of the " + name.toLowerCase() + ": what is improved (<em>Problem Type</em>), how the values are searched (<em>Search Algorithm</em>) and for how long (<em>Evaluations</em>).<br><br>Technical: stored in the processing chain; they are kept when another stage is optimized");
+        Double tol = s.getScoreTolerance(stage);
+        sp.tolerance = new BoundedNumberParameter("Score Tolerance (0 = automatic)", 5, tol == null ? 0 : tol, 0, null).setHint("Precision of the score: two settings whose scores differ by less than this are considered equally good. The score is often flat around its best value (e.g. a threshold can change a little without changing which objects are detected), so the best setting found is an arbitrary point of a region of equally good settings, and repeated runs (e.g. with another random seed) can give quite different values. With a tolerance, the values returned are the center of that region instead: they are reproducible, and away from its edges, so they are less sensitive to new data."
+                + "<ul><li><b>0 (default): automatic</b>, the score difference made by one curated object (e.g. one more missed spot): with 94 curated spots and weights 1, about 0.011. Differences smaller than one object are not meaningful with a small curated set</li>"
+                + "<li>a larger value (e.g. 2 or 3 objects): more stable values, at the cost of a slightly worse score</li>"
+                + "<li>a very small value (e.g. 0.00001): the best evaluation is kept as is</li></ul>"
+                + "When another region of quite different values is as good (within the tolerance), it is written in the log as an alternative: choose between them with the weights of the objective, or curate more data."
+                + "<br><br>Technical: after each search, the evaluations within the tolerance of the best score that are connected to it (closer than 0.15 of the ranges, normalized coordinates) form a region; the median of their values is evaluated and kept if its score is also within the tolerance. Automatic tolerance: resolution of the objective (segmentation: smallest positive weight ÷ number of curated objects used for optimization; tracking: 1 error)");
+        return new GroupParameter(name, sp.problem, sp.search, sp.evaluations, sp.tolerance).setHint("Settings of the " + name.toLowerCase() + ": what is improved (<em>Problem Type</em>), how the values are searched (<em>Search Algorithm</em>), for how long (<em>Evaluations</em>) and how precisely (<em>Score Tolerance</em>).<br><br>Technical: stored in the processing chain; they are kept when another stage is optimized");
     }
 
     void storeSettings() {
@@ -855,8 +877,9 @@ public class ParameterTuningPanel {
             OptimizationProblem def = OptimizationSettings.defaultProblem(pc, stage);
             s.setProblem(stage, p == null || sameJSON(p, def) ? null : p);
             ParameterSearch search = sp.search.isOnePluginSet() ? sp.search.instantiatePlugin() : null;
-            s.setSearch(stage, search == null || sameJSON(search, new bacmman.plugins.plugins.optimization.CompassParameterSearch()) ? null : search);
-            s.setMaxEvaluations(stage, sp.evaluations.getIntValue() == 60 ? null : sp.evaluations.getIntValue());
+            s.setSearch(stage, search == null || sameJSON(search, OptimizationSettings.defaultSearch()) ? null : search);
+            s.setMaxEvaluations(stage, sp.evaluations.getIntValue() == OptimizationSettings.DEFAULT_MAX_EVALUATIONS ? null : sp.evaluations.getIntValue());
+            s.setScoreTolerance(stage, sp.tolerance.getDoubleValue() <= 0 ? null : sp.tolerance.getDoubleValue());
         });
         updateButtons();
     }
@@ -1626,12 +1649,32 @@ public class ParameterTuningPanel {
                     restartForced = true;
                     restartHITL();
                 }
+                if (fres != null && fres.status == OptimizationRun.STATUS.DONE && applyBest.isSelected()) applyRun(fres);
                 refreshLibrary();
                 if (fres != null) selectRun(fres.name);
             });
         }, "ParameterTuningWatcher");
         t.setDaemon(true);
         t.start();
+    }
+
+    /**
+     * Sets the best values of {@param run} (optimized parameters, quality calibration, fitted models) in the processing chain of its object class (see {@link OptimizationLibrary#apply})
+     */
+    void applyRun(OptimizationRun run) {
+        MasterDAO<?, ?> db = db();
+        if (db == null || run.optimizedValues.isEmpty()) return;
+        int oc = run.objectClass != null ? db.getExperiment().getStructureIdx(run.objectClass) : run.objectClassIdx;
+        if (oc < 0) return;
+        ProcessingChain pc = chainOf(oc);
+        if (pc == null) return;
+        List<List<String>> unresolved = OptimizationLibrary.apply(run, pc);
+        if (runReference != null && oc == runObjectClass) runReference = snapshot(pc); // not a change of the user
+        if (GUI.getInstance() != null) GUI.getInstance().processingChainChanged(pc);
+        refreshParameters();
+        String values = run.optimizedValues.entrySet().stream().filter(e -> !unresolved.contains(e.getKey())).map(e -> String.join(" › ", e.getKey().subList(Math.max(0, e.getKey().size() - 2), e.getKey().size())) + ": " + (run.initialValues.containsKey(e.getKey()) ? OptimizationRun.describeValue(run.initialValues.get(e.getKey())) + " → " : "") + OptimizationRun.describeValue(e.getValue())).collect(Collectors.joining(", "));
+        log("best values of run " + run.name + " applied to the processing chain of " + run.objectClass + ": " + values + (unresolved.isEmpty() ? "" : "; not set (the processing chain changed): " + unresolved) + " (dataset configuration not saved)");
+        if (nextFramesProcessing != null && (nextFramesProcessing.isRunning() || nextFramesProcessing.isFinished())) nextFramesProcessing.configurationChanged();
     }
 
     void togglePause() {
@@ -1871,6 +1914,8 @@ public class ParameterTuningPanel {
             print.accept("  libraries needed" + (db.get() == null ? "" : " for dataset " + db.get().getDBName()) + ": " + req + "; installation: " + diff);
             diff.missing.forEach(j -> print.accept("    missing: " + j.getFileName()));
             diff.changed.forEach(j -> print.accept("    changed: " + j.getFileName()));
+            diff.changedDirectories.forEach(dir -> print.accept("    classes changed: " + dir));
+            diff.newDirectories.forEach(dir -> print.accept("    classes never copied: " + dir));
             boolean doInstall = !diff.upToDate() || h.getClasspath() == null;
             if (doInstall && askFirst) doInstall = confirm(d, "Synchronize " + h.getName() + ": " + diff + "?");
             try {

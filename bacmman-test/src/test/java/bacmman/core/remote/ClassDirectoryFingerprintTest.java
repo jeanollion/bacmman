@@ -32,5 +32,13 @@ public class ClassDirectoryFingerprintTest {
         assertNotEquals("class added", f1, RemoteInstaller.fingerprint(dir));
         assertNotEquals("manifest entries differ by directory", RemoteInstaller.directoryKey(0, dir), RemoteInstaller.directoryKey(1, dir));
         assertTrue(RemoteInstaller.directoryKey(0, dir).startsWith(RemoteInstaller.DIRECTORY_ENTRY));
+        // message of the synchronization: names the class directories that changed (not "0 missing, 0 changed jar(s)")
+        Path module = folder.newFolder("bacmman-gui", "target", "classes").toPath();
+        assertEquals("bacmman-gui", RemoteInstaller.directoryName(module));
+        RemoteInstaller.Diff diff = new RemoteInstaller.Diff();
+        assertEquals("up to date", diff.toString());
+        diff.changedDirectories.add(module);
+        assertFalse(diff.upToDate());
+        assertEquals("compiled classes changed since the last synchronization: bacmman-gui", diff.toString());
     }
 }

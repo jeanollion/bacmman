@@ -515,7 +515,12 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
 
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        // constant seed threshold: applied to the smoothed image, whose 0 is the background level only with normalization (logarithmic range, as ConstantValue); without normalization it is a raw intensity (arbitrary offset, e.g. camera baseline): linear range
+        bacmman.processing.optimization.OptimizationHint seedValue = NORMALIZATION_MODE.NO_NORMALIZATION.equals(normMode.getSelectedEnum()) ? bacmman.processing.optimization.OptimizationHint.ofNested(intensityThreshold, "Value") : null;
+        if (seedValue != null) seedValue = bacmman.processing.optimization.OptimizationHint.aroundValue((NumberParameter<?>) seedValue.parameter, 4, -1, 1).log(false);
+        // the radial symmetry map is only scaled (never offset): its 0 always means no symmetry, the logarithmic range of ConstantValue is kept
         return java.util.stream.Stream.of(
+                seedValue,
                 bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4).influences(intensityThreshold), // the seed threshold applies to the smoothed image
                 bacmman.processing.optimization.OptimizationHint.of(normMode).tunable(false), // changes the scale of the thresholds completely
                 bacmman.processing.optimization.OptimizationHint.of(radii.getMin()).range(1, 2).influences(symmetryThreshold), // the values of the radial symmetry image depend on the radii; Min ≤ Max: validity of the radii

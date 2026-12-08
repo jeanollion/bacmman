@@ -79,7 +79,7 @@ public class OptimizationJobTest {
             job.setDetailListener(details::add);
             Thread t = new Thread(job);
             t.start();
-            Thread.sleep(1500); // within the first evaluation (curated data loaded, about 1 s per frame)
+            for (long w = System.currentTimeMillis(); details.isEmpty() && System.currentTimeMillis() - w < 20000; ) Thread.sleep(50); // within the first evaluation: progress reported (curated data loaded, about 1 s per frame)
             long t0 = System.currentTimeMillis();
             job.cancel();
             t.join(10000);

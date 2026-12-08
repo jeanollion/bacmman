@@ -443,10 +443,11 @@ public class RemoteInstaller {
     public static class Diff {
         /** jars (installed name) that are missing on the host or whose size differs */
         public final List<Path> missing = new ArrayList<>(), changed = new ArrayList<>();
-        public boolean classDirectories;
+        /** class directories of a development build (e.g. target/classes) that were never copied to the host, or whose content changed since they were copied */
+        public final List<Path> newDirectories = new ArrayList<>(), changedDirectories = new ArrayList<>();
 
         public boolean upToDate() {
-            return missing.isEmpty() && changed.isEmpty() && !classDirectories;
+            return missing.isEmpty() && changed.isEmpty() && newDirectories.isEmpty() && changedDirectories.isEmpty();
         }
 
         public long size() {
@@ -456,7 +457,11 @@ public class RemoteInstaller {
         @Override
         public String toString() {
             if (upToDate()) return "up to date";
-            return missing.size() + " missing, " + changed.size() + " changed jar(s) (" + size() / (1024 * 1024) + " MB)" + (classDirectories ? ", class directories to copy" : "");
+            List<String> parts = new ArrayList<>();
+            if (!missing.isEmpty() || !changed.isEmpty()) parts.add(missing.size() + " missing, " + changed.size() + " changed jar(s) (" + size() / (1024 * 1024) + " MB)");
+            if (!changedDirectories.isEmpty()) parts.add("compiled classes changed since the last synchronization: " + changedDirectories.stream().map(RemoteInstaller::directoryName).collect(Collectors.joining(", ")));
+            if (!newDirectories.isEmpty()) parts.add("compiled classes never copied: " + newDirectories.stream().map(RemoteInstaller::directoryName).collect(Collectors.joining(", ")));
+            return String.join("; ", parts);
         }
     }
 
@@ -487,9 +492,17 @@ public class RemoteInstaller {
         int i = 0;
         for (Path dir : required.directories) { // class directories of a development build: copied again only if their content changed since the last installation
             Long f = inst.get(directoryKey(i++, dir));
-            if (f == null || f != fingerprint(dir)) d.classDirectories = true;
+            if (f == null) d.newDirectories.add(dir);
+            else if (f != fingerprint(dir)) d.changedDirectories.add(dir);
         }
         return d;
+    }
+
+    /** @return short name of a class directory: module name for a maven build (e.g. bacmman-core for bacmman-core/target/classes), otherwise its path */
+    static String directoryName(Path dir) {
+        Path d = dir.toAbsolutePath().normalize();
+        if (d.getFileName() != null && d.getFileName().toString().equals("classes") && d.getParent() != null && d.getParent().getFileName() != null && d.getParent().getFileName().toString().equals("target") && d.getParent().getParent() != null) return d.getParent().getParent().getFileName().toString();
+        return d.toString();
     }
 
     /** prefix of the manifest entries of the class directories (the others are jars) */

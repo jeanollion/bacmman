@@ -94,9 +94,10 @@ public class OptimizationSettings {
     public static class StageSettings {
         JSONObject problem, search; // plugin parameter JSON
         Integer maxEvaluations;
+        Double scoreTolerance;
 
         public boolean isEmpty() {
-            return problem == null && search == null && maxEvaluations == null;
+            return problem == null && search == null && maxEvaluations == null && scoreTolerance == null;
         }
 
         JSONObject toJSONEntry() {
@@ -104,6 +105,7 @@ public class OptimizationSettings {
             if (problem != null) res.put("problem", problem);
             if (search != null) res.put("search", search);
             if (maxEvaluations != null) res.put("maxEvaluations", maxEvaluations);
+            if (scoreTolerance != null) res.put("scoreTolerance", scoreTolerance);
             return res;
         }
 
@@ -112,6 +114,7 @@ public class OptimizationSettings {
             s.problem = (JSONObject) o.get("problem");
             s.search = (JSONObject) o.get("search");
             if (o.containsKey("maxEvaluations")) s.maxEvaluations = ((Number) o.get("maxEvaluations")).intValue();
+            if (o.containsKey("scoreTolerance")) s.scoreTolerance = ((Number) o.get("scoreTolerance")).doubleValue();
             return s;
         }
     }
@@ -278,6 +281,33 @@ public class OptimizationSettings {
     public ParameterSearch getSearch(OptimizationHint.STAGE stage) {
         StageSettings s = stages.get(key(stage));
         return s == null ? null : instantiate("Search", ParameterSearch.class, s.search);
+    }
+
+    /** default maximal number of evaluations of a search: 0 = automatic (see {@link #automaticEvaluations}) */
+    public static final int DEFAULT_MAX_EVALUATIONS = 0;
+
+    /**
+     * Automatic budget of a search (maximal number of evaluations per combination of choices), enough for the default search to explore the ranges and then refine the best values until its steps reach their minimal size
+     * @param parameters number of numerical parameters searched
+     */
+    public static int automaticEvaluations(int parameters) {
+        return 20 + 30 * Math.max(1, parameters);
+    }
+
+    /** @return the default search algorithm: random search (exploration of the whole ranges, then refinement) */
+    public static ParameterSearch defaultSearch() {
+        return new bacmman.plugins.plugins.optimization.RandomParameterSearch();
+    }
+
+    /** @param tolerance score tolerance of {@param stage} (see {@link ProcessingOptimizer#setScoreTolerance}); null or 0: automatic (resolution of the objective, see {@link bacmman.plugins.SegmentationObjective#scoreResolution}) */
+    public OptimizationSettings setScoreTolerance(OptimizationHint.STAGE stage, Double tolerance) {
+        stage(stage).scoreTolerance = tolerance;
+        return this;
+    }
+
+    public Double getScoreTolerance(OptimizationHint.STAGE stage) {
+        StageSettings s = stages.get(key(stage));
+        return s == null ? null : s.scoreTolerance;
     }
 
     public OptimizationSettings setMaxEvaluations(OptimizationHint.STAGE stage, Integer maxEvaluations) {

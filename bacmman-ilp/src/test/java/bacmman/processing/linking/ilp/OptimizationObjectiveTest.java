@@ -73,15 +73,21 @@ public class OptimizationObjectiveTest {
         List<SegmentedObject> res = Arrays.asList(rect(1, 0, 3, 3, 5), rect(20, 1, 3, 3, 6), rect(40, 0, 3, 3, 7), // detected (4th missed)
                 rect(100, 0, 3, 3, 1), // false positive discriminated by its quality
                 rect(120, 0, 3, 3, 6.5)); // false positive with a high quality
-        SpotDetectionObjective o = new SpotDetectionObjective().setMatching(ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false).setWeights(1, 1, 1, 1);
+        SpotDetectionObjective o = new SpotDetectionObjective().setMatching(ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false).setWeights(1, 1);
+        // ranking by quality: 7 (TP), 6.5 (FP), 6 (TP), 5 (TP), 1 (FP): average precision = (1 + 2/3 + 3/4) / 3
+        double ap = (1 + 2. / 3 + 3. / 4) / 3;
         ObjectiveScore s = o.evaluate(Collections.singletonList(sample(gt, res)));
         assertEquals(0.75, s.get("sensitivity"), 1e-9);
-        assertEquals(5, s.get("qualityThreshold"), 1e-9);
-        assertEquals(1, s.get("FPAbove"), 0);
-        assertEquals(0.75, s.get("precisionAbove"), 1e-9);
-        assertEquals(1. / 3, s.get("discrimination"), 1e-9);
-        assertEquals(4. / 6, s.get("AUC"), 1e-9);
-        assertEquals(0.25 + 0.25 + 2. / 3, s.value, 1e-9);
+        assertEquals(2, s.get("FP"), 0);
+        assertEquals(3. / 5, s.get("precision"), 1e-9);
+        assertEquals(ap, s.get("AP"), 1e-9);
+        assertEquals("default relaxation 0.5", 0.5 * 3. / 5 + 0.5 * ap, s.get("specificity"), 1e-9);
+        assertEquals(0.25 + 1 - (0.5 * 3. / 5 + 0.5 * ap), s.value, 1e-9);
+        // no relaxation: precision of all detected spots; full relaxation: the false positive ranked below all true positives is free
+        assertEquals(3. / 5, o.setSpecificityRelaxation(0).evaluate(Collections.singletonList(sample(gt, res))).get("specificity"), 1e-9);
+        List<SegmentedObject> resWithoutWeak = Arrays.asList(res.get(0), res.get(1), res.get(2), res.get(4));
+        o.setSpecificityRelaxation(1);
+        assertEquals(o.evaluate(Collections.singletonList(sample(gt, resWithoutWeak))).value, o.evaluate(Collections.singletonList(sample(gt, res))).value, 1e-9);
     }
 
     @Test

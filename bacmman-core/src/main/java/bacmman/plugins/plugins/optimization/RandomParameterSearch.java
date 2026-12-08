@@ -1,6 +1,5 @@
 package bacmman.plugins.plugins.optimization;
 
-import bacmman.configuration.parameters.BooleanParameter;
 import bacmman.configuration.parameters.BoundedNumberParameter;
 import bacmman.configuration.parameters.Parameter;
 import bacmman.plugins.Hint;
@@ -13,9 +12,8 @@ import java.util.function.Consumer;
 import java.util.function.ToDoubleFunction;
 
 public class RandomParameterSearch implements ParameterSearch, Hint {
-    final BoundedNumberParameter proportion = new BoundedNumberParameter("Global Proportion", 3, 0.5, 0, 1).setHint("Share of the evaluations used to explore the ranges; the rest refines the best combination found. Increase it to explore more, decrease it to refine more.<br><br>Technical: proportion of the evaluations used by the Latin hypercube sampling; the others are used by the compass search refinement");
-    final BoundedNumberParameter seed = new BoundedNumberParameter("Random Seed", 0, 0, 0, null).setHint("Changes which random combinations are tried: another value repeats the search with other combinations; the same value gives the same combinations.<br><br>Technical: seed of the random generator");
-    final BooleanParameter includeCurrent = new BooleanParameter("Evaluate Current Values", true).setHint("Evaluates the current values first, so that the result is never worse than them.<br><br>Technical: the current values are one of the samples of the exploration");
+    final BoundedNumberParameter proportion = new BoundedNumberParameter("Global Proportion", 3, 0.5, 0, 1).setHint("How the evaluations are shared between exploring the ranges and refining the best values found. With 80 evaluations (automatic budget for 2 parameters):<ul><li><b>0.5</b> (default): 40 combinations spread over the ranges, then 40 evaluations to refine the best one</li><li><b>0.8</b>: 64 combinations explored, 16 to refine: choose it for wide ranges, or if runs with different <em>Random Seed</em> give quite different values (the best region was not found reliably)</li><li><b>0.2</b>: 16 combinations explored, 64 to refine: choose it if the ranges are narrow and the values found are good but not precise</li></ul>Technical: proportion of the evaluations used by the Latin hypercube sampling (including the current values); the others are used by the compass search refinement of the best sample, with an initial step of 1 ÷ number of samples (in fractions of the ranges)");
+    final BoundedNumberParameter seed = new BoundedNumberParameter("Random Seed", 0, 0, 0, null).setHint("Changes which combinations are tried during the exploration. The same value gives the same combinations (the run can be reproduced); another value gives other combinations. If two seeds give similar best values, the search is reliable; if not, increase the number of evaluations or the <em>Global Proportion</em>.<br><br>Technical: seed of the random generator of the Latin hypercube sampling");
 
     @Override
     public List<CompassSearch.Evaluation> minimize(List<TunableParameter> parameters, ToDoubleFunction<List<TunableParameter>> score, int maxEvaluations, Consumer<String> log) {
@@ -26,7 +24,7 @@ public class RandomParameterSearch implements ParameterSearch, Hint {
         double[] bestU = new double[n];
         for (int i = 0; i < n; ++i) bestU[i] = parameters.get(i).toUnit(parameters.get(i).get());
         double best = Double.POSITIVE_INFINITY;
-        if (includeCurrent.getSelected() && global > 0) {
+        if (global > 0) { // the current values are one of the samples: the result is never worse than them
             best = evaluate(parameters, bestU, score, history);
             --global;
         }
@@ -81,11 +79,11 @@ public class RandomParameterSearch implements ParameterSearch, Hint {
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{proportion, seed, includeCurrent};
+        return new Parameter[]{proportion, seed};
     }
 
     @Override
     public String getHintText() {
-        return "Explores the whole range of each parameter by trying spread-out combinations of values, then improves the best one step by step. Less dependent on the starting values than the Compass search: suited to wide ranges, or when quite different settings may work; it needs more evaluations.<br><br>Technical: Latin hypercube sampling (the range of each parameter is cut into as many intervals as samples, each interval is sampled once), then compass search refinement of the best sample, with a step adapted to the sampling density";
+        return "Default search. Explores the whole range of each parameter by trying spread-out combinations of values (the current values are always one of them, so the result is never worse), then improves the best one step by step. Less dependent on the starting values than the Compass search: suited to wide ranges, or when quite different settings may work; it needs more evaluations.<br><br>Technical: Latin hypercube sampling (the range of each parameter is cut into as many intervals as samples, each interval is sampled once), then compass search refinement of the best sample, with a step adapted to the sampling density";
     }
 }

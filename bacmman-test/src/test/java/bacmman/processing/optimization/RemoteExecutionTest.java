@@ -44,6 +44,10 @@ public class RemoteExecutionTest {
         assertEquals(0.25, p.score.value, 1e-12);
         assertEquals(0.2, p.bestScore, 1e-12);
         assertEquals("G", p.values.get("Quality"));
+        assertNull("values keyed by name (earlier version): no paths", p.pathValues);
+        ProcessingOptimizer.Progress pp = SshOptimizationExecutor.parseHistory("3;segmentation stage;3;0.25;0.2;{\"Segmenter › Seed Threshold › Value\":1.5,\"Segmenter › Radial Symmetry Threshold › Value\":2.5};{}");
+        assertEquals("same name, distinct paths", 2, pp.pathValues.size());
+        assertEquals(2.5, ((Number) pp.pathValues.get(java.util.Arrays.asList("Segmenter", "Radial Symmetry Threshold", "Value"))).doubleValue(), 0);
         assertNull("incomplete line", SshOptimizationExecutor.parseHistory("12;segmentation stage;5;0.2"));
         OptimizationRun r = new OptimizationRun();
         r.name = "r";

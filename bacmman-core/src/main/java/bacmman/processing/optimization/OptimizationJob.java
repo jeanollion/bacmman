@@ -481,9 +481,16 @@ public class OptimizationJob implements Runnable {
      */
     void configureStage(ProcessingOptimizer opt, OptimizationHint.STAGE stage) {
         ParameterSearch search = run.settings.getSearch(stage);
-        opt.setParameterSearch(search);
+        opt.setParameterSearch(search == null ? OptimizationSettings.defaultSearch() : search);
         Integer max = run.settings.getMaxEvaluations(stage);
-        opt.setMaxEvaluations(max == null ? 60 : max);
+        opt.setMaxEvaluations(max == null ? OptimizationSettings.DEFAULT_MAX_EVALUATIONS : max);
+        Double tol = run.settings.getScoreTolerance(stage);
+        if (tol == null || tol <= 0) { // automatic: score difference made by one curated object
+            int curated = opt.getTracks().stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum();
+            tol = stage == OptimizationHint.STAGE.SEGMENTATION ? opt.getSegmentationObjective().scoreResolution(curated) : opt.getTrackingObjective().scoreResolution(curated);
+        }
+        opt.setScoreTolerance(tol);
+        log.accept(String.format("%s: score tolerance %.3g%s", stage.name().toLowerCase(), tol, run.settings.getScoreTolerance(stage) == null || run.settings.getScoreTolerance(stage) <= 0 ? " (automatic: one curated object)" : ""));
     }
 
     static String describe(List<CuratedTracks.Track> train, List<CuratedTracks.Track> test) {

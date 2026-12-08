@@ -14,15 +14,31 @@ import bacmman.processing.tracking_evaluation.ObjectMatcher;
 import java.util.*;
 
 /**
- * Detection criterion, suited to spots: the segmentation should be sensitive (curated objects are detected), and specific, relaxed by the quality: false positives whose quality discriminates them from curated objects can be removed by object selection and are not penalized.
- * Score (minimized) = miss weight × (1 - sensitivity) + false-positive weight × (1 - precision above the quality threshold) + discrimination weight × (1 - discrimination). See {@link QualityDiscrimination}
+ * Detection criterion, suited to spots: the segmentation should be sensitive (curated objects are detected) and specific; the specificity can be relaxed by the quality: false positives ranked below the curated objects by their quality can be removed by a later quality-based selection, and count partially.
+ * Score (minimized) = sensitivity weight × (1 - sensitivity) + specificity weight × (1 - specificity), specificity = (1 - relaxation) × precision + relaxation × average precision over the quality ranking. See {@link QualityDiscrimination#averagePrecision}
  */
-public class SpotDetectionObjective implements SegmentationObjective, Hint {
-    final ObjectMatcherParameter matcher = new ObjectMatcherParameter(ObjectMatcher.MODE.CENTER_TO_CENTER, 3);
-    final BoundedNumberParameter missWeight = new BoundedNumberParameter("Miss Weight", 3, 1, 0, null).setHint("Importance of missing curated spots. Increase it to favor detecting all spots, even if more false spots are detected; decrease it to favor a clean detection.<br><br>Technical: weight of 1 − sensitivity (proportion of curated spots without matching spot)");
-    final BoundedNumberParameter fpWeight = new BoundedNumberParameter("False Positive Weight", 3, 1, 0, null).setHint("Importance of false spots (detected but not curated) whose quality is as good as that of real spots: they could not be removed by a quality threshold. Increase it to favor a clean detection, even if some spots are missed.<br><br>Technical: weight of 1 − precision, computed only on the spots above the quality threshold (see <em>Retained Proportion</em>)");
-    final BoundedNumberParameter discriminationWeight = new BoundedNumberParameter("Discrimination Weight", 3, 1, 0, null).setHint("Importance of a quality that separates real spots from false spots. Increase it to favor settings (e.g. a quality formula) for which false spots have a lower quality than real spots, so that a quality threshold can remove them. 0: the quality is not considered.<br><br>Technical: weight of 1 − discrimination, the probability that a detected curated spot has a higher quality than a false spot above the quality threshold (area under the ROC curve). It only depends on the ranking of qualities, so quality formulas of different scales can be compared");
-    final BoundedNumberParameter tpRetention = new BoundedNumberParameter("Retained Proportion", 3, 0.95, 0.5, 1).setHint("Decides which false spots are considered removable by their quality: the quality threshold is placed so that it keeps this proportion of the real (curated) spots that were detected. Lower values tolerate more false spots (a stricter threshold would remove them) but accept losing more real spots to that threshold.<br><br>Technical: the threshold is the (1 − Retained Proportion) quantile of the quality of the detected curated spots, recomputed at each evaluation; false spots below it are not counted in the precision");
+public class SpotDetectionObjective implements SegmentationObjective, Hint, bacmman.plugins.PluginWithLegacyInitialization {
+    final ObjectMatcherParameter matcher = new ObjectMatcherParameter(ObjectMatcher.MODE.CENTER_TO_CENTER, 1);
+    final BoundedNumberParameter missWeight = new BoundedNumberParameter("Sensitivity Weight", 3, 1, 0, null).setHint("How much a missed spot costs, compared to a false spot. Only the ratio between <em>Sensitivity Weight</em> and <em>Specificity Weight</em> matters (2 and 2 is the same as 1 and 1). With a Specificity Weight of 1:<ul>"
+            + "<li><b>1</b> (default): no preference. Detecting 1 more spot out of 100 curated spots is worth the same as 1 point of specificity (e.g. 1 false spot less out of 100 detected spots)</li>"
+            + "<li><b>2</b>: detecting is preferred. The optimizer accepts to lose up to 2 points of specificity to detect 1 more real spot out of 100. Choose it if missed spots are worse for your analysis (e.g. counting events)</li>"
+            + "<li><b>0.5</b>: a clean detection is preferred. The optimizer accepts to miss up to 2 more real spots to gain 1 point of specificity. Choose it if false spots are worse (e.g. measuring spot intensity)</li>"
+            + "<li><b>0</b>: missed spots are ignored (not recommended: settings that detect only the brightest spots would be best)</li></ul>"
+            + "How to choose: run with the defaults, then look at the metrics of the best evaluation (hover on the score plot or log): if <em>sensitivity</em> is too low for you, double this weight; if there are too many false spots, halve it."
+            + "<br><br>Technical: the score contains Sensitivity Weight × (1 − sensitivity), sensitivity = curated spots paired with a detected spot ÷ curated spots (all frames of the curated tracks used for optimization; pairing: one detected spot per curated spot per frame, see <em>Matching</em>; every detected spot counts, whatever its quality). Metric: <em>sensitivity</em>");
+    final BoundedNumberParameter fpWeight = new BoundedNumberParameter("Specificity Weight", 3, 1, 0, null).setHint("How much false spots (detected but not curated) cost, compared to missed spots. How much weak false spots (lower quality than the real spots) count is set by <em>Specificity Relaxation</em>. Only the ratio with <em>Sensitivity Weight</em> matters. With a Sensitivity Weight of 1:<ul>"
+            + "<li><b>1</b> (default): 1 point of specificity is worth 1 more detected spot out of 100</li>"
+            + "<li><b>2</b>: a clean detection is preferred: the optimizer accepts to miss up to 2 more real spots (out of 100) to gain 1 point of specificity</li>"
+            + "<li><b>0.5</b>: detecting is preferred: it accepts to lose up to 2 points of specificity to detect 1 more real spot</li>"
+            + "<li><b>0</b>: false spots are ignored (not recommended: settings that detect everything would be best)</li></ul>"
+            + "How to choose: if the best evaluation has too many false spots (metrics <em>FP</em>, <em>precision</em>), double this weight or lower <em>Specificity Relaxation</em>; if it misses too many spots, halve it."
+            + "<br><br>Technical: the score contains Specificity Weight × (1 − specificity), see <em>Specificity Relaxation</em> for the definition of the specificity. Detection has no true negatives, so the specificity of a classification test cannot be computed: precisions (proportions of detected spots that are real) play its role. Metrics: <em>specificity</em>, <em>precision</em>, <em>AP</em>, <em>FP</em>");
+    final BoundedNumberParameter relaxation = new BoundedNumberParameter("Specificity Relaxation", 3, 0.5, 0, 1).setHint("How much weak false spots are tolerated. A weak false spot has a lower quality than the real spots: a quality threshold applied later (by the tracker or a quality filter) can remove it without losing real spots. But too many weak false spots make that filtering harder, so they can still be made to cost something. False spots whose quality is as high as that of real spots always count fully.<br>"
+            + "Example: 90 real spots detected, 30 weak false spots (lower quality than every real spot) and 10 false spots mixed among the real spots (specificity in points, out of 100):<ul>"
+            + "<li><b>0</b>: every false spot counts the same, whatever its quality: specificity 69 (90 real spots out of 130 detected). Choose it if nothing after the segmentation removes spots by their quality</li>"
+            + "<li><b>0.5</b> (default): a weak false spot costs about half a false spot: specificity 80; the 30 weak ones cost 12.5 points, the 10 mixed ones 9.6 points. 300 weak false spots (and no other) would give 62: they are tolerated, but not in any number</li>"
+            + "<li><b>1</b>: weak false spots are free: specificity 91 (only the 10 mixed false spots count), and also 100 with 300 weak false spots and no other. Choose it only if the later quality filtering works whatever the number of weak false spots</li></ul>"
+            + "Technical: specificity = (1 − relaxation) × precision + relaxation × AP, where precision = TP ÷ (TP + FP) over all detected spots, and AP = average precision when the detected spots are ranked by decreasing quality: mean, over the detected curated spots, of the precision among the spots of higher or equal quality (area under the precision-recall curve of the detected spots). False spots ranked below every real spot do not change AP; ties are ranked pessimistically. AP only depends on the ranking, so quality formulas of different scales can be compared. Metrics: <em>specificity</em>, <em>precision</em>, <em>AP</em>");
 
     public ObjectMatcher getMatcher() {
         return matcher.getMatcher();
@@ -33,11 +49,15 @@ public class SpotDetectionObjective implements SegmentationObjective, Hint {
         return this;
     }
 
-    public SpotDetectionObjective setWeights(double miss, double falsePositive, double discrimination, double retainedProportion) {
+    /** @param relaxation how much false spots below the quality threshold are forgiven: 0 they count fully, 1 they are ignored */
+    public SpotDetectionObjective setSpecificityRelaxation(double relaxation) {
+        this.relaxation.setValue(relaxation);
+        return this;
+    }
+
+    public SpotDetectionObjective setWeights(double miss, double falsePositive) {
         missWeight.setValue(miss);
         fpWeight.setValue(falsePositive);
-        discriminationWeight.setValue(discrimination);
-        tpRetention.setValue(retainedProportion);
         return this;
     }
 
@@ -56,18 +76,42 @@ public class SpotDetectionObjective implements SegmentationObjective, Hint {
             }
         }
         double sensitivity = curated == 0 ? 1 : (double) tp.size() / curated;
-        QualityDiscrimination q = new QualityDiscrimination(tp, fp, tpRetention.getDoubleValue());
-        double value = missWeight.getDoubleValue() * (1 - sensitivity) + fpWeight.getDoubleValue() * (1 - q.precision) + discriminationWeight.getDoubleValue() * (1 - q.discrimination);
-        return q.addMetrics(new ObjectiveScore(value).put("sensitivity", sensitivity).put("detected", tp.size()).put("curated", curated));
+        double precision = tp.isEmpty() ? 0 : (double) tp.size() / (tp.size() + fp.size());
+        double ap = QualityDiscrimination.averagePrecision(tp, fp);
+        double r = relaxation.getDoubleValue();
+        double specificity = (1 - r) * precision + r * ap;
+        double value = missWeight.getDoubleValue() * (1 - sensitivity) + fpWeight.getDoubleValue() * (1 - specificity);
+        return new ObjectiveScore(value).put("sensitivity", sensitivity).put("specificity", specificity).put("precision", precision).put("AP", ap).put("detected", tp.size()).put("FP", fp.size()).put("curated", curated);
     }
 
     @Override
     public Parameter[] getParameters() {
-        return new Parameter[]{matcher.getParameter(), missWeight, fpWeight, discriminationWeight, tpRetention};
+        return new Parameter[]{matcher.getParameter(), missWeight, fpWeight, relaxation};
+    }
+
+    /** one more missed spot changes the score by Sensitivity Weight ÷ curated spots; one false spot by about Specificity Weight ÷ detected spots: the smallest positive weight ÷ curated spots */
+    @Override
+    public double scoreResolution(int curatedObjects) {
+        double w = java.util.stream.DoubleStream.of(missWeight.getDoubleValue(), fpWeight.getDoubleValue()).filter(x -> x > 0).min().orElse(1);
+        return w / Math.max(1, curatedObjects);
+    }
+
+    /** configurations saved before the parameters were renamed */
+    @Override
+    public void legacyInit(org.json.simple.JSONArray parameters) {
+        Map<String, Parameter> former = new HashMap<>();
+        former.put("Miss Weight", missWeight);
+        former.put("False Positive Weight", fpWeight);
+        RenamedParameters.init(parameters, former);
     }
 
     @Override
     public String getHintText() {
-        return "Scores how well spots are detected compared to the curated spots (lower is better). It counts the curated spots that are missed and the detected spots that are not curated (false spots). False spots with a low quality are not counted: they can be removed afterwards by a quality threshold (e.g. in the tracker), so only false spots that look as good as real spots are penalized. It also rewards a quality that ranks real spots above false spots.<br><br>Technical: score = Miss Weight × (1 − sensitivity) + False Positive Weight × (1 − precision above the quality threshold) + Discrimination Weight × (1 − discrimination). The quality threshold is not a tuned parameter: it is computed at each evaluation so that it keeps the <em>Retained Proportion</em> of the detected curated spots";
+        return "Scores how well spots are detected compared to the curated spots (lower is better, 0 is perfect). It combines two criteria, each between 0 (perfect) and 1, whose importance is set by a weight:<ul>"
+                + "<li><b>sensitivity</b>: proportion of curated spots that are detected</li>"
+                + "<li><b>specificity</b>: proportion of detected spots that are real. Weak false spots (lower quality than the real spots) can be partly tolerated, because a quality threshold applied later (e.g. in the tracker) can remove them: see <em>Specificity Relaxation</em></li></ul>"
+                + "The weights set the trade-off: with a Sensitivity Weight of 2 and a Specificity Weight of 1, detecting 1 more spot out of 100 is worth 2 points of specificity. Start with the defaults, look at the metrics of the best evaluation (sensitivity, specificity, FP), and increase the weight of the criterion you are not satisfied with."
+                + "<br><br>Technical: score = Sensitivity Weight × (1 − sensitivity) + Specificity Weight × (1 − specificity), specificity = (1 − Specificity Relaxation) × precision + Specificity Relaxation × average precision over the quality ranking (see the hint of each parameter).<br>"
+                + "Example: 100 curated spots, 90 detected, 30 weak false spots and 10 false spots mixed among the real spots: sensitivity = 0.90, specificity = 0.80 with Specificity Relaxation 0.5; with weights 1: score = 0.10 + 0.20 = 0.30";
     }
 }

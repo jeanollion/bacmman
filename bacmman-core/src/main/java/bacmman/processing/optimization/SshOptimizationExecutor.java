@@ -515,7 +515,14 @@ public class SshOptimizationExecutor implements OptimizationExecutor {
                     if (v instanceof Number) score.put((String) k, ((Number) v).doubleValue());
                 });
             } catch (Exception e) { } // metrics are optional (e.g. NaN values are not valid JSON)
-            return new ProcessingOptimizer.Progress(f[1], Integer.parseInt(f[0]), Integer.parseInt(f[2]), score, Double.parseDouble(f[4]), values);
+            ProcessingOptimizer.Progress p = new ProcessingOptimizer.Progress(f[1], Integer.parseInt(f[0]), Integer.parseInt(f[2]), score, Double.parseDouble(f[4]), values);
+            Map<List<String>, Object> pathValues = new LinkedHashMap<>();
+            values.forEach((k, v) -> {
+                List<String> path = ProcessingOptimizer.Progress.path(k);
+                if (path != null) pathValues.put(path, v);
+            });
+            if (pathValues.size() == values.size()) p.pathValues = pathValues; // values keyed by path (not by name: history of an earlier version)
+            return p;
         } catch (Exception e) {
             return null;
         }

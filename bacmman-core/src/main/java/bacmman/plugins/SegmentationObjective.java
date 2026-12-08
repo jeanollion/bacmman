@@ -14,4 +14,13 @@ public interface SegmentationObjective extends Plugin {
      * @param samples curated objects and segmented objects (unlinked) of each curated scope
      */
     ObjectiveScore evaluate(List<CuratedSample> samples);
+
+    /**
+     * Resolution of the score: score difference made by one curated object (e.g. one more missed object), used as automatic score tolerance of the search (smaller differences are not significant)
+     * @param curatedObjects number of curated objects of the optimized data
+     * @return by default 1 ÷ number of curated objects (scores normalized by the number of curated objects)
+     */
+    default double scoreResolution(int curatedObjects) {
+        return 1. / Math.max(1, curatedObjects);
+    }
 }
