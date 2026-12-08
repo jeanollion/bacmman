@@ -177,6 +177,35 @@ public class TrackPostProcessingTest {
     }
 
     /**
+     * Links to an object in the middle of another track, as set by DiSTNet2D gap closing (ObjectGraph.setTrackLinks with resetExistingLinks = false: one-way link, track heads unchanged):
+     * merge across a gap a1 -> b3 (b3 has b2 as previous), and division across a gap b2 <- c4 (b2 has b3 as next).
+     * These links cannot be represented by tracks: they are ignored (the population must be built) and the linked tracks a and c, that have links outside the population, are not modified.
+     */
+    @Test
+    public void linksToTheMiddleOfATrack() {
+        SegmentedObject[] b = new SegmentedObject[6];
+        for (int f = 0; f < b.length; ++f) {
+            b[f] = object(f, 10);
+            if (f > 0) link(b[f - 1], b[f]);
+        }
+        SegmentedObject a0 = object(0, 30), a1 = object(1, 30);
+        link(a0, a1);
+        editor.setTrackLinks(a1, b[3], false, true, false, false); // merge across a gap
+        SegmentedObject c4 = object(4, 50), c5 = object(5, 50);
+        link(c4, c5);
+        editor.setTrackLinks(b[2], c4, true, false, false, false); // division across a gap
+        TrackTreePopulation pop = new TrackTreePopulation(roots, 0, Collections.emptyList(), false); // must not throw
+        Track aT = pop.getTrackTree(a0).get(a0), bT = pop.getTrackTree(b[0]).get(b[0]), cT = pop.getTrackTree(c4).get(c4);
+        assertTrue("link a -> b ignored", aT.getNext().isEmpty() && bT.getPrevious().isEmpty());
+        assertTrue("link b -> c ignored", cT.getPrevious().isEmpty() && bT.getNext().isEmpty());
+        assertTrue("a has links outside the population", aT.hasLinksOutsidePopulation());
+        assertTrue("c has links outside the population", cT.hasLinksOutsidePopulation());
+        assertNull("a and c cannot be merged", Track.mergeTracks(aT, cT, factory, editor, x -> {}, x -> {}));
+        assertEquals("link a -> b kept", b[3], a1.getNext());
+        assertEquals("link b -> c kept", b[2], c4.getPrevious());
+    }
+
+    /**
      * 3 to 3 assignment (LAP) by TrackAssignerDistance
      */
     @Test
