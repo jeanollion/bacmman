@@ -165,7 +165,16 @@ public class Experiment extends ContainerParameterImpl<Experiment> implements Pa
     public Experiment(String name) {
         super(name);
         structures.addListener(source -> source.getChildren().forEach(Structure::setMaxStructureIdx));
+        // images are stored by channel index: when a channel is added or removed, the indices of the following channels change
+        channelImages.addListener(Experiment::freeImagesAfterChannelChange);
+        channelImagesDuplicated.addListener(Experiment::freeImagesAfterChannelChange);
         initChildList();
+    }
+
+    private static void freeImagesAfterChannelChange(Parameter channelList) {
+        Experiment xp = ParameterUtils.getExperiment(channelList); // not "this": listeners are transferred by setContentFrom / duplicate
+        if (xp == null) return;
+        for (Position p : xp.getPositions()) p.freeMemoryImages(true, true);
     }
 
     public Experiment setConfigID(String configID) {

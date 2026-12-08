@@ -2490,6 +2490,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     /**
      * @return the DL model library of the main window if it is open, null otherwise
      */
+    /**
+     * @return the configuration library if it is displayed, null otherwise
+     */
+    public ConfigurationLibrary getConfigurationLibraryIfOpen() {
+        return configurationLibrary != null && configurationLibrary.isDisplayed() ? configurationLibrary : null;
+    }
+
     public DLModelsLibrary getDLModelLibraryIfOpen() {
         return dlModelLibrary;
     }
@@ -5171,6 +5178,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                         if (db!=null && t instanceof AbstractTask) ((AbstractTask<?>)t).setDir(db.getDatasetDir().toFile().getAbsolutePath());
                         actionPoolListModel.addElement(t);
                     }
+                    // warn as soon as the task is added: pre-processing erases the results of previous tasks on the same positions
+                    List<String> conflicts = ProcessingTask.getPreProcessingConflicts(Collections.list(actionPoolListModel.elements()));
+                    if (!conflicts.isEmpty()) log("Warning: " + conflicts.get(conflicts.size()-1));
                 }
             };
             menu.add(addCurrentTask);
@@ -5435,6 +5445,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 public void actionPerformed(ActionEvent e) {
                     List<Task> jobs = Utils.applyWithNullCheck(Collections.list(actionPoolListModel.elements()), Task::duplicate);
                     if (!jobs.isEmpty()) {
+                        if (!confirmPreProcessingConflicts(jobs)) return;
                         closeDataset(); // avoid lock problems
                         Task.executeTasks(jobs, getUserInterface(), getPreProcessingMemoryThreshold());
                     }
@@ -5447,6 +5458,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 public void actionPerformed(ActionEvent e) {
                     List<Task> jobs = Utils.applyWithNullCheck(sel, Task::duplicate);
                     if (!jobs.isEmpty()) {
+                        if (!confirmPreProcessingConflicts(jobs)) return;
                         closeDataset(); // avoid lock problems
                         Task.executeTasks(jobs, getUserInterface(), getPreProcessingMemoryThreshold());
                     }
@@ -5458,6 +5470,17 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             menu.show(this.actionPoolList, evt.getX(), evt.getY());
         }
     }//GEN-LAST:event_actionPoolListMousePressed
+    /**
+     * Pre-processing erases all objects of a position: warns if a pre-processing task of the list runs after other processing tasks on the same positions
+     * @return true if there is no such task, or if the user chooses to run the tasks anyway
+     */
+    private boolean confirmPreProcessingConflicts(List<Task> tasks) {
+        List<String> conflicts = ProcessingTask.getPreProcessingConflicts(tasks);
+        if (conflicts.isEmpty()) return true;
+        for (String c : conflicts) log("Warning: " + c);
+        String message = String.join("\n\n", conflicts) + "\n\nIf pre-processing was left selected by mistake, remove it from these tasks.\nRun the tasks anyway?";
+        return Utils.promptBoolean(message, this);
+    }
     private ProgressDisplay getUserInterface() {
         if (activateLoggingMenuItem.isSelected()) {
             FileProgressLogger logUI = new FileProgressLogger(appendToFileMenuItem.isSelected());

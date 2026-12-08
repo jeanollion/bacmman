@@ -715,6 +715,67 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
         return positions.stream().map(subTaskCreator);
     }
 
+    /**
+     * Pre-processing erases all objects (and measurements) of a position. A task list in which a pre-processing task runs after another processing task on the same positions of the same dataset erases the results of that task (e.g. pre-processing left selected when adding a task that segments other object classes)
+     * @param tasks tasks in execution order (tasks that are not processing tasks are ignored)
+     * @return one warning per pre-processing task that erases the results of previous tasks, empty if none
+     */
+    public static List<String> getPreProcessingConflicts(List<? extends Task> tasks) {
+        List<String> res = new ArrayList<>();
+        for (int i = 1; i < tasks.size(); ++i) {
+            if (!(tasks.get(i) instanceof ProcessingTask) || !((ProcessingTask) tasks.get(i)).preProcess) continue;
+            ProcessingTask t = (ProcessingTask) tasks.get(i);
+            List<String> previous = new ArrayList<>();
+            Set<Integer> erased = new TreeSet<>(); // empty: all positions
+            boolean allPositions = false;
+            for (int j = 0; j < i; ++j) {
+                if (!(tasks.get(j) instanceof ProcessingTask)) continue;
+                ProcessingTask p = (ProcessingTask) tasks.get(j);
+                if (!p.hasProcessingAction() || !sameDir(t.dir, p.dir)) continue;
+                List<Integer> common = commonPositions(t.positions, p.positions);
+                if (common != null && common.isEmpty()) continue;
+                previous.add("#" + (j + 1) + " (" + p.actionsToString() + ")");
+                if (common == null) allPositions = true;
+                else erased.addAll(common);
+            }
+            if (previous.isEmpty()) continue;
+            String pos = allPositions ? "all positions" : "position(s) " + Utils.toStringArrayShort(new ArrayList<>(erased));
+            res.add("Task #" + (i + 1) + " (" + t.actionsToString() + ") pre-processes " + pos + " of dataset " + (t.dir == null ? "?" : Paths.get(t.dir).getFileName())
+                    + " after task(s) " + String.join(", ", previous) + ": pre-processing erases all objects and measurements of a position, so the results of these tasks will be lost");
+        }
+        return res;
+    }
+
+    private static boolean sameDir(String d1, String d2) {
+        if (d1 == null || d2 == null) return Objects.equals(d1, d2);
+        try {
+            return Paths.get(d1).toAbsolutePath().normalize().equals(Paths.get(d2).toAbsolutePath().normalize());
+        } catch (java.nio.file.InvalidPathException e) {
+            return d1.equals(d2);
+        }
+    }
+
+    /**
+     * @return positions in both lists (null list: all positions), null if both are all positions
+     */
+    private static List<Integer> commonPositions(List<Integer> p1, List<Integer> p2) {
+        if (p1 == null && p2 == null) return null;
+        if (p1 == null) return new ArrayList<>(p2);
+        if (p2 == null) return new ArrayList<>(p1);
+        return p1.stream().filter(p2::contains).collect(Collectors.toList());
+    }
+
+    private String actionsToString() {
+        List<String> a = new ArrayList<>(4);
+        if (preProcess) a.add("pre-processing");
+        if (segmentAndTrack) a.add("segmentation & tracking");
+        else if (trackOnly) a.add("tracking");
+        if (measurements) a.add("measurements");
+        String res = String.join(" + ", a);
+        if (structures != null && (segmentAndTrack || trackOnly)) res += " of object classes " + Utils.toStringArrayShort(structures);
+        return res;
+    }
+
     public static Map<XP_POS, List<ProcessingTask>> getProcessingTasksByPosition(List<ProcessingTask> tasks) {
         //checkXPNameDir(tasks);
         BinaryOperator<ProcessingTask> taskMerger=(t1, t2) -> {

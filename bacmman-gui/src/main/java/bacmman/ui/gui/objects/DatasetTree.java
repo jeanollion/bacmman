@@ -69,7 +69,10 @@ public class DatasetTree {
             @Override
             public java.awt.Component getTreeCellRendererComponent(JTree tree, Object value, boolean sel, boolean expanded, boolean leaf, int row, boolean hasFocus) {
                 java.awt.Component c = super.getTreeCellRendererComponent(tree, value, sel, expanded, leaf, row, hasFocus);
-                setIcon(value instanceof DatasetTreeNode ? getLocalCopyIcon((DatasetTreeNode) value) : null);
+                Icon icon = value instanceof DatasetTreeNode ? getLocalCopyIcon((DatasetTreeNode) value) : null;
+                setIcon(icon);
+                setDisabledIcon(icon); // the tree is disabled while a task runs: a disabled label paints its disabled icon, which is not derived from this icon
+
                 return c;
             }
         });
