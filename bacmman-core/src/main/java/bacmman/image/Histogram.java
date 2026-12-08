@@ -241,16 +241,124 @@ public class Histogram implements JSONSerializable  {
         return getValueFromIdx(toExcluded);
     }
 
+    /**
+     * @return mode of the distribution: center of the main peak, see {@link #getMainPeak()}. More precise than the center of the most populated bin, which depends on the bin size and on the noise of the counts (fine bins)
+     */
     public double getMode() {
-        int maxbin = ArrayUtil.max(data);
-        return getBinCenter(maxbin);
+        return getMainPeak()[0];
     }
 
+    /**
+     * @param excludeLeft number of bins excluded at the beginning of the histogram (e.g. padding values)
+     * @param excludeRight number of bins excluded at the end of the histogram (e.g. saturated values)
+     * @return mode of the distribution computed on the remaining bins (see {@link #getMainPeak(int, int)})
+     */
     public double getModeExcludingTailEnds(int excludeLeft, int excludeRight) {
         if (excludeLeft<0) excludeLeft = 0;
         if (excludeRight<0) excludeRight = 0;
-        int maxbin = ArrayUtil.max(data, excludeLeft, data.length-excludeRight);
-        return getBinCenter(maxbin);
+        int from = Math.min(excludeLeft, data.length - 1), to = Math.max(from + 1, data.length - excludeRight);
+        return getMainPeak(from, to)[0];
+    }
+
+    /** fraction of the values in the interval used to locate the main peak, see {@link #getMainPeak()} */
+    public static double MAIN_PEAK_FRACTION = 0.2;
+
+    /**
+     * @return {mode, σ} of the main peak computed on all bins, see {@link #getMainPeak(int, int)}
+     */
+    public double[] getMainPeak() {
+        return getMainPeak(0, data.length);
+    }
+
+    /** number of mean-shift iterations used to refine the mode, see {@link #getMainPeak(int, int)} */
+    public static int MODE_MAX_ITERATIONS = 50;
+
+    /**
+     * Location and width of the main peak of the distribution (densest population, e.g. background), computed on the bins [fromIdx ; toIdx). Bins are considered as uniform densities, so that the estimation is not limited by the bin size. Also valid for histograms with non-constant bin width (e.g. {@link TransformedHistogram})
+     * <ul>
+     *     <li>The peak is located by the shortest interval containing a fraction {@link #MAIN_PEAK_FRACTION} of the values: unlike the median or the shortest half, it locates the densest population even when it contains less than half of the values (e.g. dense foreground)</li>
+     *     <li>The width σ is estimated on the lower side of the peak, not influenced by the foreground: σ = (mode - median of the values below the mode) / 0.6745 (gaussian peak)</li>
+     *     <li>The mode is refined by mean-shift: mean of the values within [mode - σ ; mode + σ], iterated until convergence (mode of the density smoothed by the window). Precise as it uses most of the peak, and unbiased for a symmetric peak</li>
+     * </ul>
+     * @return {mode, σ}. σ is NaN if there are too few values below the mode (e.g. mode at the lowest value). If there are no values, the mode is the center of the first bin and σ is NaN
+     */
+    public double[] getMainPeak(int fromIdx, int toIdx) {
+        int n = toIdx - fromIdx;
+        double[] F = new double[n + 1]; // cumulative counts at bin edges
+        for (int i = 0; i<n; ++i) F[i + 1] = F[i] + data[fromIdx + i];
+        double N = F[n];
+        if (N == 0) return new double[]{getBinCenter(fromIdx), Double.NaN};
+        double k = Math.max(Math.min(1, N), MAIN_PEAK_FRACTION * N);
+        // shortest interval containing k values (piecewise linear cumulative distribution): one of its ends is a bin edge
+        double bestLo = getValueFromIdx(fromIdx), bestHi = getValueFromIdx(toIdx), bestW = Double.POSITIVE_INFINITY;
+        int j = 0;
+        for (int i = 0; i<=n; ++i) { // start at edge i
+            double target = F[i] + k;
+            if (target > N) break;
+            if (j < i) j = i;
+            while (j < n && F[j + 1] < target) ++j;
+            if (j >= n) break;
+            double end = interpolate(fromIdx, F, j, target);
+            double w = end - getValueFromIdx(fromIdx + i);
+            if (w < bestW) { bestW = w; bestLo = getValueFromIdx(fromIdx + i); bestHi = end; }
+        }
+        int i = 0;
+        for (j = 0; j<=n; ++j) { // end at edge j
+            double target = F[j] - k;
+            if (target < 0) continue;
+            while (i < n - 1 && F[i + 1] <= target) ++i;
+            double start = interpolate(fromIdx, F, i, target);
+            double w = getValueFromIdx(fromIdx + j) - start;
+            if (w < bestW) { bestW = w; bestLo = start; bestHi = getValueFromIdx(fromIdx + j); }
+        }
+        double[] mm = massAndSum(fromIdx, toIdx, bestLo, bestHi);
+        double mode = mm[0] > 0 ? mm[1] / mm[0] : (bestLo + bestHi) / 2;
+        double sigma = lowerSideSigma(fromIdx, toIdx, F, mode);
+        // refinement of the mode by mean-shift
+        double h = sigma > 0 ? sigma : bestW / 0.506; // width of the shortest interval containing 20% of a gaussian: 0.506 σ
+        if (h > 0) {
+            for (int it = 0; it<MODE_MAX_ITERATIONS; ++it) {
+                mm = massAndSum(fromIdx, toIdx, mode - h, mode + h);
+                if (!(mm[0] > 0)) break;
+                double newMode = mm[1] / mm[0];
+                boolean converged = Math.abs(newMode - mode) < 1e-4 * h;
+                mode = newMode;
+                if (converged) break;
+            }
+            sigma = lowerSideSigma(fromIdx, toIdx, F, mode);
+        }
+        return new double[]{mode, sigma};
+    }
+
+    // position where the cumulative count reaches target, within bin (fromIdx + b), the bin being a uniform density
+    private double interpolate(int fromIdx, double[] F, int b, double target) {
+        double c = F[b + 1] - F[b], e0 = getValueFromIdx(fromIdx + b), e1 = getValueFromIdx(fromIdx + b + 1);
+        return c > 0 ? e0 + (target - F[b]) / c * (e1 - e0) : e0;
+    }
+
+    // {count, sum of values} within [lo ; hi], bins being uniform densities, restricted to bins [fromIdx ; toIdx)
+    private double[] massAndSum(int fromIdx, int toIdx, double lo, double hi) {
+        int i0 = Math.max(fromIdx, (int)getIdxFromValue(lo)), i1 = Math.min(toIdx - 1, (int)getIdxFromValue(hi));
+        double c = 0, s = 0;
+        for (int i = i0; i<=i1; ++i) {
+            if (data[i] == 0) continue;
+            double e0 = getValueFromIdx(i), e1 = getValueFromIdx(i + 1);
+            double a = Math.max(e0, lo), b = Math.min(e1, hi);
+            if (b <= a) continue;
+            double w = data[i] * (b - a) / (e1 - e0);
+            c += w;
+            s += w * (a + b) / 2;
+        }
+        return new double[]{c, s};
+    }
+
+    // σ of a gaussian centered on mode, from the median of the values below the mode: (mode - median) / 0.6745
+    private double lowerSideSigma(int fromIdx, int toIdx, double[] F, double mode) {
+        double below = massAndSum(fromIdx, toIdx, Double.NEGATIVE_INFINITY, mode)[0];
+        if (below < 3) return Double.NaN;
+        int q = 0, n = toIdx - fromIdx;
+        while (q < n - 1 && F[q + 1] < below / 2) ++q;
+        return (mode - interpolate(fromIdx, F, q, below / 2)) / 0.6745;
     }
 
     public double getCountLinearApprox(double histoIdx) {

@@ -26,18 +26,13 @@ import bacmman.image.HistogramBinning;
 import bacmman.image.Histogram;
 import bacmman.image.HistogramFactory;
 import bacmman.image.Image;
-import bacmman.image.ImageFloat;
 import bacmman.image.ImageMask;
 import bacmman.plugins.SimpleThresholder;
 import bacmman.plugins.Thresholder;
-import bacmman.processing.ImageFeatures;
 import bacmman.plugins.MultiThreaded;
 import bacmman.plugins.ThresholderHisto;
 import bacmman.plugins.Hint;
-import bacmman.utils.ArrayUtil;
 import bacmman.utils.Utils;
-import org.apache.commons.math3.fitting.GaussianCurveFitter;
-import org.apache.commons.math3.fitting.WeightedObservedPoints;
 
 /**
  * @author Jean Ollion
@@ -45,7 +40,7 @@ import org.apache.commons.math3.fitting.WeightedObservedPoints;
 public class BackgroundFit implements ThresholderHisto, SimpleThresholder, MultiThreaded, Thresholder, Hint {
     public static boolean debug;
     NumberParameter sigmaFactor = new BoundedNumberParameter("Sigma factor", 3, 10, 0, null).setEmphasized(true).setHint("Multiplication factor applied to background σ to compute the threshold (see module description).");
-    HistogramBinningParameter binning = new HistogramBinningParameter();
+    HistogramBinningParameter binning = new HistogramBinningParameter(HistogramFactory.BIN_SIZE_METHOD.MAIN_PEAK, HistogramBinning.FUNCTION.LINEAR, false);
     
     public BackgroundFit() {
         
@@ -58,9 +53,10 @@ public class BackgroundFit implements ThresholderHisto, SimpleThresholder, Multi
     }
     @Override
     public String getHintText() {
-        return "This method estimates the two first moments of the background pixel intensity: Mean (µ) and Standard deviation (σ), by fitting a half-gaussian on the lower half of the mode of the distribution of pixel intensity" +
+        return "This method estimates the two first moments of the background pixel intensity: Mean (µ) and Standard deviation (σ), by fitting a half-gaussian on the lower half of the main peak of the distribution of pixel intensity" +
                 "<br />Resulting Threshold = µ + <em>Sigma Factor</em> * σ<br />" +
-                "<br />This method assumes that the mode of the pixel intensity distribution corresponds to the background values and that the lower half of the background peak is not too far from a gaussian distribution" +
+                "<br />µ is the mode of the main peak of the distribution (densest population, refined by mean-shift, see Histogram binning MAIN_PEAK), the first and last bins of the histogram being excluded (e.g. null or saturated values). σ is estimated on the values within [µ - " + LOWER_EXTENT + "σ ; µ] (lower half of the peak, not influenced by the foreground), corrected for the truncation of the half-gaussian, each bin being considered as a uniform density (precision below the bin size)" +
+                "<br />This method assumes that the mode of the pixel intensity distribution corresponds to the background and that the lower half of the background peak is not too far from a gaussian distribution" +
                 "<br >Caution: this assumption can be wrong if a rotation added many null values on the sides of the images." +
                 "<br />Adapted from: T. Panier et al., “Fast functional imaging of multiple brain regions in intact zebrafish larvae using selective plane illumination microscopy” Frontiers in neural circuits, vol. 7. p. 65, 2013";
     }
@@ -82,139 +78,65 @@ public class BackgroundFit implements ThresholderHisto, SimpleThresholder, Multi
         return runThresholderHisto(HistogramFactory.getHistogram(()->Utils.parallel(input.stream(mask, true), parallel), getHistogramBinning().getMethod()));
     }
 
-    public static float[] smooth(long[] data, double scale) {
-        ImageFloat image = new ImageFloat("", data.length, 1, 1);
-        for (int i = 0; i<data.length; ++i) image.setPixel(i, 0, 0, data[i]);
-        image = ImageFeatures.gaussianSmooth(image, scale, scale, true);
-        return image.getPixelArray()[0];
-    }
-    public static void smoothInPlace(long[] data, double scale) {
-        float[] smoothed = smooth(data, scale);
-        for (int i = 0; i<smoothed.length; ++i)  data[i] = Math.round(smoothed[i]);
-    }
-    public static void fillZeros(long[] data) {
-        for (int i = 1; i<data.length-1; ++i) {
-            if (data[i]==0) {
-                long lowerV = data[i-1];
-                int lowerB = i;
-                while(i<data.length-2 && data[i]==0) ++i;
-                long fillV = (lowerV+data[i])/2;
-                for (int j = lowerB; j<i; ++j) data[j]=fillV;
-            }
-        }
-    }
-    public static double backgroundFit(Histogram histo, double sigmaFactor) {
-        return backgroundFit(histo, sigmaFactor, null, false); 
-    }
-    public static double backgroundFit(Histogram histo, double sigmaFactor, double[] meanSigma) {
-        return backgroundFit(histo, sigmaFactor, meanSigma, false); 
-    }
-    private static double backgroundFit(Histogram histo, double sigmaFactor, double[] meanSigma, boolean smooth) {
-        long t0 = System.currentTimeMillis();
-        long t1 = System.currentTimeMillis();
-        // get mode -> background
-        if (smooth) {
-            fillZeros(histo.getData());
-            smoothInPlace(histo.getData(), 1);
-        }
-        int modeIdx = ArrayUtil.max(histo.getData(), 1, histo.getData().length-1);  // if the image has a lot of null values or a saturated values, the mode can be null or the saturated value so avoid borders
-        
-        double halfWidthIdx = getHalfWidthIdx(histo, modeIdx, true);
-        //logger.debug("background fit  : mode idx: {} (value: {}), half width estimation: {}", modeIdx, histo.getValueFromIdx(modeIdx), halfWidthIdx);
-        if (Double.isNaN(halfWidthIdx) || modeIdx-halfWidthIdx<2) { // no half width found or half width is too close from mode
-            double halfWidthIdx2 = getHalfWidthIdx(histo, modeIdx, false);
-            if (Double.isNaN(halfWidthIdx) || (halfWidthIdx2 - modeIdx> modeIdx-halfWidthIdx)) {
-                halfWidthIdx = halfWidthIdx2;
-                //logger.debug("background fit estimation after peak: mode idx {} value: {}, half width estimation: {}", modeIdx, histo.getValueFromIdx(modeIdx), modeIdx-halfWidthIdx);
-            }
-        }
+    /** the half-gaussian is fitted on the values within [µ - LOWER_EXTENT σ ; µ] */
+    public static double LOWER_EXTENT = 3;
+    public static int MAX_ITERATIONS = 50;
 
-        long t2 = System.currentTimeMillis();
-        double modeFitIdx;
-        int halfHalf = Math.max(4, (int)(halfWidthIdx/2d));
-        int startT = modeIdx - halfHalf;
-        if (startT>=0 && 2 * modeIdx - halfHalf<histo.getData().length) {
-            // gaussian fit on trimmed data to get more precise modal value
-            WeightedObservedPoints obsT = new WeightedObservedPoints();
-            for (int i = startT; i<=2 * modeIdx - halfHalf; ++i) obsT.add( i, histo.getData()[i]-histo.getData()[startT]);
-            double sigma = Math.abs(modeIdx - halfWidthIdx) / Math.sqrt(2*Math.log(2));
-            //logger.debug("estimated sigma from half width {}", sigma * histo.binSize);
-            try { 
-                double[] coeffsT = GaussianCurveFitter.create().withMaxIterations(1000).withStartPoint(new double[]{histo.getData()[modeIdx]-histo.getData()[startT], modeIdx, sigma/2.0}).fit(obsT.toList());
-                modeFitIdx = coeffsT[1];
-                double stdBckT = coeffsT[2];
-                //logger.debug("mode: {}, modeFit: {}", modeIdx, modeFitIdx);
-            } catch (Throwable t) {
-                //if (!smooth) return backgroundFit(histo.duplicate(), sigmaFactor, meanSigma, true);
-                //logger.error("error while looking for mode value", t);
-                //throw t;
-                modeFitIdx= modeIdx;
+    public static double backgroundFit(Histogram histo, double sigmaFactor) {
+        return backgroundFit(histo, sigmaFactor, null);
+    }
+
+    /**
+     * @param meanSigma if not null, receives the mean and standard deviation of the background
+     * @return threshold: µ + sigmaFactor x σ
+     */
+    public static double backgroundFit(Histogram histo, double sigmaFactor, double[] meanSigma) {
+        double[] ms = fit(histo);
+        if (meanSigma!=null) {
+            meanSigma[0] = ms[0];
+            meanSigma[1] = ms[1];
+        }
+        if (debug) logger.debug("background fit: mean: {} sigma: {}", ms[0], ms[1]);
+        return ms[0] + sigmaFactor * ms[1];
+    }
+
+    /**
+     * Fits a half-gaussian on the lower half of the main peak of the histogram. The first and last bins are excluded (e.g. null or saturated values).
+     * µ: mode of the main peak (see {@link Histogram#getMainPeak(int, int)}). σ: second moment of the values within [µ - {@link #LOWER_EXTENT} σ ; µ] around µ, corrected for the truncation of the half-gaussian, iteratively. Bins are considered as uniform densities
+     * @return {µ, σ}
+     */
+    public static double[] fit(Histogram histo) {
+        long[] d = histo.getData();
+        int from = d.length > 2 ? 1 : 0, to = d.length > 2 ? d.length - 1 : d.length;
+        double[] peak = histo.getMainPeak(from, to);
+        double mu = peak[0];
+        int modeIdx = (int)histo.getIdxFromValue(mu);
+        double binWidth = histo.getValueFromIdx(modeIdx + 1) - histo.getValueFromIdx(modeIdx);
+        double sigma = peak[1] > binWidth ? peak[1] : binWidth;
+        // second moment of the standard normal distribution truncated to [-LOWER_EXTENT ; 0]
+        double L = LOWER_EXTENT;
+        double v = 1 - L * ModeFit.normalDensity(L) / (0.5 - ModeFit.normalCdf(-L));
+        for (int it = 0; it<MAX_ITERATIONS; ++it) {
+            double lo = mu - L * sigma, c = 0, s2 = 0;
+            int i0 = Math.max(from, (int)histo.getIdxFromValue(lo)), i1 = Math.min(to - 1, modeIdx);
+            for (int i = i0; i<=i1; ++i) {
+                if (d[i] == 0) continue;
+                double e0 = histo.getValueFromIdx(i), e1 = histo.getValueFromIdx(i + 1);
+                double a = Math.max(e0, lo) - mu, b = Math.min(e1, mu) - mu;
+                if (b <= a) continue;
+                double w = d[i] * (b - a) / (e1 - e0); // part of the bin within the window (uniform density)
+                c += w;
+                s2 += w * (a * a + a * b + b * b) / 3;
             }
-        } else modeFitIdx = modeIdx;
-        halfWidthIdx = getHalfWidthIdx(histo, modeFitIdx, true);
-        if (Double.isNaN(halfWidthIdx)) {
-            halfWidthIdx = getHalfWidthIdx(histo, modeIdx, false);
+            if (c < 3) break;
+            double newSigma = Math.sqrt(s2 / c / v);
+            if (!(newSigma > 0)) break;
+            boolean converged = Math.abs(newSigma - sigma) < 1e-3 * sigma;
+            sigma = newSigma;
+            if (converged) break;
         }
-        double sigma = Math.abs(histo.getValueFromIdx(modeFitIdx) - histo.getValueFromIdx(halfWidthIdx)) / Math.sqrt(2*Math.log(2)); // scaled real values
-        //logger.debug("estimed sigma from halfwidth (after mode fit) {}, mode: {}, halfWidth {}", sigma, histo.getValueFromIdx(modeFitIdx) , histo.getValueFromIdx(halfWidthIdx) );
-        int start = Double.isNaN(halfWidthIdx) ? getMinMonoBefore(histo.getData(), modeIdx) : Math.max(0, (int) (modeFitIdx - 6 * (modeFitIdx-halfWidthIdx)));
-        
-        // use gaussian fit on lowest half of data 
-        long t3 = System.currentTimeMillis();
-        WeightedObservedPoints obs = new WeightedObservedPoints();
-        for (int i = start; i<=modeIdx; ++i) obs.add(histo.getBinCenter(i), histo.getData()[i]);
-        obs.add(histo.getValueFromIdx(modeFitIdx + 0.5), histo.getCountLinearApprox(modeFitIdx)); // bin centers
-        for (double i  = modeFitIdx; i<=2 * modeFitIdx - start; ++i) obs.add(histo.getValueFromIdx(i + 0.5), histo.getCountLinearApprox(2*modeFitIdx-i));  
-        try {
-            double[] coeffs = GaussianCurveFitter.create().withMaxIterations(1000).withStartPoint(new double[]{histo.getData()[modeIdx], histo.getBinCenter(modeIdx), sigma}).fit(obs.toList());
-            double meanBck = coeffs[1];
-            double stdBck = coeffs[2];
-            if (meanSigma!=null) {
-                meanSigma[0] = meanBck;
-                meanSigma[1] = stdBck;
-            }
-            double thld = meanBck + sigmaFactor * stdBck;
-            //logger.debug("mean : {}, sigma: {} thld: {}", meanBck, stdBck, thld);
-            return thld;
-        } catch(Throwable t) {
-            if (!smooth) return backgroundFit(histo.duplicate(), sigmaFactor, meanSigma, true);
-            logger.error("error while fitting to get sigma", t);
-            //histo.plotIJ1("BackgroundFIt error mode: "+modeFitIdx+ " sigma: "+sigma, true);
-            throw t;
-        }
-        
-        //long t4 = System.currentTimeMillis();
-        //logger.debug("mean: {} sigma: {} (from half width: {}), thld: {}, get histo: {} & {}, fit: {} & {}", meanBck, stdBck, sigma, thld, t1-t0, t2-t1, t3-t2, t4-t3);
-        
-        //long t4 = System.currentTimeMillis();
-        //logger.debug("mean: {} sigma: {} (from half width: {}), thld: {}, get histo: {} & {}, fit: {} & {}", meanBck, stdBck, sigma, thld, t1-t0, t2-t1, t3-t2, t4-t3);
-        
+        return new double[]{mu, sigma};
     }
-    
-    public static double getHalfWidthIdx(Histogram histo, double mode, boolean before) {
-        long[] data = histo.getData();
-        double halfH = histo.getCountLinearApprox(mode) / 2d;
-        int half = (int)mode;
-        if (before) {
-            while(half>0 && histo.getData()[half-1]>halfH) --half;
-            if (half<=0) return Double.NaN;
-            // linear approx between half & half -1
-            return half-1 + (halfH - data[half-1]) / (double)(data[half]-data[half-1]) ;
-        } else {
-            while(half<data.length-1 && data[half+1]>halfH) ++half;
-            if (half==data.length-1) return Double.NaN;
-            // linear approx between half & half -1
-            return half + (halfH - data[half]) / (double)(data[half]-data[half+1]) ;
-        }
-        
-    }
-    
-    private static int getMinMonoBefore(long[] array, int start) {
-        while(start>0 && array[start]>array[start-1]) --start;
-        return start;
-    }
-    
-    
 
     @Override
     public HistogramBinning getHistogramBinning() {

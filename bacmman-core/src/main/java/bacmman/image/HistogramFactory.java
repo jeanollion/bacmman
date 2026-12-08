@@ -51,12 +51,13 @@ public class HistogramFactory {
         SCOTT,
         FREEDMAN_DIACONIS_SHORTH,
         SHIMAZAKI_SHINOMOTO,
-        KNUTH;
+        KNUTH,
+        MAIN_PEAK;
         /**
          * @return true if the method selects the bin size by merging bins of a fine base histogram
          */
         public boolean mergeBased() {
-            return this == FREEDMAN_DIACONIS_SHORTH || this == SHIMAZAKI_SHINOMOTO || this == KNUTH;
+            return this == FREEDMAN_DIACONIS_SHORTH || this == SHIMAZAKI_SHINOMOTO || this == KNUTH || this == MAIN_PEAK;
         }
     };
     public static BIN_SIZE_METHOD defaultBinSizeMethod = BIN_SIZE_METHOD.SHIMAZAKI_SHINOMOTO;
@@ -415,8 +416,9 @@ public class HistogramFactory {
      *   <li><b>FREEDMAN_DIACONIS_SHORTH</b>: Freedman-Diaconis rule where the IQR is replaced by the length of the shortest interval containing half of the values (shortest half). The shortest half is never larger than the IQR: both are equal for symmetric unimodal distributions, but the shortest half is smaller when the distribution contains a narrow dense peak and a wide component, so that the dense peak is resolved. If more than half of the values are (almost) identical (e.g. padding or saturation), the shortest intervals containing 75% then 90% of the values are used (scaled to a gaussian IQR equivalent).</li>
      *   <li><b>SHIMAZAKI_SHINOMOTO</b>: bin size minimizing an estimate of the mean integrated squared error between the histogram and the underlying density: (2 k - v) / Δ², where k and v are the mean and (biased) variance of the bin counts (Shimazaki and Shinomoto, Neural Computation 2007). Data-driven: adapts to multimodal distributions.</li>
      *   <li><b>KNUTH</b>: number of bins maximizing the posterior probability of a piecewise-constant density model (Knuth, arXiv:physics/0605197, 2006). Data-driven: adapts to multimodal distributions.</li>
+     *   <li><b>MAIN_PEAK</b>: Freedman-Diaconis rule applied to the main peak (densest population, e.g. background, see {@link Histogram#getMainPeak()}): binSize = 2 × 1.349 σ × N^(-1/3), at most σ / {@value #MAIN_PEAK_MIN_BINS_PER_SIGMA}, where σ is the width of the main peak. The main peak is resolved whatever the rest of the distribution (long tail, dense foreground, outliers), and the bin size is not influenced by repeated values (unlike SHIMAZAKI_SHINOMOTO and KNUTH, which select very small bins when values are repeated, e.g. integer values minus a local mean). Suited for methods estimating the background (e.g. ModeFit, BackgroundThresholder, BackgroundFit).</li>
      * </ul>
-     * The three last methods build a fine base histogram (bin size 1 for integer data if possible, otherwise range / {@value #MAX_N_BINS}, see {@link #getBaseHistogram(Supplier, double[])}) and select an integer merge factor of its bins. With {@link #getHistogram(Supplier, BIN_SIZE_METHOD)} the merged histogram is returned directly, without additional pass over the data.
+     * The four last methods build a fine base histogram (bin size 1 for integer data if possible, otherwise range / {@value #MAX_N_BINS}, see {@link #getBaseHistogram(Supplier, double[])}) and select an integer merge factor of its bins. With {@link #getHistogram(Supplier, BIN_SIZE_METHOD)} the merged histogram is returned directly, without additional pass over the data.
      * For integer data, bin size is an integer &gt;= 1 so that all bins contain the same number of integer values (with SCOTT and FREEDMAN_DIACONIS_IQR the number of bins can then be lower than {@value #MIN_N_BINS}).
      * For integer data, the histogram starts at min - 0.5 so that bins are centered on integer values (with bin size 1, bin centers are the integer values, and bin edges are at half-integers).
      * Non-finite values are ignored.
@@ -640,6 +642,12 @@ public class HistogramFactory {
         long N = base.count();
         int maxFactor = Math.max(1, nBase / MIN_N_BINS);
         if (N == 0 || maxFactor == 1) return 1;
+        if (BIN_SIZE_METHOD.MAIN_PEAK.equals(method)) {
+            double sigma = base.getMainPeak()[1];
+            if (!(sigma > 0)) return getMergeFactor(base, BIN_SIZE_METHOD.FREEDMAN_DIACONIS_SHORTH); // e.g. main peak at the lowest values
+            double binSize = Math.min(sigma / MAIN_PEAK_MIN_BINS_PER_SIGMA, 2 * 1.349 * sigma * Math.pow(N, -1/3d));
+            return (int)Math.max(1, Math.min(maxFactor, Math.round(binSize / base.getBinSize())));
+        }
         if (BIN_SIZE_METHOD.FREEDMAN_DIACONIS_SHORTH.equals(method)) {
             double shorth = getShortestInterval(base, 0.5);
             // point mass (e.g. padding, saturation): use wider fractions, scaled to the gaussian equivalent of the shortest half (1.349σ)
@@ -710,6 +718,9 @@ public class HistogramFactory {
     /**
      * @return length of the shortest interval containing at least the fraction {@param fraction} of the values, with the resolution of the histogram bins (at least one bin size)
      */
+    /** with {@link BIN_SIZE_METHOD#MAIN_PEAK}, the main peak is sampled by at least this number of bins per σ */
+    public static final int MAIN_PEAK_MIN_BINS_PER_SIGMA = 4;
+
     public static double getShortestInterval(Histogram histo, double fraction) {
         long[] d = histo.getData();
         long N = histo.count();
