@@ -1146,7 +1146,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                     if (p.value.getFrame() == f) cur.remove(p.value);
                 }
             }
-            assignV2(prev, cur, gap==0 ? null : new ArrayList<>(objectsF.get(prevF)), gap==0 ? null : new ArrayList<>(objectsF.get(f)), graph, dxFWMap::get, dxBWMap::get, dyFWMap::get, dyBWMap::get, dzFWMap != null ? dzFWMap::get : null, dzBWMap != null ? dzBWMap::get : null, linkDistanceTolerance.getIntValue(), o->lmFW.get(o).lm, o->lmBW.get(o).lm, contour, growthRateRange.getValuesAsDouble(), gap>0, verbose);
+            assignV2(prev, cur, gap==0 ? null : new ArrayList<>(objectsF.get(prevF)), gap==0 ? null : new ArrayList<>(objectsF.get(f)), graph, dxFWMap::get, dxBWMap::get, dyFWMap::get, dyBWMap::get, dzFWMap != null ? dzFWMap::get : null, dzBWMap != null ? dzBWMap::get : null, linkDistanceTolerance.getIntValue(), o->lmFW.get(o).lm, o->lmBW.get(o).lm, contour, growthRateRange.getValuesAsDouble(), gap>0, previousAdditionalLinks, verbose);
             prev.forEach(contour::remove); // save memory
         }
         logger.debug("After linking {}: edges: {} (total number of objects: {})", gap==0?"":"(gap=={"+gap+"})", graph.edgeCount(), graph.graphObjectMapper.graphObjects().size());
@@ -1274,9 +1274,13 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
         }
     }
 
-    static void assignV2(Collection<SegmentedObject> prev, Collection<SegmentedObject> next, Collection<SegmentedObject> allPrevs, Collection<SegmentedObject> allNexts, ObjectGraph<SegmentedObject> graph, ToDoubleFunction<SegmentedObject> dxFW, ToDoubleFunction<SegmentedObject> dxBW, ToDoubleFunction<SegmentedObject> dyFW, ToDoubleFunction<SegmentedObject> dyBW, ToDoubleFunction<SegmentedObject> dzFW, ToDoubleFunction<SegmentedObject> dzBW, int linkDistTolerance, Function<SegmentedObject, LINK_MULTIPLICITY> lmFW, Function<SegmentedObject, LINK_MULTIPLICITY> lmBW, Map<SegmentedObject, Set<Voxel>> contour, double[] growthRateRange, boolean gap, boolean verbose) {
+    static void assignV2(Collection<SegmentedObject> prev, Collection<SegmentedObject> next, Collection<SegmentedObject> allPrevs, Collection<SegmentedObject> allNexts, ObjectGraph<SegmentedObject> graph, ToDoubleFunction<SegmentedObject> dxFW, ToDoubleFunction<SegmentedObject> dxBW, ToDoubleFunction<SegmentedObject> dyFW, ToDoubleFunction<SegmentedObject> dyBW, ToDoubleFunction<SegmentedObject> dzFW, ToDoubleFunction<SegmentedObject> dzBW, int linkDistTolerance, Function<SegmentedObject, LINK_MULTIPLICITY> lmFW, Function<SegmentedObject, LINK_MULTIPLICITY> lmBW, Map<SegmentedObject, Set<Voxel>> contour, double[] growthRateRange, boolean gap, Set<UnaryPair<SegmentedObject>> additionalLinks, boolean verbose) {
         if (next==null || next.isEmpty() || prev==null || prev.isEmpty()) return;
         boolean is3D = dzFW != null;
+        // gap correction links an object with no previous (resp. next) link of any kind: object links (getPrevious() == null is not enough: merge links are only set in the previous objects, division links in the next objects), links of the current gap (graph) and additional links (not encoded in objects)
+        // otherwise the object would get a 1 to 1 link in addition to a merge (resp. division): the other previous (resp. next) objects would be linked to the middle of a track
+        Predicate<SegmentedObject> hasPrevious = o -> SegmentedObjectEditor.getPrevious(o).findAny().isPresent() || graph.hasPrevious(o) || (additionalLinks != null && additionalLinks.stream().anyMatch(l -> l.value.equals(o)));
+        Predicate<SegmentedObject> hasNext = o -> SegmentedObjectEditor.getNext(o).findAny().isPresent() || !graph.getAllNexts(o).isEmpty() || (additionalLinks != null && additionalLinks.stream().anyMatch(l -> l.key.equals(o)));
         Offset transFW = next.iterator().next().getParent().getBounds().duplicate().translate(prev.iterator().next().getParent().getBounds().duplicate().reverseOffset());
         Offset transBW = prev.iterator().next().getParent().getBounds().duplicate().translate(next.iterator().next().getParent().getBounds().duplicate().reverseOffset());
         Map<LINK_MULTIPLICITY, List<SegmentedObject>> prevByLM = prev.stream().collect(Collectors.groupingBy(lmFW));
@@ -1348,7 +1352,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                         if (nextSingle!=null) nextSingle.remove(n);
                         // add a link to the closest next's previous that has no prev link
                         SegmentedObject n2 = n.getPreviousAtFrame(p.getFrame()+1, true);
-                        if (n2.getPrevious() == null) {
+                        if (n2.getFrame() > p.getFrame() && !hasPrevious.test(n2)) {
                             //logger.debug("gap correction source=prev={} target: {} linked target: {}", p, n, n2);
                             graph.addEdge(p, n2);
                         }
@@ -1375,7 +1379,7 @@ public class DiSTNet2D implements TrackerSegmenter, TestableProcessingPlugin, Hi
                         allPrevSingle.remove(p);
                         // add a link to the closest prev's next that has no next link
                         SegmentedObject p2 = p.getNextAtFrame(n.getFrame()-1, true);
-                        if (p2.getNext() == null) {
+                        if (p2.getFrame() < n.getFrame() && !hasNext.test(p2)) {
                             //logger.debug("gap correction source=next={} target: {} linked target: {}", n, p, p2);
                             graph.addEdge(p2, n);
                         }

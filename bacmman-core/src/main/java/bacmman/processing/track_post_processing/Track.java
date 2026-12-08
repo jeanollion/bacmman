@@ -23,6 +23,7 @@ public class Track implements Comparable<Track> {
     final List<Track> previous, next; // no hashset because hash of Tracks can change with merge
     final List<SegmentedObject> objects;
     Map<SegmentedObject, List<Region>> splitRegions = new HashMap<>();
+    final Set<SegmentedObject> ignoredLinkObjects = new HashSet<>(); // objects of this track linked by a link that cannot be represented by tracks (see canLink), e.g. an object in the middle of the track linked to the tail of another track: they are neither removed (merge) nor split, so that the link remains valid
     public Track(Collection<SegmentedObject> objects) {
         if (objects instanceof ArrayList) this.objects = (List<SegmentedObject>)(objects);
         else this.objects = new ArrayList<>(objects);
@@ -188,6 +189,7 @@ public class Track implements Comparable<Track> {
         Track dup = new Track(this.objects);
         dup.next.addAll(next);
         dup.previous.addAll(previous);
+        dup.ignoredLinkObjects.addAll(ignoredLinkObjects);
         return dup;
     }
     public void setTrackLinks(TrackLinkEditor editor) {
@@ -306,15 +308,21 @@ public class Track implements Comparable<Track> {
 
     /**
      * Whether the link {@param prev} -> {@param next} can be represented by tracks (otherwise it is ignored with a warning), e.g. links across gaps: next must start after prev ends, the next tracks of prev must start at the same frame and the previous tracks of next must end at the same frame
+     * When the link is ignored, the linked objects {@param prevO} (in prev) and {@param nextO} (in next) are protected: they will not be removed or split by the post-processing, so that the link remains valid.
+     * When they are at the ends of their tracks, these tracks have links outside the population (see {@link #hasLinksOutsidePopulation()}) and cannot be merged or split at all.
      */
-    static boolean canLink(Track prev, Track next) {
+    static boolean canLink(Track prev, Track next, SegmentedObject prevO, SegmentedObject nextO) {
         if (prev.getNext().contains(next)) return true;
         String reason = null;
-        if (next.getFirstFrame() <= prev.getLastFrame()) reason = "next track does not start after the previous track"; // e.g. link (across a gap) to an object in the middle of another track
+        if (!nextO.equals(next.head())) reason = "linked object is not the first object of the next track"; // e.g. link (across a gap) to an object in the middle of another track
+        else if (!prevO.equals(prev.tail())) reason = "linked object is not the last object of the previous track"; // e.g. link (across a gap) from an object in the middle of another track
+        else if (next.getFirstFrame() <= prev.getLastFrame()) reason = "next track does not start after the previous track";
         else if (!prev.getNext().isEmpty() && prev.getNext().get(0).getFirstFrame() != next.getFirstFrame()) reason = "next tracks start at different frames"; // e.g. division with a daughter across a gap
         else if (!next.getPrevious().isEmpty() && next.getPrevious().get(0).getLastFrame() != prev.getLastFrame()) reason = "previous tracks end at different frames"; // e.g. merge across a gap
         if (reason == null) return true;
-        logger.warn("Track link ignored ({}): {} (frames [{}; {}]) -> {} (frames [{}; {}])", reason, prev.head(), prev.getFirstFrame(), prev.getLastFrame(), next.head(), next.getFirstFrame(), next.getLastFrame());
+        prev.ignoredLinkObjects.add(prevO);
+        next.ignoredLinkObjects.add(nextO);
+        logger.warn("Track link ignored ({}): {} -> {} (track {} frames [{}; {}] -> track {} frames [{}; {}])", reason, prevO, nextO, prev.head(), prev.getFirstFrame(), prev.getLastFrame(), next.head(), next.getFirstFrame(), next.getLastFrame());
         return false;
     }
 
@@ -396,7 +404,7 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject next : nexts) {
                 Track nextT = tracks.get(next.getTrackHead());
                 if (nextT != null) {
-                    if (!canLink(t, nextT)) continue;
+                    if (!canLink(t, nextT, t.tail(), next)) continue;
                     t.addNext(nextT);
                     nextT.addPrevious(t);
                 } else logger.debug("Next Track not found: {} -> {} ({})", t, next, next.getTrackHead());
@@ -406,7 +414,7 @@ public class Track implements Comparable<Track> {
             for (SegmentedObject prev : prevs) {
                 Track prevT = tracks.get(prev.getTrackHead());
                 if (prevT != null) {
-                    if (!canLink(prevT, t)) continue;
+                    if (!canLink(prevT, t, prev, t.head())) continue;
                     t.addPrevious(prevT);
                     prevT.addNext(t);
                 } else logger.debug("Prev Track not found: {} -> {} ({})", t, prev, prev.getTrackHead());
@@ -424,7 +432,11 @@ public class Track implements Comparable<Track> {
         }
         Map<SegmentedObject, List<Region>> regions = track.getSplitRegions();
         if (regions.size() != track.objects.size()) throw new IllegalArgumentException("call to SplitTrack but no regions have been set");
-        List<Region> impossible=regions.values().stream().filter(t -> t.size()!=2 || t.get(0)==null || t.get(1)==null).findAny().orElse(null);
+        if (track.ignoredLinkObjects.contains(track.head())) {
+            logger.debug("cannot split track: {} head linked by an ignored link", track);
+            return null;
+        }
+        List<Region> impossible=regions.entrySet().stream().filter(e -> !track.ignoredLinkObjects.contains(e.getKey())).map(Map.Entry::getValue).filter(t -> t.size()!=2 || t.get(0)==null || t.get(1)==null).findAny().orElse(null); // protected objects (see canLink) are not split
         if (impossible!=null) {
             logger.debug("cannot split track: {} (center: {}, number of regions: {})", track, track.head().getRegion().getGeomCenter(false), impossible.size());
             return null;
@@ -441,9 +453,10 @@ public class Track implements Comparable<Track> {
         }
         Track track2 = new Track(new ArrayList<SegmentedObject>(){{add(head2);}});
         //logger.debug("setting regions: {} + {}", regions.get(0).v1.getGeomCenter(false), regions.get(0).v2.getGeomCenter(false));
+        SegmentedObject prev = head1; // last split object of track
         for (int i = 1; i< track.length(); ++i) { // populate track
+            if (track.ignoredLinkObjects.contains(track.objects.get(i))) continue; // object linked by an ignored link (see canLink): not split, track2 has a gap at this frame
             UnaryPair<Region> r = new UnaryPair<>(regions.get(track.objects.get(i)).get(0), regions.get(track.objects.get(i)).get(1));
-            SegmentedObject prev = track.objects.get(i-1);
             boolean matchInOrder = matchOrder(new UnaryPair<>(prev.getRegion(), track2.tail().getRegion()), r);
             //logger.debug("setting regions: {} + {}", match.key.getGeomCenter(false), match.value.getGeomCenter(false));
             SegmentedObject nextO1 = track.objects.get(i);
@@ -453,6 +466,7 @@ public class Track implements Comparable<Track> {
             factory.setRegion(nextO1, matchInOrder ? r.key : r.value);
             factory.setRegion(nextO2, matchInOrder ? r.value : r.key);
             track2.objects.add(nextO2);
+            prev = nextO1;
         }
 
         // set previous track
@@ -488,7 +502,7 @@ public class Track implements Comparable<Track> {
         }
         Map<SegmentedObject, List<Region>> regions = track.getSplitRegions();
         if (regions.size() != track.objects.size()) throw new IllegalArgumentException("call to SplitTrack but no regions have been set");
-        List<Region> impossible=regions.values().stream().filter(t -> t.size()==1).findAny().orElse(null); // if a track had been merged before, it is flagged with an empty object list. If split is impossible splitter returns a list with the same object
+        List<Region> impossible=regions.entrySet().stream().filter(e -> !track.ignoredLinkObjects.contains(e.getKey())).map(Map.Entry::getValue).filter(t -> t.size()==1).findAny().orElse(null); // protected objects (see canLink) are not split. if a track had been merged before, it is flagged with an empty object list. If split is impossible splitter returns a list with the same object
         if (impossible!=null) {
             logger.debug("cannot split track: {} center: {} (objects could not be split: {})", track, track.head().getRegion().getGeomCenter(false), regions.entrySet().stream().filter(e->e.getValue().size()<=1).map(Map.Entry::getKey).collect(Collectors.toList()));
             return false;
@@ -519,8 +533,10 @@ public class Track implements Comparable<Track> {
                 SegmentedObject toSplit = track.objects.get(ii);
                 trackEditor.setTrackHead(toSplit, toSplit, true, false);
                 List<Region> currentRegions = regions.get(toSplit);
-                if (currentRegions.isEmpty()) { // track has been merged, but there has been a gap
-                    currentTracks = new HashSet<Track>(){{add(new Track(toSplit));}};
+                if (currentRegions.isEmpty() || track.ignoredLinkObjects.contains(toSplit)) { // track has been merged, but there has been a gap, or object linked by an ignored link (see canLink) that must remain valid: not split
+                    Track t = new Track(toSplit);
+                    if (track.ignoredLinkObjects.contains(toSplit)) t.ignoredLinkObjects.add(toSplit);
+                    currentTracks = new HashSet<Track>(){{add(t);}};
                     gap = true;
                 } else {
                     List<SegmentedObject> splitSO = regionToSO(currentRegions, toSplit, factory);
@@ -642,6 +658,14 @@ public class Track implements Comparable<Track> {
             logger.debug("cannot merge tracks: {} + {} : linked to objects outside the population", track1, track2);
             return null;
         }
+        // objects of track2 at frames where track1 has an object are removed: protected objects (see canLink) must be kept
+        if (!track2.ignoredLinkObjects.isEmpty() && track2.objects.stream().anyMatch(o -> track2.ignoredLinkObjects.contains(o) && track1.getObject(o.getFrame()) != null)) {
+            if (track1.objects.stream().anyMatch(o -> track1.ignoredLinkObjects.contains(o) && track2.getObject(o.getFrame()) != null)) {
+                logger.debug("cannot merge tracks: {} + {} : both tracks have objects linked by an ignored link at the same frames", track1, track2);
+                return null;
+            }
+            return mergeTracks(track2, track1, factory, editor, removeTrack, addTrack); // objects of track1 are removed instead
+        }
         if (track1.getFirstFrame()>track2.getLastFrame() || track2.getFirstFrame()>track1.getLastFrame()) {
             logger.debug("cannot merge tracks: incompatible first/last frames {} + {}", track1, track2);
             return null;
@@ -715,6 +739,8 @@ public class Track implements Comparable<Track> {
         });
         track2.getNext().clear();
         track2.getPrevious().clear();
+        track1.ignoredLinkObjects.addAll(track2.ignoredLinkObjects);
+        track1.ignoredLinkObjects.retainAll(track1.objects);
         setObjectLinks(track1, editor);
         return track1;
     }
@@ -746,6 +772,12 @@ public class Track implements Comparable<Track> {
         List<Track> otherTracks = tracks.subList(1, tracks.size());
         if (!Utils.objectsAllHaveSameProperty(tracks, Track::getFirstFrame) || !Utils.objectsAllHaveSameProperty(tracks, Track::getLastFrame)) {
             logger.debug("cannot merge several tracks whose first/last frames differ: {}", tracks);
+            return null;
+        }
+        // at each frame the object of the first track that has one is kept, the others are removed: protected objects (see canLink) must be kept
+        Set<SegmentedObject> keptObjects = IntStream.rangeClosed(track1.getFirstFrame(), track1.getLastFrame()).mapToObj(f -> tracks.stream().map(t -> t.getObject(f)).filter(Objects::nonNull).findFirst().orElse(null)).filter(Objects::nonNull).collect(Collectors.toSet());
+        if (tracks.stream().flatMap(t -> t.ignoredLinkObjects.stream()).anyMatch(o -> !keptObjects.contains(o))) {
+            logger.debug("cannot merge tracks: {} : objects linked by an ignored link would be removed", tracks);
             return null;
         }
         // merge regions
@@ -787,6 +819,7 @@ public class Track implements Comparable<Track> {
                 p.addNext(track1);
                 track1.addPrevious(p);
             });
+            track1.ignoredLinkObjects.addAll(t.ignoredLinkObjects);
         }
 
         setObjectLinks(track1, editor);
@@ -822,6 +855,7 @@ public class Track implements Comparable<Track> {
             track1.addNext(n);
         });
         track1.splitRegions.putAll(track2.splitRegions);
+        track1.ignoredLinkObjects.addAll(track2.ignoredLinkObjects);
         return track1;
     }
 

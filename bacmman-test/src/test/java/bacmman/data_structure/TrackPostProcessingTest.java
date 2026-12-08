@@ -51,9 +51,15 @@ public class TrackPostProcessingTest {
      * creates a 4x4 square object at frame f and position x
      */
     SegmentedObject object(int f, int x) {
+        return object(f, x, 4);
+    }
+    /**
+     * creates a w x 4 object at frame f and position x
+     */
+    SegmentedObject object(int f, int x, int w) {
         SegmentedObject root = roots.get(f);
         int idx = root.getDirectChildren(0).size();
-        SegmentedObject o = new SegmentedObject(f, 0, idx, new Region(new BlankMask(4, 4, 1, x, 8, 0, 1, 1), idx + 1, true).setIsAbsoluteLandmark(true), root);
+        SegmentedObject o = new SegmentedObject(f, 0, idx, new Region(new BlankMask(w, 4, 1, x, 8, 0, 1, 1), idx + 1, true).setIsAbsoluteLandmark(true), root);
         root.getDirectChildren(0).add(o);
         o.setTrackHead(o, false, false, null);
         return o;
@@ -177,32 +183,94 @@ public class TrackPostProcessingTest {
     }
 
     /**
-     * Links to an object in the middle of another track, as set by DiSTNet2D gap closing (ObjectGraph.setTrackLinks with resetExistingLinks = false: one-way link, track heads unchanged):
-     * merge across a gap a1 -> b3 (b3 has b2 as previous), and division across a gap b2 <- c4 (b2 has b3 as next).
-     * These links cannot be represented by tracks: they are ignored (the population must be built) and the linked tracks a and c, that have links outside the population, are not modified.
+     * Links to an object in the middle of another track, as set by DiSTNet2D gap closing before the fix of the gap correction (DiSTNet2D.assignV2: one-to-one link to an object that was a merge target / division source):
+     * merge a1 -> b3 (b3 has b2 as previous), and division b2 <- c4 (b2 has b3 as next).
+     * These links cannot be represented by tracks: they are ignored (the population must be built). a and c (linked at their ends) are not modified;
+     * b can be modified, but the linked objects b2 and b3 are kept: b merged with d (a track in contact) keeps the objects of b.
      */
     @Test
     public void linksToTheMiddleOfATrack() {
-        SegmentedObject[] b = new SegmentedObject[6];
+        SegmentedObject[] b = new SegmentedObject[6], d = new SegmentedObject[6];
         for (int f = 0; f < b.length; ++f) {
             b[f] = object(f, 10);
-            if (f > 0) link(b[f - 1], b[f]);
+            d[f] = object(f, 14);
+            if (f > 0) {
+                link(b[f - 1], b[f]);
+                link(d[f - 1], d[f]);
+            }
         }
         SegmentedObject a0 = object(0, 30), a1 = object(1, 30);
         link(a0, a1);
-        editor.setTrackLinks(a1, b[3], false, true, false, false); // merge across a gap
+        editor.setTrackLinks(a1, b[3], false, true, false, false); // merge into the middle of b
         SegmentedObject c4 = object(4, 50), c5 = object(5, 50);
         link(c4, c5);
-        editor.setTrackLinks(b[2], c4, true, false, false, false); // division across a gap
+        editor.setTrackLinks(b[2], c4, true, false, false, false); // division from the middle of b
         TrackTreePopulation pop = new TrackTreePopulation(roots, 0, Collections.emptyList(), false); // must not throw
-        Track aT = pop.getTrackTree(a0).get(a0), bT = pop.getTrackTree(b[0]).get(b[0]), cT = pop.getTrackTree(c4).get(c4);
+        Track aT = pop.getTrackTree(a0).get(a0), bT = pop.getTrackTree(b[0]).get(b[0]), cT = pop.getTrackTree(c4).get(c4), dT = pop.getTrackTree(d[0]).get(d[0]);
         assertTrue("link a -> b ignored", aT.getNext().isEmpty() && bT.getPrevious().isEmpty());
         assertTrue("link b -> c ignored", cT.getPrevious().isEmpty() && bT.getNext().isEmpty());
         assertTrue("a has links outside the population", aT.hasLinksOutsidePopulation());
         assertTrue("c has links outside the population", cT.hasLinksOutsidePopulation());
+        assertFalse("b can be modified", bT.hasLinksOutsidePopulation());
         assertNull("a and c cannot be merged", Track.mergeTracks(aT, cT, factory, editor, x -> {}, x -> {}));
+        Track merged = Track.mergeTracks(dT, bT, factory, editor, x -> {}, x -> {}); // objects of the second track would be removed: merged the other way
+        assertNotNull("b and d merged", merged);
+        assertEquals("objects of b kept", Arrays.asList(b), merged.getObjects());
+        assertTrue("objects of d removed", Collections.disjoint(liveObjects(), Arrays.asList(d)));
+        assertNoLinkToRemovedObject();
         assertEquals("link a -> b kept", b[3], a1.getNext());
         assertEquals("link b -> c kept", b[2], c4.getPrevious());
+        Track.getTracks(roots, 0, false); // must not throw
+    }
+
+    /**
+     * splitInTwo of a track that contains an object linked by an ignored link (a0 -> b2, b2 in the middle of b): the object is not split (the second track has a gap at its frame) and the link remains valid
+     */
+    @Test
+    public void splitInTwoKeepsObjectOfIgnoredLink() {
+        SegmentedObject[] b = new SegmentedObject[4];
+        for (int f = 0; f < b.length; ++f) {
+            b[f] = object(f, 10, 8);
+            if (f > 0) link(b[f - 1], b[f]);
+        }
+        SegmentedObject a0 = object(0, 40);
+        editor.setTrackLinks(a0, b[2], false, true, false, false);
+        Region b2Region = b[2].getRegion();
+        TrackTreePopulation pop = new TrackTreePopulation(roots, 0, Collections.emptyList(), false);
+        Track bT = pop.getTrackTree(b[0]).get(b[0]);
+        bT.setSplitRegions(TrackPostProcessingTest::splitInHalves);
+        Track t2 = Track.splitInTwo(bT, closestAssigner(3), factory, editor);
+        assertNotNull("split performed", t2);
+        assertEquals("second track has a gap at the frame of the linked object", Arrays.asList(0, 1, 3), t2.getObjects().stream().map(SegmentedObject::getFrame).collect(Collectors.toList()));
+        assertSame("linked object not split", b2Region, b[2].getRegion());
+        assertEquals("one object at frame 2", 1, roots.get(2).getChildren(0).count());
+        assertEquals("link a -> b kept", b[2], a0.getNext());
+        assertNoLinkToRemovedObject();
+        Track.getTracks(roots, 0, false); // must not throw
+    }
+
+    /**
+     * a merge event p1 + p2 -> m solved by splitting m, that contains an object linked by an ignored link (x0 -> m2, m2 in the middle of m): m2 is not split and the link remains valid
+     */
+    @Test
+    public void splitKeepsObjectOfIgnoredLink() {
+        SegmentedObject p1 = object(0, 5), p2 = object(0, 13);
+        SegmentedObject m1 = object(1, 6, 10), m2 = object(2, 6, 10), m3 = object(3, 6, 10);
+        merge(m1, p1, p2);
+        link(m1, m2);
+        link(m2, m3);
+        SegmentedObject x0 = object(0, 60);
+        editor.setTrackLinks(x0, m2, false, true, false, false);
+        Region m2Region = m2.getRegion();
+        TrackTreePopulation pop = new TrackTreePopulation(roots, 0, Collections.emptyList(), false);
+        pop.solveMergeEvents((a, b) -> true, t -> false, null, false, TrackPostProcessingTest::splitInHalves, closestAssigner(3), factory, editor);
+        assertEquals("2 objects at frame 1", 2, roots.get(1).getChildren(0).count());
+        assertEquals("linked object not split", 1, roots.get(2).getChildren(0).count());
+        assertSame("linked object not split", m2Region, m2.getRegion());
+        assertEquals("2 objects at frame 3", 2, roots.get(3).getChildren(0).count());
+        assertEquals("link x -> m2 kept", m2, x0.getNext());
+        assertNoLinkToRemovedObject();
+        Track.getTracks(roots, 0, false); // must not throw
     }
 
     /**
