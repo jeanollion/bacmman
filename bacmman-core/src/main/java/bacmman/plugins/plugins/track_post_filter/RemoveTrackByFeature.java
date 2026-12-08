@@ -57,7 +57,7 @@ import java.util.stream.IntStream;
  *
  * @author Jean Ollion
  */
-public class RemoveTrackByFeature implements TrackPostFilter, Hint, TestableProcessingPlugin {
+public class RemoveTrackByFeature implements TrackPostFilter, Hint, TestableProcessingPlugin, bacmman.plugins.Optimizable {
     final static Logger logger = LoggerFactory.getLogger(RemoveTrackByFeature.class);
 
     public enum STAT {Mean, Median, Quantile}
@@ -226,6 +226,14 @@ public class RemoveTrackByFeature implements TrackPostFilter, Hint, TestableProc
         }
         BiPredicate<SegmentedObject, SegmentedObject> mergePredicate = getPredicate(mergePolicy.getSelectedEnum());
         if (!objectsToRemove.isEmpty()) SegmentedObjectEditor.deleteObjects(null, objectsToRemove, mergePredicate, factory, editor, true); // only delete
+    }
+
+    /**
+     * The constant threshold can be tuned: from a quarter to four times its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.aroundValue(threshold, 4, -1, 1));
     }
 
     @Override

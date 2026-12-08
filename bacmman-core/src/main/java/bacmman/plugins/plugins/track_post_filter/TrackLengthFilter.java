@@ -43,7 +43,7 @@ import static bacmman.plugins.plugins.track_post_filter.PostFilter.getPredicate;
  *
  * @author Jean Ollion
  */
-public class TrackLengthFilter implements TrackPostFilter, Hint {
+public class TrackLengthFilter implements TrackPostFilter, Hint, bacmman.plugins.Optimizable {
     
     BoundedNumberParameter minSize = new BoundedNumberParameter("Minimum Length", 0, 0, 0, null).setEmphasized(true).setHint("Minimal track length (number of frames). The tracks whose length is smaller than this value will be removed");
     BoundedNumberParameter maxSize = new BoundedNumberParameter("Maximum Length", 0, 0, 0, null).setEmphasized(true).setHint("Maximal track length (number of frames). The tracks whose length is larger than this value will be removed. If this parameter is set to 0 no maximal length will be used.");
@@ -115,6 +115,14 @@ public class TrackLengthFilter implements TrackPostFilter, Hint {
     @Override
     public ProcessingPipeline.PARENT_TRACK_MODE parentTrackMode() {
         return ProcessingPipeline.PARENT_TRACK_MODE.MULTIPLE_INTERVALS;
+    }
+
+    /**
+     * The minimal length can be tuned: from 0 to three times its current value (at least 10 frames); the maximal length is not tuned (0 means no maximum)
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(minSize).range(0, Math.max(10, 3 * minSize.getDoubleValue())).log(false));
     }
 
     @Override

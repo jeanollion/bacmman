@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
-public class RemoveCloseObjects implements PostFilter, Hint {
+public class RemoveCloseObjects implements PostFilter, Hint, bacmman.plugins.Optimizable {
     BoundedNumberParameter minDist = new BoundedNumberParameter("Minimal distance", 3, 1, 0, null).setEmphasized(true).setHint("When two objects are closer than this distance (in pixels), only one of the two objects is kept.");
     BooleanParameter removeBoth = new BooleanParameter("Remove Both", false).setHint("Both objects are removed when they are too close");
 
@@ -56,6 +56,14 @@ public class RemoveCloseObjects implements PostFilter, Hint {
         }
         childPopulation.relabel(false);
         return childPopulation;
+    }
+
+    /**
+     * The minimal distance can be tuned: from 0 to three times its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(minDist).range(0, Math.max(1, 3 * minDist.getDoubleValue())).log(false));
     }
 
     @Override

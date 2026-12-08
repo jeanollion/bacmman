@@ -369,7 +369,9 @@ public class ParameterTuningPanel {
         JPanel reviewPanel = new JPanel(new GridLayout(0, 1));
         reviewPanel.add(reviewRow);
         reviewPanel.add(reviewStatusRow);
-        CollapsiblePanel reviewFold = new CollapsiblePanel("Review annotations", reviewPanel, true);
+        JPanel reviewContent = new JPanel(new BorderLayout());
+        reviewContent.add(reviewPanel, BorderLayout.NORTH);
+        CollapsiblePanel reviewFold = new CollapsiblePanel("Review annotations", wrap(scrollable(reviewContent, reviewRow.getPreferredSize().width)), true); // minimal width: scrolled horizontally below it
         reviewFold.setCollapsed(true);
         copyTimer.setRepeats(false);
         restartTimer.setRepeats(false);
@@ -386,7 +388,7 @@ public class ParameterTuningPanel {
         runPanel.add(plotScroll, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
         lib.add(scrollable(libraryContainer, 900), BorderLayout.CENTER); // minimal width: scrolled horizontally below it
-        CollapsiblePanel runFold = new CollapsiblePanel("Run", runPanel, true);
+        CollapsiblePanel runFold = new CollapsiblePanel("Run", wrap(scrollable(runPanel, controls.getPreferredSize().width)), true); // minimal width: scrolled horizontally below it
         CollapsiblePanel libFold = new CollapsiblePanel("Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)", lib, true);
         libFold.setCollapsed(true);
         right.add(scrollable(stack(new JComponent[]{runFold, reviewFold, libFold}, new double[]{1, 0, 1})), BorderLayout.CENTER);
@@ -411,6 +413,19 @@ public class ParameterTuningPanel {
     static JPanel stack(JComponent[] panels, double[] weights) {
         JPanel p = new JPanel(new GridBagLayout());
         JPanel filler = new JPanel();
+        double[] current = new double[panels.length];
+        JPanel[] cells = new JPanel[panels.length];
+        for (int i = 0; i < panels.length; ++i) {
+            int idx = i;
+            cells[i] = new JPanel(new BorderLayout()) {
+                @Override
+                public Dimension getMinimumSize() { // a panel of weight 0 keeps its preferred height: the grid bag layout uses minimum sizes when the stack is narrower than its preferred width
+                    Dimension d = super.getMinimumSize();
+                    return current[idx] > 0 ? d : new Dimension(d.width, Math.max(d.height, panels[idx].getPreferredSize().height));
+                }
+            };
+            cells[i].add(panels[i], BorderLayout.CENTER);
+        }
         Runnable layout = () -> {
             p.removeAll();
             GridBagConstraints g = new GridBagConstraints();
@@ -424,8 +439,9 @@ public class ParameterTuningPanel {
                 total += w;
                 g.gridy = i;
                 g.weighty = w;
-                panels[i].setPreferredSize(w > 0 ? new Dimension(100, (int) Math.round(100 * w)) : null);
-                p.add(panels[i], g);
+                current[i] = w;
+                cells[i].setPreferredSize(w > 0 ? new Dimension(100, (int) Math.round(100 * w)) : null);
+                p.add(cells[i], g);
             }
             if (total == 0) {
                 g.gridy = panels.length;
@@ -464,7 +480,25 @@ public class ParameterTuningPanel {
                 return getParent() instanceof JViewport && getParent().getHeight() >= content.getMinimumSize().height;
             }
         }
-        JScrollPane sp = new JScrollPane(new Tracking(), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        JScrollPane sp = new JScrollPane(new Tracking(), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED) {
+            @Override
+            public Dimension getPreferredSize() { // narrower than the minimal width: room for the horizontal scroll bar (otherwise it hides the content of a panel that keeps its preferred height)
+                Dimension d = super.getPreferredSize();
+                int w = getViewport().getWidth();
+                if (w > 0 && w < minWidth) d.height = Math.max(d.height, getViewport().getView().getPreferredSize().height + getHorizontalScrollBar().getPreferredSize().height);
+                return d;
+            }
+        };
+        sp.getHorizontalScrollBar().addComponentListener(new java.awt.event.ComponentAdapter() { // the preferred height depends on the horizontal scroll bar: layout again when it appears / disappears
+            @Override
+            public void componentShown(java.awt.event.ComponentEvent e) {
+                sp.revalidate();
+            }
+            @Override
+            public void componentHidden(java.awt.event.ComponentEvent e) {
+                sp.revalidate();
+            }
+        });
         sp.setBorder(BorderFactory.createEmptyBorder());
         return sp;
     }
@@ -492,6 +526,13 @@ public class ParameterTuningPanel {
         JScrollPane sp = new JScrollPane(new Tracking(), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
         sp.setBorder(BorderFactory.createEmptyBorder());
         return sp;
+    }
+
+    /** @return panel containing {@param c} (e.g. a scroll pane in a {@link CollapsiblePanel}) */
+    static JPanel wrap(JComponent c) {
+        JPanel p = new JPanel(new BorderLayout());
+        p.add(c, BorderLayout.CENTER);
+        return p;
     }
 
     static JComponent titled(JComponent c, String title) {
@@ -944,7 +985,10 @@ public class ParameterTuningPanel {
     static String pluginLabel(ProcessingChain pc, List<String> pluginPath) {
         Parameter p = pluginPath.isEmpty() ? pc : new ParameterSpec(pluginPath).get(pc);
         String plugin = p instanceof PluginParameter && ((PluginParameter<?>) p).isOnePluginSet() ? ((PluginParameter<?>) p).getPluginName() : "";
-        return (pluginPath.isEmpty() ? "" : pluginPath.get(pluginPath.size() - 1) + ": ") + plugin;
+        if (pluginPath.isEmpty()) return plugin;
+        String name = pluginPath.get(pluginPath.size() - 1);
+        if (name.startsWith("#") && pluginPath.size() > 1) name = pluginPath.get(pluginPath.size() - 2) + " " + name; // element of a list (e.g. post-filters): "Post-Filters #0"
+        return name + ": " + plugin;
     }
 
     class ParameterTableModel extends AbstractTableModel {
@@ -1479,7 +1523,7 @@ public class ParameterTuningPanel {
                     if (running()) status.setText((statusBase == null ? "" : statusBase + "  —  ") + d);
                 }))
                 .setProgressListener(p -> SwingUtilities.invokeLater(() -> {
-                    plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, p.values);
+                    plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, describeValues(p));
                     statusBase = p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore);
                     status.setText(statusBase);
                     onProgress(p);
@@ -1706,7 +1750,7 @@ public class ParameterTuningPanel {
         OptimizationRun r = remote.get(runs.getSelectedIndex());
         plot.clear();
         remoteRun = SshOptimizationExecutor.attach(r, lib, p -> SwingUtilities.invokeLater(() -> {
-            plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, p.values);
+            plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, describeValues(p));
             status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
         }), s -> SwingUtilities.invokeLater(() -> log(s)), 3);
         if (remoteRun == null) {
@@ -2045,6 +2089,39 @@ public class ParameterTuningPanel {
         refreshParameters();
         log("HITL: best configuration of the " + p.stage + " stage (score " + format(p.bestScore) + ") copied to the processing chain" + (unresolved.isEmpty() ? "" : "; not set: " + unresolved));
         if (nextFramesProcessing != null && nextFramesProcessing.isRunning() || nextFramesProcessing != null && nextFramesProcessing.isFinished()) nextFramesProcessing.configurationChanged();
+    }
+
+    /**
+     * Hover text of the score plot: values of the optimized parameters of an evaluation, grouped by plugin (segmenter, tracker, filter…), each named by its path within the plugin (e.g. "Intensity Threshold › Value"), so that parameters with the same name are distinguished
+     */
+    String describeValues(ProcessingOptimizer.Progress p) {
+        Map<List<String>, Object> values = p.pathValues != null ? p.pathValues : valuesByPath(p.values);
+        if (values.isEmpty() || p.pathValues == null && values.size() < p.values.size()) return ScorePlot.describe(p.values); // remote run: names only
+        ProcessingChain pc = runObjectClass >= 0 ? chainOf(runObjectClass) : chain();
+        Map<String, List<String>> groups = new LinkedHashMap<>();
+        values.forEach((path, v) -> {
+            List<String> pp = pc == null ? Collections.emptyList() : groupPath(pc, path);
+            String label = pp.isEmpty() ? "" : pluginLabel(pc, pp);
+            groups.computeIfAbsent(label, l -> new ArrayList<>()).add("<li>" + String.join(" › ", path.subList(pp.size(), path.size())) + " = " + ScorePlot.formatValue(v) + "</li>");
+        });
+        return groups.entrySet().stream().map(e -> (e.getKey().isEmpty() ? "" : "<br><b>" + e.getKey() + "</b>") + "<ul>" + String.join("", e.getValue()) + "</ul>").collect(Collectors.joining());
+    }
+
+    /** @return path of the plugin under which {@param path} is shown in the hover of the score plot: the outermost plugin that is not the processing pipeline (segmenter, tracker, filter…); sub-plugins (e.g. thresholders) are part of the parameter name */
+    static List<String> groupPath(ProcessingChain pc, List<String> path) {
+        List<String> last = Collections.emptyList();
+        for (int i = 1; i < path.size(); ++i) {
+            Parameter p;
+            try {
+                p = new ParameterSpec(path.subList(0, i)).get(pc);
+            } catch (RuntimeException e) {
+                break;
+            }
+            if (!(p instanceof PluginParameter) || !((PluginParameter<?>) p).isOnePluginSet()) continue;
+            last = new ArrayList<>(path.subList(0, i));
+            if (!bacmman.plugins.ProcessingPipeline.class.isAssignableFrom(((PluginParameter<?>) p).getPluginType())) return last;
+        }
+        return last;
     }
 
     /** values by name (e.g. progress of a remote run) → values by path of the optimized parameters of the table */
@@ -2439,16 +2516,20 @@ public class ParameterTuningPanel {
 
         static String describe(Map<String, Object> values) {
             if (values == null || values.isEmpty()) return "";
-            return "<ul>" + values.entrySet().stream().map(e -> "<li>" + e.getKey() + " = " + (e.getValue() instanceof Number ? String.format("%.4g", ((Number) e.getValue()).doubleValue()) : String.valueOf(e.getValue())) + "</li>").collect(Collectors.joining()) + "</ul>";
+            return "<ul>" + values.entrySet().stream().map(e -> "<li>" + e.getKey() + " = " + formatValue(e.getValue()) + "</li>").collect(Collectors.joining()) + "</ul>";
+        }
+
+        static String formatValue(Object v) {
+            return v instanceof Number ? String.format("%.4g", ((Number) v).doubleValue()) : String.valueOf(v);
         }
 
         void add(int evaluation, double score, double bestScore, String stage) {
             add(evaluation, score, bestScore, stage, null);
         }
 
-        /** @param values values of the optimized parameters of the evaluation (shown on hover) */
-        void add(int evaluation, double score, double bestScore, String stage, Map<String, Object> values) {
-            String v = describe(values);
+        /** @param values description (HTML) of the values of the optimized parameters of the evaluation (shown on hover), see {@link #describeValues} */
+        void add(int evaluation, double score, double bestScore, String stage, String values) {
+            String v = values == null ? "" : values;
             if (Double.isFinite(score)) {
                 scores.add(evaluation, score);
                 texts.computeIfAbsent(scores.getKey(), k -> new HashMap<>()).put(evaluation, "<b>" + stage + ", evaluation " + evaluation + "</b>: score " + String.format("%.5g", score) + v);

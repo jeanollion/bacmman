@@ -35,7 +35,7 @@ import java.util.function.BiFunction;
  *
  * @author Jean Ollion
  */
-public class FeatureFilter implements PostFilterFeature, Hint {
+public class FeatureFilter implements PostFilterFeature, Hint, bacmman.plugins.Optimizable {
     PluginParameter<ObjectFeature> feature = new PluginParameter<>("Feature", ObjectFeature.class, false).setEmphasized(true).setHint("Choose here a feature computed for each segmented object");
     NumberParameter threshold = new NumberParameter<>("Threshold", 4, 0).setEmphasized(true);
     BooleanParameter keepOverThreshold = new BooleanParameter("Keep over threshold", true).setEmphasized(true).setHint("<ul><li>If set to <em>true</em>, only segmented object that have a value of the feature (as defined in the <em>Feature</em> parameter) larger than the threshold will be kept</li><li>If set to <em>false</em>, only segmented object that have a value of the feature smaller than the threshold will be kept</li></ul>");
@@ -70,6 +70,14 @@ public class FeatureFilter implements PostFilterFeature, Hint {
         }
         childPopulation=childPopulation.filter(new RegionPopulation.Feature(f, threshold.getValue().doubleValue(), keepOverThreshold.getSelected(), strict.getSelected()));
         return childPopulation;
+    }
+
+    /**
+     * The threshold can be tuned: from a quarter to four times its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.aroundValue(threshold, 4, -1, 1));
     }
 
     @Override

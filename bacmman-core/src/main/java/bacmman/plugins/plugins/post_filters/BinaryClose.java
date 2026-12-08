@@ -35,7 +35,7 @@ import bacmman.plugins.PostFilter;
  *
  * @author Jean Ollion
  */
-public class BinaryClose implements PostFilter, MultiThreaded, Hint {
+public class BinaryClose implements PostFilter, MultiThreaded, Hint, bacmman.plugins.Optimizable {
     enum USE_EDT {AUTO(64), FALSE(Integer.MAX_VALUE), TRUE(0);
         private final int sizeLimit;
 
@@ -78,6 +78,15 @@ public class BinaryClose implements PostFilter, MultiThreaded, Hint {
         }
         childPopulation.relabel(true);
         return childPopulation;
+    }
+
+    /**
+     * The radius (XY) can be tuned: from half to twice its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        double r = scale.getScaleXY();
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(scale.getScaleXYParameter()).range(r > 0 ? r / 2 : 0.5, r > 0 ? r * 2 : 3).log(false));
     }
 
     @Override

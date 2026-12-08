@@ -44,7 +44,7 @@ import java.util.stream.Collectors;
  *
  * @author Jean Ollion
  */
-public class BinaryDilate implements PostFilter, MultiThreaded, Hint {
+public class BinaryDilate implements PostFilter, MultiThreaded, Hint, bacmman.plugins.Optimizable {
     ScaleXYZParameter scale = new ScaleXYZParameter("Radius", 5, 1, false).setEmphasized(true);
     EnumChoiceParameter<BinaryClose.USE_EDT> useEDT = new EnumChoiceParameter<>("Use EDT", BinaryClose.USE_EDT.values(), BinaryClose.USE_EDT.AUTO).setHint("Perform filter using Euclidean Distance Transform or loop on neighborhood");
 
@@ -127,6 +127,15 @@ public class BinaryDilate implements PostFilter, MultiThreaded, Hint {
         childPopulation = childPopulation.hasImage() ? new RegionPopulation(childPopulation.getRegions(), childPopulation.getImageProperties()) : childPopulation; // remove label image
         childPopulation.relabel();
         return childPopulation;
+    }
+
+    /**
+     * The radius (XY) can be tuned: from half to twice its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        double r = scale.getScaleXY();
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(scale.getScaleXYParameter()).range(r > 0 ? r / 2 : 0.5, r > 0 ? r * 2 : 3).log(false));
     }
 
     @Override

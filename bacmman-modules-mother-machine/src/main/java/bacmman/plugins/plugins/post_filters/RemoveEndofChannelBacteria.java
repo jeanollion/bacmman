@@ -32,7 +32,7 @@ import bacmman.plugins.Hint;
  *
  * @author Jean Ollion
  */
-public class RemoveEndofChannelBacteria implements PostFilter, Hint {
+public class RemoveEndofChannelBacteria implements PostFilter, Hint, bacmman.plugins.Optimizable {
     BoundedNumberParameter contactProportion = new BoundedNumberParameter("Contact Proportion", 3, 0.25, 0, 1).setHint("contact = number of pixels in contact with open end of channel / width of cell. If contact > this value, cell will be erased. If value = 0 -> this condition won't be tested");
     BoundedNumberParameter sizeLimit = new BoundedNumberParameter("Minimum Size", 0, 300, 0, null).setHint("If cell is in contact with open end of channel and size (in pixels) is inferior to this value, it will be erased even if the proportion of contact is lower than the threshold. O = no size limit");
     BooleanParameter doNotRemoveIfOnlyOne = new BooleanParameter("Do not remove if only one object", true).setHint("If only one object is present in microchannel, it won't be removed even if it is in contact with microchanel opened-end");
@@ -87,6 +87,14 @@ public class RemoveEndofChannelBacteria implements PostFilter, Hint {
     }
     private static SegmentedObject getSO(SegmentedObject parent, int childStructureIdx, Region ob ) {
         return parent.getChildren(childStructureIdx).filter(o->o.getRegion()==ob).findAny().orElse(null);
+    }
+
+    /**
+     * The contact proportions can be tuned within [0, 1], the minimal size from 0 to three times its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Arrays.asList(bacmman.processing.optimization.OptimizationHint.of(contactProportion), bacmman.processing.optimization.OptimizationHint.of(contactSidesProportion), bacmman.processing.optimization.OptimizationHint.of(sizeLimit).range(0, Math.max(100, 3 * sizeLimit.getDoubleValue())).log(false));
     }
 
     @Override public Parameter[] getParameters() {

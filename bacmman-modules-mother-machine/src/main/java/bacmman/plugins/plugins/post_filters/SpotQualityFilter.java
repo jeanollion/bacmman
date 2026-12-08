@@ -37,7 +37,7 @@ import java.util.stream.Stream;
 /**
  * Computes the quality of spots with the same rules as {@link bacmman.plugins.plugins.trackers.NestedSpotTracker} (see {@link SpotQuality}), optionally stores it, and removes spots of low quality
  */
-public class SpotQualityFilter implements PostFilter, Hint {
+public class SpotQualityFilter implements PostFilter, Hint, bacmman.plugins.Optimizable {
     final SpotQuality spotQuality = new SpotQuality();
     NumberParameter minQuality = new NumberParameter<>("Min. Quality", 3, 0).setEmphasized(true)
             .setHint("Spots with a quality below this value are removed. Lower it to keep fainter spots, raise it to remove more false detections.<br />The quality depends on the <em>Quality Formula</em> and on the <em>Intensity normalization</em>");
@@ -129,6 +129,14 @@ public class SpotQualityFilter implements PostFilter, Hint {
     }
 
     final Parameter[] parameters = Stream.concat(Stream.concat(Stream.of(minQuality, storeQuality), Arrays.stream(spotQuality.getQualityParameters())), Stream.of(normalizationClass)).toArray(Parameter[]::new);
+
+    /**
+     * The minimal quality can be tuned: from a quarter to four times its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.aroundValue(minQuality, 4, 0, 1));
+    }
 
     @Override
     public Parameter[] getParameters() {

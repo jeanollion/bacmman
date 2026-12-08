@@ -121,6 +121,22 @@ public class ProcessingSteps {
      */
     public static void track(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack) {
         if (parentTrack.isEmpty()) return;
+        trackStep(pipeline, objectClassIdx, parentTrack);
+        trackPostFilters(pipeline, objectClassIdx, parentTrack);
+    }
+
+    /**
+     * Track post-filters of the pipeline, applied after tracking as in the processing of the dataset (e.g. removal of short tracks), so that their effect is part of the evaluation and their parameters can be optimized
+     */
+    static void trackPostFilters(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack) {
+        if (!(pipeline instanceof ProcessingPipelineWithTracking)) return;
+        bacmman.configuration.parameters.TrackPostFilterSequence tpf = ((ProcessingPipelineWithTracking<?, ?>) pipeline).getTrackPostFilters();
+        if (tpf == null || tpf.getActivatedChildCount() == 0) return;
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: track post-filters");
+        tpf.filter(objectClassIdx, parentTrack, new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));
+    }
+
+    static void trackStep(ProcessingPipeline pipeline, int objectClassIdx, List<SegmentedObject> parentTrack) {
         TrackerSegmenterSteps steps = getSteps(pipeline);
         if (steps != null) {
             steps.trackSegmented(objectClassIdx, parentTrack, new SegmentedObjectFactory(objectClassIdx), new TrackLinkEditor(objectClassIdx));

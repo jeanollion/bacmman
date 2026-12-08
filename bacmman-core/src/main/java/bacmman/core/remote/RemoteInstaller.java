@@ -484,8 +484,39 @@ public class RemoteInstaller {
             if (s == null) d.missing.add(j);
             else if (s != size(j)) d.changed.add(j);
         }
-        d.classDirectories = !required.directories.isEmpty();
+        int i = 0;
+        for (Path dir : required.directories) { // class directories of a development build: copied again only if their content changed since the last installation
+            Long f = inst.get(directoryKey(i++, dir));
+            if (f == null || f != fingerprint(dir)) d.classDirectories = true;
+        }
         return d;
+    }
+
+    /** prefix of the manifest entries of the class directories (the others are jars) */
+    static final String DIRECTORY_ENTRY = "classes ";
+
+    /** @return manifest entry of class directory {@param dir} installed at index {@param idx} (see {@link #CLASSES_DIR}) */
+    static String directoryKey(int idx, Path dir) {
+        return DIRECTORY_ENTRY + idx + " " + dir.toAbsolutePath().normalize();
+    }
+
+    /**
+     * @return fingerprint of the content of a class directory: relative path, size and modification time of its files (changes when a class is compiled again, added or removed)
+     */
+    static long fingerprint(Path dir) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        try (Stream<Path> s = Files.walk(dir)) {
+            s.filter(Files::isRegularFile).map(f -> {
+                try {
+                    return dir.relativize(f) + "|" + Files.size(f) + "|" + Files.getLastModifiedTime(f).toMillis();
+                } catch (IOException e) {
+                    return dir.relativize(f).toString();
+                }
+            }).sorted().forEach(e -> crc.update((e + "\n").getBytes(StandardCharsets.UTF_8)));
+        } catch (IOException e) {
+            return -1;
+        }
+        return crc.getValue();
     }
 
     /**
@@ -507,20 +538,26 @@ public class RemoteInstaller {
                 inst.put(n, size(j));
                 ++count;
             }
-            StringBuilder manifest = new StringBuilder();
-            inst.forEach((n, s) -> manifest.append(n).append('\t').append(s).append('\n'));
-            Files.write(staging.resolve(MANIFEST), manifest.toString().getBytes(StandardCharsets.UTF_8));
+            inst.keySet().removeIf(n -> n.startsWith(DIRECTORY_ENTRY)); // replaced by the directories of this installation
             String lib = absolute(host, host.getRemotePath(LIB_DIR));
             log.accept("copying " + count + " jar(s) to " + host.getName() + ":" + lib);
             host.push(staging, lib, new RemoteHost.Sync().copyLinks(true));
             List<String> classpath = new ArrayList<>();
             int i = 0;
             for (Path d : required.directories) { // first: classes of a development build override jars
+                long f = fingerprint(d); // before the copy: a class compiled during the copy is copied at the next installation
+                String key = directoryKey(i, d);
                 String rd = absolute(host, host.getRemotePath(CLASSES_DIR, Integer.toString(i++)));
                 log.accept("copying classes " + d + " to " + host.getName() + ":" + rd);
                 host.push(d, rd, new RemoteHost.Sync().delete(true));
+                inst.put(key, f);
                 classpath.add(rd);
             }
+            // manifest written last: it describes only what was copied
+            StringBuilder manifest = new StringBuilder();
+            inst.forEach((n, s) -> manifest.append(n).append('\t').append(s).append('\n'));
+            Files.write(staging.resolve(MANIFEST), manifest.toString().getBytes(StandardCharsets.UTF_8));
+            host.pushFile(staging.resolve(MANIFEST), lib);
             classpath.add(lib + "/*");
             String res = String.join(":", classpath);
             host.setJava(host.getJavaCommand(), host.getJavaOptions(), res);

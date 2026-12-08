@@ -48,6 +48,18 @@ public class OptimizationHint {
         return null;
     }
 
+    /**
+     * Hint with a range around the current value of {@param parameter}: from value / {@param factor} to value × {@param factor} (logarithmic scale), mirrored for a negative value; [{@param minIfZero}, {@param maxIfZero}] if the value is zero
+     */
+    public static OptimizationHint aroundValue(NumberParameter<?> parameter, double factor, double minIfZero, double maxIfZero) {
+        double v = parameter.getDoubleValue();
+        OptimizationHint h = of(parameter);
+        if (v > 0) h.range(v / factor, v * factor).log(true);
+        else if (v < 0) h.range(v * factor, v / factor).log(false);
+        else h.range(minIfZero, maxIfZero).log(false);
+        return h;
+    }
+
     /** numerical parameter: default optimization range */
     public OptimizationHint range(double min, double max) {
         this.min = min;

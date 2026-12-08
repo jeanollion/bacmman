@@ -1049,11 +1049,12 @@ public class ConfigurationLibrary {
         } else {
             grid.accept(middleActionPanel, new JButton[][]{{copyToLocal, copyToRemote, saveToRemote}});
             grid.accept(rightActionPanel, new JButton[][]{{setThumbnailButton, saveRemoteChanges, duplicateRemote, deleteRemote}});
-            actionPanel.setLayout(new GridLayoutManager(1, 4, new Insets(0, 0, 0, 0), -1, -1));
+            JPanel groups = new JPanel(new bacmman.ui.gui.objects.WrapLayout(FlowLayout.LEFT, 0, 0)); // copy buttons, then edition buttons: on two lines when the panel is too narrow
+            groups.add(middleActionPanel);
+            groups.add(rightActionPanel);
+            actionPanel.setLayout(new GridLayoutManager(1, 2, new Insets(0, 0, 0, 0), -1, -1));
             actionPanel.add(leftActionPanel, new GridConstraints(0, 0, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false)); // hidden
-            actionPanel.add(middleActionPanel, new GridConstraints(0, 1, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false));
-            actionPanel.add(rightActionPanel, new GridConstraints(0, 2, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS, CS, null, null, null, 0, false));
-            actionPanel.add(new Spacer(), new GridConstraints(0, 3, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_HORIZONTAL, GridConstraints.SIZEPOLICY_WANT_GROW, 1, null, null, null, 0, false));
+            actionPanel.add(groups, new GridConstraints(0, 1, 1, 1, GridConstraints.ANCHOR_CENTER, GridConstraints.FILL_BOTH, CS | GridConstraints.SIZEPOLICY_WANT_GROW, CS, null, null, null, 0, false));
         }
         credentialsContainer.revalidate();
         actionPanel.revalidate();

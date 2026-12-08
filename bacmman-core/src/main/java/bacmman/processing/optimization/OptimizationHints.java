@@ -61,7 +61,7 @@ public class OptimizationHints {
                             if (h == null) continue;
                             ParameterSpec spec = toSpec(root, instance, path, h);
                             if (spec == null) continue;
-                            if (!isEmphasized(root, spec.get(root))) spec.setOptimized(false); // selected by default: emphasized parameters only
+                            if (!isEmphasized(root, spec.get(root)) || inFilter(root, spec.get(root))) spec.setOptimized(false); // selected by default: emphasized parameters only, not those of filters (shown with the main parameters, selected by the user)
                             if (res.stream().anyMatch(e -> e.spec.getPath().equals(spec.getPath()))) continue; // hint of an enclosing plugin overrides the hint of a nested plugin
                             res.add(new Entry(spec, h, h.stage == OptimizationHint.STAGE.ANY ? pluginStage : h.stage, pp.getPluginName(), new ArrayList<>(path)));
                         }
@@ -108,7 +108,7 @@ public class OptimizationHints {
     }
 
     /**
-     * Main parameter: {@param p} and the parameters that contain it within its segmenter / tracker are emphasized (e.g. the value of a constant threshold is a main parameter if the threshold is emphasized in the segmenter)
+     * Main parameter: {@param p} and the parameters that contain it within its segmenter / tracker / filter are emphasized (e.g. the value of a constant threshold is a main parameter if the threshold is emphasized in the segmenter)
      * @return whether {@param p} is a main parameter
      */
     public static boolean isEmphasized(Parameter root, Parameter p) {
@@ -116,11 +116,23 @@ public class OptimizationHints {
         for (Parameter cur = p; cur != null && cur != root; cur = cur.getParent() instanceof Parameter ? (Parameter) cur.getParent() : null) {
             if (cur != p && cur instanceof PluginParameter && ((PluginParameter<?>) cur).isOnePluginSet()) { // parameters of the main plugins: segmenter, tracker, processing pipeline
                 Class<?> c = ((PluginParameter<?>) cur).getSelectedPluginClass();
-                if (bacmman.plugins.Segmenter.class.isAssignableFrom(c) || bacmman.plugins.Tracker.class.isAssignableFrom(c) || bacmman.plugins.ProcessingPipeline.class.isAssignableFrom(c)) return true;
+                if (bacmman.plugins.Segmenter.class.isAssignableFrom(c) || bacmman.plugins.Tracker.class.isAssignableFrom(c) || bacmman.plugins.ProcessingPipeline.class.isAssignableFrom(c) || isFilter(c)) return true;
             }
             if (!cur.isEmphasized()) return false;
         }
         return true;
+    }
+
+    static boolean isFilter(Class<?> c) {
+        return PreFilter.class.isAssignableFrom(c) || TrackPreFilter.class.isAssignableFrom(c) || PostFilter.class.isAssignableFrom(c) || TrackPostFilter.class.isAssignableFrom(c);
+    }
+
+    /** @return whether {@param p} is a parameter of a pre / post filter or track pre / post filter (or of a plugin within it) */
+    static boolean inFilter(Parameter root, Parameter p) {
+        for (Object cur = p; cur != null && cur != root; cur = ((Parameter) cur).getParent()) {
+            if (cur != p && cur instanceof PluginParameter && ((PluginParameter<?>) cur).isOnePluginSet() && isFilter(((PluginParameter<?>) cur).getSelectedPluginClass())) return true;
+        }
+        return false;
     }
 
     static ParameterSpec toSpec(Parameter root, Plugin instance, List<String> pluginPath, OptimizationHint h) {
@@ -178,6 +190,9 @@ public class OptimizationHints {
      * @return stage of parameter {@param p}: given by the closest enclosing plugin (including itself if it is a plugin parameter) that is a segmenter, pre / post filter (segmentation) or a tracker (tracking)
      */
     static OptimizationHint.STAGE stage(Parameter root, Parameter p) {
+        for (Object cur = p; cur != null; cur = cur == root ? null : ((Parameter) cur).getParent()) { // anything within a track post-filter (e.g. a post-filter applied as track post-filter) runs after tracking
+            if (cur instanceof PluginParameter && ((PluginParameter<?>) cur).isOnePluginSet() && TrackPostFilter.class.isAssignableFrom(((PluginParameter<?>) cur).getSelectedPluginClass())) return OptimizationHint.STAGE.TRACKING;
+        }
         Object cur = p;
         while (cur != null) {
             if (cur instanceof PluginParameter && ((PluginParameter<?>) cur).isOnePluginSet()) {

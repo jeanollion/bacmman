@@ -41,7 +41,7 @@ import java.util.List;
  *
  * @author Jean Ollion
  */
-public class BinaryErode implements PostFilter, MultiThreaded, Hint {
+public class BinaryErode implements PostFilter, MultiThreaded, Hint, bacmman.plugins.Optimizable {
     ScaleXYZParameter scale = new ScaleXYZParameter("Radius", 5, 1, false).setEmphasized(true);
     EnumChoiceParameter<BinaryClose.USE_EDT> useEDT = new EnumChoiceParameter<>("Use EDT", BinaryClose.USE_EDT.values(), BinaryClose.USE_EDT.AUTO).setHint("Perform filter using Euclidean Distance Transform or loop on neighborhood");
     BooleanParameter relabel = new BooleanParameter("Relabel", false).setLegacyInitializationValue(true).setHint("If true the filter divides the object into non-contiguous pieces then several objects are created, otherwise the object remains a single (non-contiguous) instance");
@@ -107,6 +107,15 @@ public class BinaryErode implements PostFilter, MultiThreaded, Hint {
         if (!newRegions.isEmpty()) childPopulation.addObjects(newRegions, false);
         childPopulation.relabel(true);
         return childPopulation;
+    }
+
+    /**
+     * The radius (XY) can be tuned: from half to twice its current value
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        double r = scale.getScaleXY();
+        return java.util.Collections.singletonList(bacmman.processing.optimization.OptimizationHint.of(scale.getScaleXYParameter()).range(r > 0 ? r / 2 : 0.5, r > 0 ? r * 2 : 3).log(false));
     }
 
     @Override
