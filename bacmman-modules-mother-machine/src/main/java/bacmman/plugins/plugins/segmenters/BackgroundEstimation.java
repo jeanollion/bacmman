@@ -18,10 +18,13 @@
  */
 package bacmman.plugins.plugins.segmenters;
 
+import bacmman.configuration.parameters.BoundedNumberParameter;
 import bacmman.configuration.parameters.ConditionalParameter;
 import bacmman.configuration.parameters.EnumChoiceParameter;
 import bacmman.configuration.parameters.HistogramBinningParameter;
 import bacmman.configuration.parameters.PluginParameter;
+import bacmman.image.HistogramBinning;
+import bacmman.image.HistogramFactory;
 import bacmman.image.Image;
 import bacmman.image.ImageMask;
 import bacmman.plugins.SimpleThresholder;
@@ -39,14 +42,16 @@ public class BackgroundEstimation {
     final EnumChoiceParameter<METHOD> method = new EnumChoiceParameter<>("Background Estimation", METHOD.values(), METHOD.MODE_FIT)
             .setHint("How the mean (MEAN) and standard deviation (SD) of the background intensity are measured within the cell.<ul>" +
                     "<li>"+METHOD.THRESHOLD+": values above <em>"+THLD_NAME+"</em> (foreground, e.g. spots) are excluded, MEAN and SD are computed on the remaining values. With <em>BackgroundThresholder</em>, the MEAN and SD of its last iteration are used</li>" +
-                    "<li>"+METHOD.MODE_FIT+": a gaussian is fitted on the core of the main peak of the histogram of intensities (see <em>ModeFit</em>): MEAN and SD are its center and width. No threshold is needed, and the estimation is not influenced by the foreground (upper tail of the histogram). For small cells (few pixels), the gaussian is fitted directly on the pixel values (the histogram is unreliable with few values)</li></ul>Default: "+METHOD.MODE_FIT+" (configurations saved before this parameter existed use "+METHOD.THRESHOLD+")");
+                    "<li>"+METHOD.MODE_FIT+": a gaussian is fitted on the core of the main peak of the histogram of intensities (see <em>ModeFit</em>): MEAN and SD are its center and width. No threshold is needed, and the estimation is not influenced by the foreground (upper tail of the histogram). For cells (fewer than "+ModeFit.VALUES_MAX_COUNT+" pixels, non-integer values), the gaussian is fitted directly on the pixel values</li></ul>Default: "+METHOD.MODE_FIT+" (configurations saved before this parameter existed use "+METHOD.THRESHOLD+")");
     final PluginParameter<SimpleThresholder> thresholder = new PluginParameter<>(THLD_NAME, SimpleThresholder.class, new BackgroundThresholder(6, 6, 2), true)
             .setHint("Values above this threshold (foreground, e.g. spots) are excluded from the computation of the MEAN and SD of the background. If no thresholder is set, all values within the cell are used");
-    final HistogramBinningParameter binning = new HistogramBinningParameter();
+    final HistogramBinningParameter binning = new HistogramBinningParameter(HistogramFactory.BIN_SIZE_METHOD.MAIN_PEAK, HistogramBinning.FUNCTION.LINEAR, false);
+    final BoundedNumberParameter lowerExtent = new BoundedNumberParameter("Lower extent", 2, ModeFit.DEFAULT_LOWER_EXTENT, 0.5, 10).setHint(ModeFit.LOWER_EXTENT_HINT);
+    final BoundedNumberParameter upperExtent = new BoundedNumberParameter("Upper extent", 2, ModeFit.DEFAULT_UPPER_EXTENT, 0.5, 10).setHint(ModeFit.UPPER_EXTENT_HINT);
     final PluginParameter<SimpleThresholder> legacyThresholder = new PluginParameter<>(THLD_NAME, SimpleThresholder.class, new BackgroundThresholder(6, 6, 2), true); // same default as thresholder: unchanged if absent from the legacy configuration
     final ConditionalParameter<METHOD> cond = new ConditionalParameter<>(method)
             .setActionParameters(METHOD.THRESHOLD, thresholder)
-            .setActionParameters(METHOD.MODE_FIT, binning)
+            .setActionParameters(METHOD.MODE_FIT, lowerExtent, upperExtent, binning)
             .setLegacyInitializationValue(METHOD.THRESHOLD)
             .setLegacyParameter((p, c) -> thresholder.setContentFrom(p[0]), legacyThresholder);
 
@@ -61,7 +66,7 @@ public class BackgroundEstimation {
 
     /** @return description of the estimation method and of its parameters */
     public String describe() {
-        if (METHOD.MODE_FIT.equals(getMethod())) return METHOD.MODE_FIT + " (binning " + binning.getBinning().getMethod() + ")";
+        if (METHOD.MODE_FIT.equals(getMethod())) return METHOD.MODE_FIT + " (window: [-" + lowerExtent.getDoubleValue() + "σ ; +" + upperExtent.getDoubleValue() + "σ], binning " + binning.getBinning().getMethod() + ")";
         return METHOD.THRESHOLD + " (" + thresholder.toJSONEntry() + ")";
     }
 
@@ -74,7 +79,7 @@ public class BackgroundEstimation {
      */
     public double[] getMeanAndSigma(Image input, ImageMask mask) {
         if (METHOD.MODE_FIT.equals(method.getSelectedEnum())) {
-            return ModeFit.fit(() -> input.stream(mask, true), binning.getBinning()); // few values (small cells): fitted on the values, without histogram
+            return ModeFit.fit(() -> input.stream(mask, true), binning.getBinning(), lowerExtent.getDoubleValue(), upperExtent.getDoubleValue()); // cells (fewer than ModeFit.VALUES_MAX_COUNT non-integer values): fitted on the values, without histogram
         } else return getMeanAndSigma(input, mask, thresholder.instantiatePlugin());
     }
 

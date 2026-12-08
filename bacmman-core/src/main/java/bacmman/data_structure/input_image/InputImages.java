@@ -19,12 +19,10 @@
 package bacmman.data_structure.input_image;
 
 import bacmman.core.Core;
-import bacmman.plugins.plugins.thresholders.BackgroundFit;
-import bacmman.image.Histogram;
-import bacmman.image.HistogramFactory;
 import bacmman.image.Image;
 import static bacmman.image.Image.logger;
 
+import bacmman.plugins.plugins.thresholders.ModeFit;
 import bacmman.processing.ImageOperations;
 
 import java.io.IOException;
@@ -149,7 +147,7 @@ public interface InputImages {
         return chooseNImagesWithSignal(images, n, count);
     }
     /**
-     * Measure amount of signal in each image by counting number of pixel above  a threshold computed by {@link BackgroundFit} method with parameter = 3.
+     * Measure amount of signal in each image by counting number of pixel above a threshold computed by {@link ModeFit} method with sigma factor = 3.
      * @param images
      * @param n number of indices to return
      * @return list of image indexed from {@param images} list paired with signal measurement
@@ -159,10 +157,8 @@ public interface InputImages {
         // signal is measured as number of
         long t0 = System.currentTimeMillis();
         double sTot = images.get().findAny().get().value.sizeXYZ();
-        Histogram histo = HistogramFactory.getHistogram(()->images.get().parallel().flatMapToDouble(im -> im.value.stream()));
-        //histo.plotIJ1("choose "+n+" images: histogram.", true);
-        double thld = BackgroundFit.backgroundFit(histo, 3);
-
+        double[] ms = ModeFit.fit(()->images.get().parallel().flatMapToDouble(im -> im.value.stream()));
+        double thld = ms[0] + 3 * ms[1];
         List<Pair<Integer, Double>> signal = images.get().parallel()
                 .map(im -> new Pair<>(im.key, im.value.stream().filter(v->v>thld).count() /  sTot))
                 .sorted((p1, p2)->-Double.compare(p1.value, p2.value))

@@ -47,7 +47,7 @@ public class BackgroundThresholder implements HintSimple, SimpleThresholder, Thr
     NumberParameter iterations = new BoundedNumberParameter("Iteration number", 0, 2, 1, null);
     PluginParameter<SimpleThresholder> startingPoint = new PluginParameter<>("Starting value", SimpleThresholder.class, true).setHint("This value limits the threshold computed at first iteration. Use this parameter when the image contains pixel with high values");
     BooleanParameter symmetrical = new BooleanParameter("Symmetrical", false).setHint("If true, also remove values lower that mean - f x sigma");
-    HistogramBinningParameter binning = new HistogramBinningParameter(HistogramFactory.BIN_SIZE_METHOD.DEFAULT, HistogramBinning.FUNCTION.LINEAR, true);
+    HistogramBinningParameter binning = new HistogramBinningParameter(HistogramFactory.BIN_SIZE_METHOD.MAIN_PEAK, HistogramBinning.FUNCTION.LINEAR, true);
     Parameter[] parameters = new Parameter[]{sigmaFactor, finalSigmaFactor, iterations, startingPoint, symmetrical, binning};
 
     public static String simpleHint = "This algorithm estimates the mean (µ) and standard deviation (σ) of the background pixel intensity, and use these two parameters to select the pixels significantly different from the background"

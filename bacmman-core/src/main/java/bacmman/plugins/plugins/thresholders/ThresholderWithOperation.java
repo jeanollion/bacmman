@@ -37,7 +37,7 @@ import bacmman.utils.Utils;
  * @author Jean Ollion
  */
 public class ThresholderWithOperation implements ThresholderHisto, SimpleThresholder, Hint {
-    PluginParameter<ThresholderHisto> thresholder = new PluginParameter<>("Thresholder", ThresholderHisto.class, new BackgroundFit(10), false).setEmphasized(true).setHint("Threshold method");
+    PluginParameter<ThresholderHisto> thresholder = new PluginParameter<>("Thresholder", ThresholderHisto.class, false).setEmphasized(true).setHint("Threshold method");
     HistogramBinningParameter binning = new HistogramBinningParameter();
     NumberParameter quantile = new BoundedNumberParameter("Quantile", 5, 0.25, 0, 1).setEmphasized(true);
     BooleanParameter overThld = new BooleanParameter("Perform stat over threshold", true).setEmphasized(true);
