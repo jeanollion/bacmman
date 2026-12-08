@@ -383,7 +383,7 @@ public class ConfigurationTreeGenerator {
             if (path==null) return false;
             Parameter pp = ParameterUtils.getParameterByPath(remoteRoot, path);// get equivalent parameter going through that path and compare it if existing
             if (pp==null) return true;
-            else return !p.sameContent(pp);
+            else return !bacmman.configuration.experiment.ProcessingChain.ignoringOptimizationSettings(() -> p.sameContent(pp)); // optimization settings are not displayed: not compared
         });
         Icon icon = null;
         renderer.setLeafIcon(icon);

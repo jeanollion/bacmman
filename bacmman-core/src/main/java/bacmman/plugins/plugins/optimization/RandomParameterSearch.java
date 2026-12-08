@@ -13,9 +13,9 @@ import java.util.function.Consumer;
 import java.util.function.ToDoubleFunction;
 
 public class RandomParameterSearch implements ParameterSearch, Hint {
-    final BoundedNumberParameter proportion = new BoundedNumberParameter("Global Proportion", 3, 0.5, 0, 1).setHint("Proportion of the evaluations used by the global (Latin hypercube) sampling. The remaining evaluations refine the best point by compass search");
-    final BoundedNumberParameter seed = new BoundedNumberParameter("Random Seed", 0, 0, 0, null);
-    final BooleanParameter includeCurrent = new BooleanParameter("Evaluate Current Values", true).setHint("The current values are evaluated first, so that the result is never worse than the current values");
+    final BoundedNumberParameter proportion = new BoundedNumberParameter("Global Proportion", 3, 0.5, 0, 1).setHint("Share of the evaluations used to explore the ranges; the rest refines the best combination found. Increase it to explore more, decrease it to refine more.<br><br>Technical: proportion of the evaluations used by the Latin hypercube sampling; the others are used by the compass search refinement");
+    final BoundedNumberParameter seed = new BoundedNumberParameter("Random Seed", 0, 0, 0, null).setHint("Changes which random combinations are tried: another value repeats the search with other combinations; the same value gives the same combinations.<br><br>Technical: seed of the random generator");
+    final BooleanParameter includeCurrent = new BooleanParameter("Evaluate Current Values", true).setHint("Evaluates the current values first, so that the result is never worse than them.<br><br>Technical: the current values are one of the samples of the exploration");
 
     @Override
     public List<CompassSearch.Evaluation> minimize(List<TunableParameter> parameters, ToDoubleFunction<List<TunableParameter>> score, int maxEvaluations, Consumer<String> log) {
@@ -73,6 +73,7 @@ public class RandomParameterSearch implements ParameterSearch, Hint {
             v[i] = parameters.get(i).fromUnit(u[i]);
             parameters.get(i).set(v[i]);
         }
+        if (!TunableParameter.allValid(parameters)) return Double.POSITIVE_INFINITY; // invalid configuration: not evaluated, not counted (the budget goes to the local refinement)
         double s = score.applyAsDouble(parameters);
         history.add(new CompassSearch.Evaluation(v, s));
         return s;
@@ -85,6 +86,6 @@ public class RandomParameterSearch implements ParameterSearch, Hint {
 
     @Override
     public String getHintText() {
-        return "Global search: Latin hypercube sampling of the ranges, then compass search refinement of the best sample. Less sensitive to the starting values than a local search, suited to wide ranges or several local optima";
+        return "Explores the whole range of each parameter by trying spread-out combinations of values, then improves the best one step by step. Less dependent on the starting values than the Compass search: suited to wide ranges, or when quite different settings may work; it needs more evaluations.<br><br>Technical: Latin hypercube sampling (the range of each parameter is cut into as many intervals as samples, each interval is sampled once), then compass search refinement of the best sample, with a step adapted to the sampling density";
     }
 }

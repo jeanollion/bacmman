@@ -259,6 +259,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
 
     @Override
     void solveComponent(int[] nodes, int workers) {
+        problem.checkCancelled(); // e.g. cancelled parameter optimization
         long tStart = System.currentTimeMillis();
         EventStructure ev = new EventStructure(nodes);
         List<Integer> pinned = new ArrayList<>();
@@ -310,6 +311,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
         double lowerBound = Double.NEGATIVE_INFINITY;
         Duals duals = null, center = null;
         while (round < maxRounds) {
+            problem.checkCancelled();
             if (timeLimit > 0 && System.currentTimeMillis() - tStart > timeLimit * 1000) {
                 logger.warn("Column generation: time limit reached during track generation for a component of {} objects (round {}): the integer master uses the tracks generated so far", nodes.length, round);
                 break;
@@ -991,7 +993,7 @@ public class ColumnGenerationSolver<S extends GraphObject<S>> extends AbstractLi
             if (timeLimit > 0) params.setMaxTimeInSeconds(timeLimit);
             if (relativeGapLimit > 0) params.setRelativeGapLimit(relativeGapLimit);
             params.setLogSearchProgress(verbose);
-            status = cp.solve(model);
+            status = solveCancellable(cp, model);
             if (!CpSolverStatus.OPTIMAL.equals(status) && !CpSolverStatus.FEASIBLE.equals(status)) return false;
             if (CpSolverStatus.FEASIBLE.equals(status)) logger.warn("Column generation: integer master not proven optimal for a component of {} objects", nodes.length);
             objective = cp.objectiveValue() / SCALE;

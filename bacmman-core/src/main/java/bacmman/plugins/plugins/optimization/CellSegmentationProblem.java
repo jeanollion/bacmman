@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class CellSegmentationProblem implements SegmentationProblem, Hint {
-    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SegmentationAccuracyObjective(), false).setHint("Objective of the segmentation stage (pre-configured for cells: can be adjusted)");
+    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SegmentationAccuracyObjective(), false).setHint("How the segmentation is scored (pre-configured for cells). It can be adjusted, e.g. the importance of cut cells versus merged cells");
 
     @Override
     public SegmentationObjective getObjective() {
@@ -24,6 +24,6 @@ public class CellSegmentationProblem implements SegmentationProblem, Hint {
 
     @Override
     public String getHintText() {
-        return "Cell segmentation: scored by missed, false, over- and under-segmented objects and contour accuracy (objects matched by overlap)";
+        return "Tunes a cell segmentation: segmented cells are compared to curated cells by their overlap, and scored by missed cells, false cells, cells cut into pieces or merged together, and the accuracy of the contours.<br><br>Technical: segmentation objective SegmentationAccuracyObjective, objects matched by overlap";
     }
 }

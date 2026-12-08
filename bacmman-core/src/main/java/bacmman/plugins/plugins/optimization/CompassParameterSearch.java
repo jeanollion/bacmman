@@ -12,8 +12,8 @@ import java.util.function.Consumer;
 import java.util.function.ToDoubleFunction;
 
 public class CompassParameterSearch implements ParameterSearch, Hint {
-    final BoundedNumberParameter initialStep = new BoundedNumberParameter("Initial Step", 4, 0.25, 0.001, 1).setHint("Initial step, as a fraction of the range of each parameter (normalized coordinates)");
-    final BoundedNumberParameter minStep = new BoundedNumberParameter("Min. Step", 5, 1. / 64, 0.00001, 1).setHint("The search stops when the step is below this value");
+    final BoundedNumberParameter initialStep = new BoundedNumberParameter("Initial Step", 4, 0.25, 0.001, 1).setHint("Size of the first changes, as a fraction of the range of each parameter (0.25: a quarter of the range). Larger values explore further from the starting values at first; smaller values stay close to them.<br><br>Technical: initial step in normalized coordinates");
+    final BoundedNumberParameter minStep = new BoundedNumberParameter("Min. Step", 5, 1. / 64, 0.00001, 1).setHint("Precision of the final values: the search stops when the changes become smaller than this fraction of the range. Smaller values give finer values but need more evaluations (the search also stops at the maximal number of evaluations).<br><br>Technical: the search stops when the step is below this value (normalized coordinates)");
 
     double minRelativeImprovement = 0;
 
@@ -41,6 +41,6 @@ public class CompassParameterSearch implements ParameterSearch, Hint {
 
     @Override
     public String getHintText() {
-        return "Compass (pattern) search: each parameter is moved by ± step in turn, improvements are kept, and the step is halved when no move improves the score. Derivative-free and robust to piecewise-constant scores such as error counts. Local search: starts from the current values";
+        return "Improves the parameters step by step, starting from their current values: each parameter is changed a little up and down in turn, and a change is kept if the score improves; when no change helps, the changes get smaller. Reliable and economical, but it finds the best values near the starting point: start from reasonable values, or use the Random search for wide ranges.<br><br>Technical: compass (pattern) search on normalized coordinates (fraction of the range, logarithmic for log-scaled parameters): a move is repeated while it improves, the step is halved when no move improves. Derivative-free and robust to piecewise-constant scores such as error counts. When a parameter that influences others moves, the influenced parameters are re-tuned before the move is judged; moves that give an invalid configuration are not evaluated";
     }
 }

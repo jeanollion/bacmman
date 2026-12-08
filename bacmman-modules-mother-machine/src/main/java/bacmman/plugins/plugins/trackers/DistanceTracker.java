@@ -1199,9 +1199,14 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
      */
     void trackWithLinker(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge, SpotContext ctx, SegmentedObjectFactory factory, TrackLinkEditor editor) {
         long t0 = System.currentTimeMillis();
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: candidate links"); // parameter optimization: progress, stops when cancelled
         bacmman.processing.linking.LinkingProblem<NestedSpot> problem = linkingProblem(structureIdx, parentTrack, LQSpots, allowSplit, allowMerge, ctx);
+        problem.setCancellation(bacmman.processing.optimization.EvaluationMonitor.cancellation(parentTrack.get(0))); // the linker stops when the optimization is cancelled
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: linking");
         bacmman.plugins.Linker l = ctx.linker;
         bacmman.plugins.Linker.LinkingResult<NestedSpot> res = l.link(problem);
+        problem.checkCancelled();
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: links set");
         if (factory != null) { // remove discarded spots
             for (SegmentedObject p : parentTrack) {
                 List<SegmentedObject> toRemove = p.getChildren(structureIdx).filter(o -> {

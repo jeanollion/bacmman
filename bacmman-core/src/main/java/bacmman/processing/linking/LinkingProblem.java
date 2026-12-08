@@ -54,6 +54,30 @@ public class LinkingProblem<S extends GraphObject<S>> {
      * @param mapper contains all objects of the problem with their regions
      * @param squareDistance square distance between a source object (earlier frame) and a target object (later frame); +∞ if they cannot be linked. May include a gap penalty
      */
+    /** whether the linking must stop (e.g. cancelled parameter optimization), see {@link #checkCancelled} */
+    static final java.util.function.BooleanSupplier NOT_CANCELLABLE = () -> false;
+    java.util.function.BooleanSupplier cancellation = NOT_CANCELLABLE;
+
+    /** @param cancellation whether the linking must stop; null: never */
+    public LinkingProblem<S> setCancellation(java.util.function.BooleanSupplier cancellation) {
+        this.cancellation = cancellation == null ? NOT_CANCELLABLE : cancellation;
+        return this;
+    }
+
+    /** @return whether the linking can be cancelled (linkers may then watch long computations) */
+    public boolean isCancellable() {
+        return cancellation != NOT_CANCELLABLE;
+    }
+
+    public boolean isCancelled() {
+        return cancellation.getAsBoolean();
+    }
+
+    /** throws {@link bacmman.processing.optimization.OptimizationCancelledException} if the linking was cancelled (linkers call it between steps) */
+    public void checkCancelled() {
+        if (isCancelled()) throw new bacmman.processing.optimization.OptimizationCancelledException();
+    }
+
     public LinkingProblem(GraphObjectMapper<S> mapper, ToDoubleBiFunction<S, S> squareDistance) {
         this.mapper = Objects.requireNonNull(mapper);
         this.squareDistance = Objects.requireNonNull(squareDistance);

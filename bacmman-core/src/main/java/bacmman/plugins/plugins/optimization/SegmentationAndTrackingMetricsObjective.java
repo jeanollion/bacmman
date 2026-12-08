@@ -54,6 +54,6 @@ public class SegmentationAndTrackingMetricsObjective implements TrackingObjectiv
 
     @Override
     public String getHintText() {
-        return "Tracking criterion: unweighted number of segmentation errors (false positives, false negatives, over- and under-segmentations) and linking errors (false positive and false negative links between consecutive frames, not counting those due to segmentation errors), computed as in the SegmentationAndTrackingMetrics measurement (objects matched by overlap)";
+        return "Scores segmentation and tracking by simply counting the errors (lower is better): missed and false objects, objects cut or merged, and missing or wrong links between consecutive frames (a link that is wrong only because of a segmentation error is not counted twice). All errors count the same.<br><br>Technical: unweighted sum as computed by the SegmentationAndTrackingMetrics measurement, objects matched by overlap";
     }
 }

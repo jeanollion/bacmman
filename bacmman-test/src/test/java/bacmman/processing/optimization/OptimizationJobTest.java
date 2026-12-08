@@ -39,6 +39,11 @@ public class OptimizationJobTest {
             assertEquals("stage of the evaluations", joint, stages.contains("joint"));
             assertTrue(r.optimizedValues.keySet().stream().anyMatch(p -> p.get(p.size() - 1).equals("Threshold")));
             assertTrue("run file keeps the joint flag", joint == OptimizationRun.fromJSONEntry(r.toJSONEntry()).joint);
+            // best configuration saved in the library during the run, then updated by the final result: one item for the run (and one for the processing chain at start)
+            List<String> names = new java.util.ArrayList<>();
+            for (bacmman.github.gist.GistItem item : job.getLibrary().getLibraryRepository(r.objectClass).list()) names.add(new bacmman.github.gist.GistConfiguration(item).name());
+            assertEquals("library items: " + names, 1, names.stream().filter(n -> n.equals(r.name.replace("_", "-"))).count());
+            assertNotNull("saved during the run", job.libraryItemId);
             return r;
         } finally {
             db.clearCache(true, true, true);
@@ -61,5 +66,31 @@ public class OptimizationJobTest {
     public void separateStagesWithoutCache() throws Exception {
         run(new CacheTestSegmenter(), false, false);
         assertTrue("no cache: no directory for the plugins", CacheTestSegmenter.CACHE_DIRECTORIES.isEmpty());
+    }
+
+    /** cancellation within an evaluation: the run stops within the processing of a parent object, not after the evaluation (about 10 s here) */
+    @Test
+    public void cancelledWithinAnEvaluation() throws Exception {
+        MasterDAO<?, ?> db = AnnotationReviewTest.dataset(folder.newFolder().toPath(), new SegmentThenTrack(new bacmman.data_structure.review.SlowTestSegmenter(), new ObjectOrderTracker()));
+        try {
+            OptimizationJob job = new OptimizationJob(db, 0, Collections.singletonList(CuratedSetReference.ofPositions(Collections.singletonList(AnnotationReviewTest.POS), CuratedSetReference.ROLE.TRAIN)), null);
+            job.getRun().stages.add(OptimizationHint.STAGE.SEGMENTATION);
+            List<String> details = Collections.synchronizedList(new java.util.ArrayList<>());
+            job.setDetailListener(details::add);
+            Thread t = new Thread(job);
+            t.start();
+            Thread.sleep(1500); // within the first evaluation (curated data loaded, about 1 s per frame)
+            long t0 = System.currentTimeMillis();
+            job.cancel();
+            t.join(10000);
+            long latency = System.currentTimeMillis() - t0;
+            System.out.println("cancellation latency: " + latency + " ms; progress: " + details);
+            assertFalse("job ended", t.isAlive());
+            assertTrue("stopped within the evaluation: " + latency + " ms", latency < 2000);
+            assertEquals(OptimizationRun.STATUS.CANCELLED, job.getRun().status);
+            assertTrue("progress within the evaluation", details.stream().anyMatch(d -> d.startsWith("segmentation ")));
+        } finally {
+            db.clearCache(true, true, true);
+        }
     }
 }

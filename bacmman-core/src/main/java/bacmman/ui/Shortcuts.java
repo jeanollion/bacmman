@@ -91,8 +91,8 @@ public class Shortcuts {
         SCROLL_C("Scroll Channel-axis", "shift + mouse wheel"),
         NAV_NEXT("Navigate to next objects of the selection enabled for navigation"), NAV_PREV("Navigate to previous objects of the selection enabled for navigation"), OPEN_NEXT("Display next image"), OPEN_PREV("Display previous image"),
 
-        ADD_TO_SEL0("Add selected object(s) to active selection group 0"), REM_FROM_SEL0("Remove selected object(s) from active selection group 0"), REM_ALL_FROM_SEL0("Remove all objects contained in active image from active selection group 0"), TOGGLE_DISPLAY_SEL0("Toggle Display Objects for active selection group 0"),
-        ADD_TO_SEL1("Add selected object(s) to active selection group 1"), REM_FROM_SEL1("Remove selected object(s) from active selection group 1"), REM_ALL_FROM_SEL1("Remove all objects contained in active image from active selection group 1"), TOGGLE_DISPLAY_SEL1("Toggle Display Objects for active selection group 1"),
+        ADD_TO_SEL0("Add selected object(s) to active selection group 0"), REM_FROM_SEL0("Remove selected object(s) from active selection group 0"), REM_ALL_FROM_SEL0("Remove all objects contained in active image from active selection group 0"), TOGGLE_DISPLAY_SEL0("Toggle Display Objects for active selection group 0"), ADD_CONTAINER_TO_SEL0("Add to active selection group 0 the objects of its object class that contain the selected object(s): parent, or most overlapping object (e.g. the bacteria containing the selected spots)"), ADD_CHILDREN_TO_SEL0("Add to active selection group 0 the objects of its object class contained in the selected object(s): children, or overlapping objects (e.g. the spots of the selected bacteria)"),
+        ADD_TO_SEL1("Add selected object(s) to active selection group 1"), REM_FROM_SEL1("Remove selected object(s) from active selection group 1"), REM_ALL_FROM_SEL1("Remove all objects contained in active image from active selection group 1"), TOGGLE_DISPLAY_SEL1("Toggle Display Objects for active selection group 1"), ADD_CONTAINER_TO_SEL1("Add to active selection group 1 the objects of its object class that contain the selected object(s): parent, or most overlapping object (e.g. the bacteria containing the selected spots)"), ADD_CHILDREN_TO_SEL1("Add to active selection group 1 the objects of its object class contained in the selected object(s): children, or overlapping objects (e.g. the spots of the selected bacteria)"),
 
         PROCESS_NEXT_FRAMES("Segment and / or track the following frames of the active image in the background, by frame windows (settings: Parameter Tuning tab)"),
         STOP_PROCESS_NEXT_FRAMES("Stop the background segmentation / tracking of the following frames"),
@@ -216,10 +216,14 @@ public class Shortcuts {
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, KeyEvent.ALT_DOWN_MASK), ACTION.REM_FROM_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, KeyEvent.ALT_GRAPH_DOWN_MASK), ACTION.REM_ALL_FROM_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK), ACTION.TOGGLE_DISPLAY_SEL0);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK+KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_CONTAINER_TO_SEL0);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, KeyEvent.SHIFT_DOWN_MASK+KeyEvent.ALT_DOWN_MASK), ACTION.ADD_CHILDREN_TO_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_TO_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.ALT_DOWN_MASK), ACTION.REM_FROM_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.ALT_GRAPH_DOWN_MASK), ACTION.REM_ALL_FROM_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.CTRL_DOWN_MASK), ACTION.TOGGLE_DISPLAY_SEL1);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.CTRL_DOWN_MASK+KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_CONTAINER_TO_SEL1);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.SHIFT_DOWN_MASK+KeyEvent.ALT_DOWN_MASK), ACTION.ADD_CHILDREN_TO_SEL1);
 
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_B, 0), INCREASE_BRUSH_SIZE);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_N, 0), DECREASE_BRUSH_SIZE);
@@ -270,10 +274,14 @@ public class Shortcuts {
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_W, KeyEvent.ALT_DOWN_MASK), ACTION.REM_FROM_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_W, KeyEvent.ALT_GRAPH_DOWN_MASK), ACTION.REM_ALL_FROM_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_W, KeyEvent.CTRL_DOWN_MASK), ACTION.TOGGLE_DISPLAY_SEL0);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_W, KeyEvent.CTRL_DOWN_MASK+KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_CONTAINER_TO_SEL0);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_W, KeyEvent.SHIFT_DOWN_MASK+KeyEvent.ALT_DOWN_MASK), ACTION.ADD_CHILDREN_TO_SEL0);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_TO_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.ALT_DOWN_MASK), ACTION.REM_FROM_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.ALT_GRAPH_DOWN_MASK), ACTION.REM_ALL_FROM_SEL1);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.CTRL_DOWN_MASK), ACTION.TOGGLE_DISPLAY_SEL1);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.CTRL_DOWN_MASK+KeyEvent.SHIFT_DOWN_MASK), ACTION.ADD_CONTAINER_TO_SEL1);
+                keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.SHIFT_DOWN_MASK+KeyEvent.ALT_DOWN_MASK), ACTION.ADD_CHILDREN_TO_SEL1);
 
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_B, 0), INCREASE_BRUSH_SIZE);
                 keyMapAction.put(KeyStroke.getKeyStroke(KeyEvent.VK_N, 0), DECREASE_BRUSH_SIZE);
@@ -387,8 +395,8 @@ public class Shortcuts {
             NAV_PREV, NAV_NEXT,
             "<b>Selections</b>",
             "<em>Active selections are set through right-click menu on selections</em>",
-            TOGGLE_DISPLAY_SEL0, ADD_TO_SEL0, REM_FROM_SEL0, REM_ALL_FROM_SEL0,
-            TOGGLE_DISPLAY_SEL1, ADD_TO_SEL1, REM_FROM_SEL1, REM_ALL_FROM_SEL1,
+            TOGGLE_DISPLAY_SEL0, ADD_TO_SEL0, ADD_CONTAINER_TO_SEL0, ADD_CHILDREN_TO_SEL0, REM_FROM_SEL0, REM_ALL_FROM_SEL0,
+            TOGGLE_DISPLAY_SEL1, ADD_TO_SEL1, ADD_CONTAINER_TO_SEL1, ADD_CHILDREN_TO_SEL1, REM_FROM_SEL1, REM_ALL_FROM_SEL1,
             "<b>Manual Curation: all action are performed on active image</b>", TOGGLE_SAFE_MODE,
             "<b>Object Edition:</b>",
             DELETE, DELETE_AFTER_FRAME, PRUNE, TOGGLE_CREATION_TOOL, CREATE, MANUAL_CREATE, MANUAL_CREATE_MERGE, MANUAL_ERASE, MANUAL_SPLIT, MANUAL_SPLIT_SLICE, MERGE, MERGE_Z, SPLIT, SPLIT_UP, SPLIT_DOWN, SPLIT_UP_DOWN, POST_FILTER, POST_FILTER_2, INCREASE_BRUSH_SIZE, DECREASE_BRUSH_SIZE,

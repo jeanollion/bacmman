@@ -59,6 +59,17 @@ public class ProcessingOptimizer {
         this.objectClassIdx = objectClassIdx;
         this.tracks = tracks;
         if (!ProcessingSteps.supported(this.pipeline.instantiatePlugin())) throw new IllegalArgumentException("The segmentation and tracking steps of the processing pipeline cannot be run separately");
+        for (CuratedTracks.Track t : tracks) monitor.register(t.parentTrack); // cancellation within an evaluation, progress of an evaluation
+    }
+
+    /** within a search, cancellation stops the current evaluation (see {@link EvaluationMonitor}); evaluations outside a search (e.g. on evaluation data after a cancellation) are completed */
+    volatile boolean searching;
+    final EvaluationMonitor monitor = new EvaluationMonitor(() -> cancelled && searching);
+
+    /** @param listener receives the progress within the current evaluation (e.g. frames segmented, step of the tracking) */
+    public ProcessingOptimizer setDetailListener(Consumer<String> listener) {
+        monitor.setListener(listener);
+        return this;
     }
 
     /**
@@ -80,6 +91,8 @@ public class ProcessingOptimizer {
         public final double bestScore;
         /** values of the optimized parameters (name: value or choice) */
         public final Map<String, Object> values;
+        /** evaluation of the configuration at the start of the stage (reference: a configuration is better if its score is lower) */
+        public boolean initial;
         /** values of the optimized parameters by path in the processing chain (see {@link ParameterSpec#getPath()}); null when unknown (e.g. progress read from the history of a remote run) */
         public Map<List<String>, Object> pathValues;
 
@@ -561,10 +574,19 @@ public class ProcessingOptimizer {
         java.util.function.Supplier<ObjectiveScore> obj = objective;
         int[] stageCount = new int[1];
         double[] stageBest = new double[]{Double.POSITIVE_INFINITY};
+        boolean[] initialEvaluation = new boolean[1];
         objective = () -> {
             if (cancelled) throw new OptimizationCancelledException();
             derived.forEach(d -> d.applyDerived(pipeline));
-            ObjectiveScore r = obj.get();
+            monitor.startEvaluation(tracks.stream().mapToInt(t -> t.parentTrack.size()).sum());
+            ObjectiveScore r;
+            try {
+                r = obj.get();
+            } catch (RuntimeException e) { // cancelled within the evaluation (possibly wrapped, e.g. by a parallel execution)
+                OptimizationCancelledException c = EvaluationMonitor.cancellationCause(e);
+                if (c != null) throw c;
+                throw e;
+            }
             ++evaluationCount;
             ++stageCount[0];
             if (r.value < stageBest[0]) stageBest[0] = r.value;
@@ -579,6 +601,7 @@ public class ProcessingOptimizer {
                 }
                 Progress p = new Progress(stage, evaluationCount, stageCount[0], r, stageBest[0], values);
                 p.pathValues = pathValues;
+                p.initial = initialEvaluation[0];
                 progressListener.accept(p);
             }
             return r;
@@ -590,10 +613,28 @@ public class ProcessingOptimizer {
         List<CompassSearch.Evaluation> history = new ArrayList<>();
         Map<ParameterSpec, Object> best = new LinkedHashMap<>();
         double[] bestScore = new double[]{Double.POSITIVE_INFINITY};
+        searching = true;
         try {
+            if (!opt.isEmpty()) { // configuration at the start: reference score (the result is never worse on the optimization data)
+                initialEvaluation[0] = true;
+                ObjectiveScore init;
+                try {
+                    init = objective.get();
+                } finally {
+                    initialEvaluation[0] = false;
+                }
+                bestScore[0] = init.value;
+                for (ParameterSpec s : opt) {
+                    if (!s.isActive(pipeline)) continue;
+                    best.put(s, s.isChoice(pipeline) ? s.resolveChoice(pipeline).getSelectedItem() : (Object) s.resolve(pipeline).getDoubleValue());
+                }
+                logger.accept(stage + ": current configuration: score " + init.value);
+            }
             explore(opt, 0, new LinkedHashMap<>(), initial, stage, objective, history, best, bestScore);
         } catch (OptimizationCancelledException e) {
             logger.accept(stage + ": cancelled after " + stageCount[0] + " evaluations");
+        } finally {
+            searching = false;
         }
         // restore best
         best.forEach((s, v) -> {
@@ -621,6 +662,9 @@ public class ProcessingOptimizer {
         }
         // leaf: all choices set -> numerical search
         List<ParameterSpec> numeric = specs.stream().filter(s -> s.isActive(pipeline) && !s.isChoice(pipeline)).collect(Collectors.toList());
+        List<ParameterSpec> numericAll = numeric;
+        numeric = new ArrayList<>(numeric); // influencing parameters first: each pass of the search moves them before the parameters they influence
+        numeric.sort(Comparator.comparingInt(s -> numericAll.stream().anyMatch(o -> o.influences(s)) ? 1 : 0));
         for (ParameterSpec s : numeric) if (initial.containsKey(s)) s.resolve(pipeline).setValue(initial.get(s));
         String prefix = stage + (choices.isEmpty() ? "" : " " + describe(new LinkedHashMap<>(choices)));
         double score;
@@ -632,6 +676,7 @@ public class ProcessingOptimizer {
             history.add(new CompassSearch.Evaluation(new double[0], score));
         } else {
             List<TunableParameter> params = numeric.stream().map(s -> s.tunable(pipeline)).collect(Collectors.toList());
+            for (int i = 0; i < numeric.size(); ++i) for (int j = 0; j < numeric.size(); ++j) if (numeric.get(i).influences(numeric.get(j))) params.get(i).influenced.add(params.get(j));
             if (minRelativeImprovement > 0 && getParameterSearch() instanceof bacmman.plugins.plugins.optimization.CompassParameterSearch) ((bacmman.plugins.plugins.optimization.CompassParameterSearch) getParameterSearch()).setMinRelativeImprovement(minRelativeImprovement);
             List<CompassSearch.Evaluation> leaf = new ArrayList<>(); // evaluations of this leaf, kept if the search is cancelled
             List<CompassSearch.Evaluation> h;

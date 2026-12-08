@@ -148,17 +148,40 @@ public class OptimizationLibrary {
      * @return whether the run was added
      */
     public boolean publish(OptimizationRun run) {
+        return publish(run, null);
+    }
+
+    /**
+     * @param itemId item of the library that holds the best configuration saved during the run (see {@link #publishOrUpdate}), updated with the optimized processing chain; null: a new item is created
+     */
+    public boolean publish(OptimizationRun run, String itemId) {
         if (run.optimizedValues.isEmpty() || !(run.status == OptimizationRun.STATUS.DONE || run.status == OptimizationRun.STATUS.CANCELLED)) return false;
         try {
             JSONObject content = readProcessingChain(run.objectClass, run.name, PROCESSING_FILE);
             if (content == null) return false;
-            bacmman.github.gist.GistConfiguration g = new bacmman.github.gist.GistConfiguration(LIBRARY_FOLDER, run.name.replace("_", "-"), describe(run), content, bacmman.github.gist.GistConfiguration.TYPE.PROCESSING);
-            g.createNewGist(getLibraryRepository(run.objectClass));
+            publishOrUpdate(run.objectClass, itemId, run.name, describe(run), content);
             return true;
         } catch (Exception e) {
             logger.error("Could not add run {} to the configuration library", run.name, e);
             return false;
         }
+    }
+
+    /**
+     * Adds a processing chain to the configuration library of {@param objectClass}, or updates the item {@param itemId} if it exists (e.g. best configuration of a run in progress, updated when it improves)
+     * @return id of the item
+     */
+    public String publishOrUpdate(String objectClass, String itemId, String name, String description, JSONObject processingChain) throws IOException {
+        bacmman.github.gist.LocalRepository repo = getLibraryRepository(objectClass);
+        bacmman.github.gist.GistConfiguration g = new bacmman.github.gist.GistConfiguration(LIBRARY_FOLDER, name.replace("_", "-"), description, processingChain, bacmman.github.gist.GistConfiguration.TYPE.PROCESSING);
+        if (itemId != null && repo.exists(itemId)) {
+            Map<String, String> files = new HashMap<>();
+            files.put(g.getFileName(), processingChain.toJSONString());
+            repo.update(itemId, description, null, files);
+            return itemId;
+        }
+        g.createNewGist(repo);
+        return g.getID();
     }
 
     /**

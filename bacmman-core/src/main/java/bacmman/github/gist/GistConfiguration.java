@@ -583,7 +583,8 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
         }
     }
 
-    private String getFileName() {
+    /** @return name of the file of the configuration in its repository */
+    public String getFileName() {
         return PREFIX+type.shortName +"_"+folder+"_"+name+".json";
     }
 

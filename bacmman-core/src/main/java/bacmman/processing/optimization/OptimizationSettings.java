@@ -415,6 +415,10 @@ public class OptimizationSettings {
         List<Resolved> res = new ArrayList<>();
         Set<List<String>> done = new HashSet<>();
         for (OptimizationHints.Entry h : OptimizationHints.collect(root)) {
+            if (!h.hint.isTunable()) { // never optimized: user settings ignored
+                done.add(h.spec.getPath());
+                continue;
+            }
             Entry e = entries.get(h.spec.getPath());
             if (e != null && isStale(root, e)) e = null;
             ParameterSpec spec = h.spec;

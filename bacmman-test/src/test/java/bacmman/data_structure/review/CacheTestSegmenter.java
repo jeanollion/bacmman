@@ -23,7 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class CacheTestSegmenter implements Segmenter, Optimizable {
     public static final Set<Path> CACHE_DIRECTORIES = ConcurrentHashMap.newKeySet();
-    BoundedNumberParameter threshold = new BoundedNumberParameter("Threshold", 1, 10, 0, 200);
+    BoundedNumberParameter threshold = new BoundedNumberParameter("Threshold", 1, 10, 0, 200).setEmphasized(true); // main parameter: selected by default
 
     @Override
     public RegionPopulation runSegmenter(Image input, int objectClassIdx, SegmentedObject parent) {

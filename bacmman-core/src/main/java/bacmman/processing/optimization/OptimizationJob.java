@@ -94,6 +94,14 @@ public class OptimizationJob implements Runnable {
         return this;
     }
 
+    Consumer<String> detailListener;
+
+    /** @param listener receives the progress within the current evaluation (frames processed, step of the processing) */
+    public OptimizationJob setDetailListener(Consumer<String> listener) {
+        this.detailListener = listener;
+        return this;
+    }
+
     public OptimizationJob setLogger(Consumer<String> log) {
         this.log = log;
         return this;
@@ -205,6 +213,60 @@ public class OptimizationJob implements Runnable {
     /**
      * Adds the processing chain at the start of the run to the configuration library of the object class (unless an identical chain is already there), so that it can be restored
      */
+    /** values of the best configuration found so far (all stages): saved in the library during the run */
+    final Map<List<String>, Object> bestSoFar = new LinkedHashMap<>();
+    String libraryItemId;
+    long lastLibraryWrite;
+    /** interval between two updates of the best configuration in the library during the run */
+    static final long LIBRARY_WRITE_INTERVAL = 10000;
+    Runnable libraryListener;
+
+    /** @param listener called when the best configuration of the run is first added to the library (during the run) */
+    public OptimizationJob setLibraryListener(Runnable listener) {
+        this.libraryListener = listener;
+        return this;
+    }
+
+    /**
+     * New best configuration of a stage: its values are recorded, and the best configuration of the run (all stages) is saved in the library of the object class (one item per run, updated at most every {@link #LIBRARY_WRITE_INTERVAL} ms)
+     */
+    void saveBestSoFar(ProcessingOptimizer.Progress p) {
+        if (p.initial || p.pathValues == null || p.score == null || p.score.value > p.bestScore) return;
+        synchronized (bestSoFar) {
+            bestSoFar.putAll(p.pathValues);
+        }
+        long t = System.currentTimeMillis();
+        if (t - lastLibraryWrite < LIBRARY_WRITE_INTERVAL) return;
+        lastLibraryWrite = t;
+        try {
+            boolean created = libraryItemId == null;
+            libraryItemId = library.publishOrUpdate(run.objectClass, libraryItemId, run.name, "Optimization run " + run.name + " in progress: best configuration so far (" + p.stage + ", score " + String.format("%.5g", p.bestScore) + ", evaluation " + p.evaluation + ")", bestChain());
+            if (created) {
+                log.accept("best configuration so far saved in the library of " + run.objectClass + " (" + run.name + "; updated during the run)");
+                if (libraryListener != null) libraryListener.run();
+            }
+        } catch (Exception e) {
+            logger.error("Could not save the best configuration in the library", e);
+        }
+    }
+
+    /** @return the processing chain of the run with the best values found so far */
+    org.json.simple.JSONObject bestChain() {
+        ProcessingChain c = new ProcessingChain(chain.getName());
+        c.setContentFrom(chain);
+        synchronized (bestSoFar) {
+            OptimizationRun.setValues(c, bestSoFar);
+        }
+        return (org.json.simple.JSONObject) c.toJSONEntry();
+    }
+
+    /** number of curated objects of the run (all curated data), -1 before they are loaded */
+    volatile int curatedObjects = -1;
+
+    public int getCuratedObjectCount() {
+        return curatedObjects;
+    }
+
     public synchronized void publishInitialChain() {
         if (initialPublished) return;
         initialPublished = true;
@@ -237,6 +299,7 @@ public class OptimizationJob implements Runnable {
             // curated data: each set is used for the segmentation stage, the tracking stage or both
             ProcessingPipeline.PARENT_TRACK_MODE trackMode = ProcessingPipeline.parentTrackMode(pipeline.instantiatePlugin());
             List<CuratedTracks.Track> segTrain = new ArrayList<>(), segTest = new ArrayList<>(), trackTrain = new ArrayList<>(), trackTest = new ArrayList<>();
+            Set<CuratedTracks.Track> allTracks = new LinkedHashSet<>();
             for (CuratedSetReference ref : run.curatedSets) {
                 CuratedTracks ct = ref.load(db, opened, run.objectClassIdx, trackMode);
                 List<CuratedTracks.Track> train = new ArrayList<>(), test = new ArrayList<>();
@@ -247,11 +310,20 @@ public class OptimizationJob implements Runnable {
                     case TEST:
                         test.addAll(ct.getTracks());
                         break;
+                    case TRAIN_AND_TEST:
+                        train.addAll(ct.getTracks());
+                        test.addAll(ct.getTracks());
+                        log.accept("curated data " + ref + ": used for both optimization and evaluation: the evaluation scores are optimistic (they do not show how the parameters perform on other data)");
+                        break;
                     default:
-                        List<List<CuratedTracks.Track>> split = ct.getTracks().size() > 1 ? ct.split() : Arrays.asList(ct.getTracks(), Collections.emptyList());
+                        List<List<CuratedTracks.Track>> split = ct.getTracks().size() > 1 ? ct.stableSplit() : Arrays.asList(ct.getTracks(), Collections.emptyList()); // stable: tracks added to the curated data do not move the others
                         train.addAll(split.get(0));
                         test.addAll(split.get(1));
                 }
+                Set<CuratedTracks.Track> setTracks = new LinkedHashSet<>(train);
+                setTracks.addAll(test); // the same tracks can be used for optimization and evaluation (TRAIN_AND_TEST)
+                allTracks.addAll(setTracks);
+                log.accept(String.format("curated data %s: %d tracks (%d curated objects): %d for optimization, %d for evaluation", ref, setTracks.size(), setTracks.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum(), train.size(), test.size()));
                 if (ref.use.segmentation()) {
                     segTrain.addAll(train);
                     segTest.addAll(test);
@@ -261,6 +333,7 @@ public class OptimizationJob implements Runnable {
                     trackTest.addAll(test);
                 }
             }
+            curatedObjects = allTracks.stream().mapToInt(CuratedTracks.Track::groundTruthObjects).sum();
             OptimizationSettings settings = run.settings;
             ProcessingSteps.MODE mode = ProcessingSteps.getMode(pipeline.instantiatePlugin());
             if (mode == null) throw new IllegalArgumentException("The processing pipeline cannot be optimized");
@@ -301,6 +374,7 @@ public class OptimizationJob implements Runnable {
                 if (trackProblem instanceof TrackingProblem) o.setTrackingObjective(((TrackingProblem) trackProblem).getObjective());
                 o.setLogger(log);
                 o.setProgressListener(p -> {
+                    saveBestSoFar(p);
                     try {
                         synchronized (h) {
                             h.write(p.evaluation + ";" + p.stage + ";" + p.stageEvaluation + ";" + p.score.value + ";" + p.bestScore + ";" + new org.json.simple.JSONObject(p.values).toJSONString() + ";" + new org.json.simple.JSONObject(p.score.metrics).toJSONString() + "\n");
@@ -317,6 +391,7 @@ public class OptimizationJob implements Runnable {
                     checkControl(p);
                 });
                 if (fcache != null) o.setPreFilterCache(fcache);
+                if (detailListener != null) o.setDetailListener(detailListener);
                 optimizer = o;
                 current = o.getPipeline();
                 if (cancelled) o.cancel();
@@ -375,7 +450,14 @@ public class OptimizationJob implements Runnable {
             } catch (IOException e) {
                 logger.error("Could not write run file", e);
             }
-            if (library.publish(run)) log.accept("optimized processing chain added to the library of " + run.objectClass + " (" + run.name + ")");
+            if (library.publish(run, libraryItemId)) log.accept("optimized processing chain " + (libraryItemId == null ? "added to" : "updated in") + " the library of " + run.objectClass + " (" + run.name + ")");
+            else if (libraryItemId != null) { // e.g. failed run: the best configuration saved during the run is kept
+                try {
+                    library.publishOrUpdate(run.objectClass, libraryItemId, run.name, "Optimization run " + run.name + " " + run.status.name().toLowerCase() + ": best configuration found before it stopped", bestChain());
+                } catch (Exception e) {
+                    logger.error("Could not update the library", e);
+                }
+            }
             for (MasterDAO<?, ?> o : opened.values()) {
                 try {
                     o.clearCache(true, true, true);

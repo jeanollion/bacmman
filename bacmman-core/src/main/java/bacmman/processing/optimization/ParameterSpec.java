@@ -27,6 +27,8 @@ public class ParameterSpec {
     Boolean log;
     List<String> sourcePath;
     double ratio = 1;
+    /** paths of the parameters influenced by this one (or of parameters that contain them), see {@link OptimizationHint#influences} */
+    final List<List<String>> influenced = new ArrayList<>();
 
     /**
      * @param path names of the parameters from a child of the root to the parameter (included)
@@ -248,7 +250,27 @@ public class ParameterSpec {
         if (!(hi > lo)) throw new IllegalArgumentException("Parameter " + name + ": empty optimization range [" + lo + "; " + hi + "]");
         boolean logScale = log != null ? log : (min == null && max == null && lo > 0);
         if (logScale && lo <= 0) logScale = false;
-        return new TunableParameter(name, lo, hi, logScale, integer, p::getDoubleValue, p::setValue);
+        // validity: the parameter and the parameters that contain it within its plugin (e.g. Min ≤ Max of a range of values)
+        List<Parameter> chain = new ArrayList<>();
+        for (Object cur = p; cur instanceof Parameter && !(cur instanceof PluginParameter) && cur != root; cur = ((Parameter) cur).getParent()) chain.add((Parameter) cur);
+        return new TunableParameter(name, lo, hi, logScale, integer, p::getDoubleValue, p::setValue).setValidity(() -> chain.stream().allMatch(Parameter::isValid));
+    }
+
+    /** @return paths of the parameters influenced by this one (or of parameters that contain them) */
+    public List<List<String>> getInfluenced() {
+        return Collections.unmodifiableList(influenced);
+    }
+
+    public ParameterSpec addInfluenced(List<String> path) {
+        if (!influenced.contains(path)) influenced.add(new ArrayList<>(path));
+        return this;
+    }
+
+    /** @return whether changing this parameter changes the meaning of {@param other} (declared influence on {@param other} or on a parameter that contains it) */
+    public boolean influences(ParameterSpec other) {
+        if (other == this) return false;
+        for (List<String> ip : influenced) if (other.path.size() >= ip.size() && other.path.subList(0, ip.size()).equals(ip)) return true;
+        return false;
     }
 
     public JSONObject toJSONEntry() {
@@ -271,6 +293,15 @@ public class ParameterSpec {
             res.put("relativeTo", sp);
             res.put("ratio", ratio);
         }
+        if (!influenced.isEmpty()) {
+            JSONArray inf = new JSONArray();
+            for (List<String> ip : influenced) {
+                JSONArray a = new JSONArray();
+                a.addAll(ip);
+                inf.add(a);
+            }
+            res.put("influences", inf);
+        }
         return res;
     }
 
@@ -292,6 +323,11 @@ public class ParameterSpec {
             for (Object o : (JSONArray) json.get("relativeTo")) sp.add((String) o);
             res.sourcePath = sp;
             res.ratio = ((Number) json.get("ratio")).doubleValue();
+        }
+        if (json.containsKey("influences")) for (Object o : (JSONArray) json.get("influences")) {
+            List<String> ip = new ArrayList<>();
+            for (Object e : (JSONArray) o) ip.add((String) e);
+            res.influenced.add(ip);
         }
         return res;
     }

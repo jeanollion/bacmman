@@ -14,6 +14,26 @@ public class TunableParameter {
     final boolean log, integer;
     final DoubleSupplier getter;
     final Consumer<Double> setter;
+    /** parameters whose meaning changes with this one: re-tuned by the search when this parameter moves (see {@link OptimizationHint#influences}) */
+    public final java.util.List<TunableParameter> influenced = new java.util.ArrayList<>();
+    /** validity of the configuration that contains this parameter (e.g. Min ≤ Max of a range): checked after the values are set, invalid values are not evaluated */
+    java.util.function.BooleanSupplier validity = () -> true;
+
+    public TunableParameter setValidity(java.util.function.BooleanSupplier validity) {
+        this.validity = validity == null ? () -> true : validity;
+        return this;
+    }
+
+    /** @return whether the current value (with the values of the other parameters) gives a valid configuration */
+    public boolean isValid() {
+        return validity.getAsBoolean();
+    }
+
+    /** @return whether all {@param parameters} have valid values */
+    public static boolean allValid(java.util.List<TunableParameter> parameters) {
+        for (TunableParameter p : parameters) if (!p.isValid()) return false;
+        return true;
+    }
 
     /**
      * @param log logarithmic scale (min must be &gt; 0): suited to costs and weights that span orders of magnitude

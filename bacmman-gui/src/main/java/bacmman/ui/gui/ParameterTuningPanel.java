@@ -1,6 +1,7 @@
 package bacmman.ui.gui;
 
 import bacmman.ui.gui.objects.CollapsiblePanel;
+import static bacmman.plugins.Hint.formatHint;
 
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.ProcessingChain;
@@ -66,7 +67,7 @@ public class ParameterTuningPanel {
             int r = rowAtPoint(e.getPoint());
             if (r < 0 || r >= fitModel.fits.size()) return null;
             OptimizationSettings.Fit f = fitModel.fits.get(r);
-            return "<html><b>" + String.join(" / ", f.path) + "</b><br>" + (f.status == null ? "fitted for the current settings" : f.status) + "</html>";
+            return formatHint("<b>" + String.join(" / ", f.path) + "</b><br>" + (f.status == null ? "fitted for the current settings" : f.status));
         }
     };
     final JTable parameterTable = new JTable(parameterModel) {
@@ -94,7 +95,7 @@ public class ParameterTuningPanel {
         @Override
         public String getToolTipText(java.awt.event.MouseEvent e) {
             int row = rowAtPoint(e.getPoint());
-            if (parameterModel.res(row) == null) return row >= 0 && row < parameterModel.items.size() ? "<html>Plugin <b>" + parameterModel.items.get(row) + "</b><br>" + parameterModel.headerPaths.getOrDefault(row, "") + "</html>" : null;
+            if (parameterModel.res(row) == null) return row >= 0 && row < parameterModel.items.size() ? formatHint("Plugin <b>" + parameterModel.items.get(row) + "</b><br>" + parameterModel.headerPaths.getOrDefault(row, "")) : null;
             return parameterHint(parameterModel.res(row));
         }
     };
@@ -132,10 +133,19 @@ public class ParameterTuningPanel {
     boolean restartPending, hitlRunStarted;
     /** reason of the pending restart of the HITL optimization (logged) */
     String restartReason = "curated data changed";
+    /** changes of the curated selections since the last (re)start: selection → objects added or modified, removed */
+    final Map<String, int[]> curationChanges = new LinkedHashMap<>();
+    /** curated objects changed since the HITL run started (position:id), and whether the next restart is required (configuration changed) */
+    final Set<String> pendingCuratedObjects = new HashSet<>();
+    /** status of the run (stage, evaluation, best score), completed by the progress within the current evaluation */
+    String statusBase;
+    boolean restartForced;
+    final JSpinner restartPercent = new JSpinner(new SpinnerNumberModel(10, 0, 100, 1));
     /** configuration of the running optimization (object class, copy of its processing chain, updated by the HITL copies): changes made by the user during the run are detected by comparison */
     int runObjectClass = -1;
     Object runReference;
     boolean configurationWarned;
+    final JCheckBox emphasizedOnly = new JCheckBox("Main parameters only", true);
     final javax.swing.Timer configurationTimer = new javax.swing.Timer(2000, e -> checkConfiguration());
     bacmman.data_structure.SelectionTracker.Listener curationListener;
     // library
@@ -143,12 +153,18 @@ public class ParameterTuningPanel {
     bacmman.ui.gui.configurationIO.ConfigurationLibrary configurationLibrary;
 
     public ParameterTuningPanel() {
-        objectClass.setToolTipText("Object class whose processing parameters are optimized");
-        executor.setToolTipText("Local: background thread of this application. A remote host (see Hosts…): the job runs over ssh on that host and survives this application");
+        objectClass.setToolTipText(formatHint("Object class whose processing parameters are optimized"));
+        executor.setToolTipText(formatHint("Local: background thread of this application. A remote host (see Hosts…): the job runs over ssh on that host and survives this application"));
         JButton hosts = new JButton("Hosts…");
-        hosts.setToolTipText("Remote hosts (ssh): add, edit, install bacmman, check");
+        hosts.setToolTipText(formatHint("Remote hosts (ssh): add, edit, install bacmman, check"));
         hosts.addActionListener(e -> editHosts());
         objectClass.addActionListener(e -> loadObjectClass());
+        // state of the tab, recorded per dataset and object class (see saveState)
+        setModel.addTableModelListener(e -> saveState());
+        for (JComboBox<String> c : Arrays.asList(stageChoice, executor, frameAction, reviewMode)) c.addActionListener(e -> saveState());
+        stageChoice.addActionListener(e -> refreshParameters()); // the table shows the parameters of the selected stage(s)
+        for (JSpinner sp : new JSpinner[]{windowSize, contextFrames, reviewFolds, reviewThreshold}) sp.addChangeListener(e -> saveState());
+        reviewMissed.addActionListener(e -> saveState());
 
         // left: settings + parameters + curated sets
         JPanel left = new JPanel(new BorderLayout());
@@ -162,7 +178,14 @@ public class ParameterTuningPanel {
         left.add(selectors, BorderLayout.NORTH);
         JPanel params = new JPanel(new BorderLayout());
         parameterTable.setAutoCreateRowSorter(false);
-        parameterTable.getTableHeader().setToolTipText("<html><em>Opt.</em>: optimized. <em>Value</em>: current value in the processing chain (editable). <em>Min / Max / Log</em>: range of the search.<br><em>Choices</em>: choices tried for a choice parameter (double-click to edit). Hover a row for the help of the parameter</html>");
+        parameterTable.getTableHeader().setToolTipText(formatHint("Parameters that can be tuned by the selected stage(s) (see <em>Optimize</em>), grouped by plugin. Hover a row for the help of the parameter.<ul>"
+                + "<li><em>Opt.</em>: whether the parameter is tuned by the next run</li>"
+                + "<li><em>Parameter</em>: name; <em>A → B</em> means that changing A changes the meaning of B (e.g. smoothing scale and threshold on the smoothed image): when the search changes A, it re-adjusts B before judging the change</li>"
+                + "<li><em>Stage</em>: stage of the optimization that tunes it (segmentation or tracking)</li>"
+                + "<li><em>Value</em>: current value in the processing chain (editable)</li>"
+                + "<li><em>Min / Max</em>: range searched by the optimization</li>"
+                + "<li><em>Log</em>: the range is searched on a logarithmic scale (steps proportional to the value: suited to values spanning orders of magnitude, e.g. 0.1 to 10); otherwise on a linear scale</li>"
+                + "<li><em>Choices</em>: choices tried for a choice parameter (double-click to edit)</li></ul>"));
         parameterTable.getColumnModel().getColumn(0).setMaxWidth(40);
         parameterTable.getColumnModel().getColumn(1).setPreferredWidth(300);
         parameterTable.getColumnModel().getColumn(2).setPreferredWidth(90);
@@ -173,7 +196,11 @@ public class ParameterTuningPanel {
         fitTable.getColumnModel().getColumn(0).setMaxWidth(40);
         fitTable.getColumnModel().getColumn(1).setPreferredWidth(300);
         fitTable.getColumnModel().getColumn(2).setPreferredWidth(200);
-        fitTable.getTableHeader().setToolTipText("<html>Models stored in the processing chain that are <b>fitted</b> on the curated data (not tuned): selected models are fitted first, before the parameters are optimized,<br>then they are used by the optimization of the parameters. The object model is fitted before the link model (link features may use the object model).<br>A run with only models selected fits them and ends. By default, a model is selected if it is not fitted for the current settings</html>");
+        fitTable.getTableHeader().setToolTipText(formatHint("Models of the processing chain that are <b>fitted</b> on the curated data (computed directly, not searched):<ul>"
+                + "<li>selected models are fitted first, then used while the parameters are tuned</li>"
+                + "<li>the object model is fitted before the link model (link features may use the object model)</li>"
+                + "<li>a run with only models selected fits them and ends</li>"
+                + "<li>by default, a model is selected if it is not fitted for the current settings</li></ul>"));
         JScrollPane fitScroll = new JScrollPane(fitTable);
         fitScroll.setPreferredSize(new Dimension(380, 80));
         fitScroll.setMinimumSize(new Dimension(200, 70));
@@ -183,7 +210,7 @@ public class ParameterTuningPanel {
         params.add(fitParams, BorderLayout.CENTER);
         JPanel paramButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton prune = new JButton("Prune stale entries");
-        prune.setToolTipText("<html>Removes the optimization settings of parameters that do not exist anymore in the processing chain<br>(e.g. after a change of plugin), and of plugins whose optimization parameters are not used anymore</html>");
+        prune.setToolTipText(formatHint("<html>Removes the optimization settings of parameters that do not exist anymore in the processing chain<br>(e.g. after a change of plugin), and of plugins whose optimization parameters are not used anymore</html>"));
         prune.addActionListener(e -> {
             ProcessingChain pc = chain();
             if (pc == null) return;
@@ -192,13 +219,19 @@ public class ParameterTuningPanel {
             refreshParameters();
         });
         JButton resetEntry = new JButton("Reset selected to hint");
-        resetEntry.setToolTipText("<html>Removes the user settings (selection, range, log scale, choices) of the selected rows:<br>the hints of the plugins apply again</html>");
+        resetEntry.setToolTipText(formatHint("<html>Removes the user settings (selection, range, log scale, choices) of the selected rows:<br>the hints of the plugins apply again</html>"));
         resetEntry.addActionListener(e -> {
             ProcessingChain pc = chain();
             if (pc == null) return;
             for (int r : parameterTable.getSelectedRows()) if (parameterModel.res(r) != null) pc.getOptimizationSettings().removeEntry(parameterModel.res(r).spec.getPath());
             refreshParameters();
         });
+        emphasizedOnly.setToolTipText(formatHint("<html>Shows only the main parameters (those shown in the simple mode of the configuration), and the parameters selected for tuning.<br>By default, only main parameters are selected for tuning</html>"));
+        emphasizedOnly.addActionListener(e -> {
+            refreshParameters();
+            saveState();
+        });
+        paramButtons.add(emphasizedOnly);
         paramButtons.add(prune);
         paramButtons.add(resetEntry);
         paramButtons.add(staleLabel);
@@ -209,11 +242,14 @@ public class ParameterTuningPanel {
         sets.add(setScroll, BorderLayout.CENTER);
         JPanel setButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton addSel = new JButton("Selection…"), addPos = new JButton("Positions…"), addOther = new JButton("Other dataset…"), removeSet = new JButton("Remove");
-        addSel.setToolTipText("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>");
-        addPos.setToolTipText("Adds positions of the dataset whose objects are all curated");
-        addOther.setToolTipText("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>Object classes of the other dataset are mapped to those of this dataset, and the curated tracks are extracted<br>(objects, links and images of the curated frames only) to a small dataset in Optimization/training_sets</html>");
-        removeSet.setToolTipText("Removes the selected curated data from the list (nothing is deleted)");
-        setTable.setToolTipText("<html>Curated data. <em>Use</em>: stage(s) that use it (segmentation, tracking, both). <em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation).<br><em>Role</em>:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        addSel.setToolTipText(formatHint("<html>Adds a selection of the dataset as curated data: whole parent tracks (e.g. microchannels / bacteria)<br>or objects of a class containing the curated objects. Their objects and links are considered ground truth</html>"));
+        addPos.setToolTipText(formatHint("Adds positions of the dataset whose objects are all curated"));
+        addOther.setToolTipText(formatHint("<html>Adds curated data from another dataset (additional training set): a selection or all positions.<br>Object classes of the other dataset are mapped to those of this dataset, and the curated tracks are extracted<br>(objects, links and images of the curated frames only) to a small dataset in Optimization/training_sets</html>"));
+        removeSet.setToolTipText(formatHint("Removes the selected curated data from the list (nothing is deleted)"));
+        setTable.setToolTipText(formatHint("Curated data used by the optimization:<ul>"
+                + "<li><em>Use</em>: stage(s) that use it (segmentation, tracking, both)</li>"
+                + "<li><em>Excluded frames</em>: e.g. 0-4,10 (ignored by the evaluation)</li>"
+                + "<li><em>Role</em>: TRAIN: parameters are optimized on it; TEST: only used to evaluate the optimized parameters; SPLIT: parent tracks are divided between optimization and evaluation (a track stays on its side when tracks are added); TRAIN_AND_TEST: the same data is used to optimize and to evaluate. Not recommended (the evaluation is optimistic: it does not show how the parameters perform on other data), but it allows working with a small curated dataset</li></ul>"));
         setTable.getColumnModel().getColumn(4).setCellEditor(new DefaultCellEditor(new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new))));
         addSel.addActionListener(e -> addSelection());
         addPos.addActionListener(e -> addPositions());
@@ -246,12 +282,15 @@ public class ParameterTuningPanel {
         JPanel right = new JPanel(new BorderLayout());
         JPanel runPanel = new JPanel(new BorderLayout());
         JPanel runButtons = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        run.setToolTipText("<html>Starts the optimization in the background (locally or on the selected host). The processing chain at start is stored in the library (unless already there).<br>The processing chain is copied at start: the configuration is only changed when a result is applied; changes of the processing chain during the run are not used (a warning is shown; in HITL mode the optimization restarts)</html>");
-        pause.setToolTipText("Pauses / resumes the optimization after the current evaluation");
-        cancel.setToolTipText("Stops the optimization after the current evaluation: the best values evaluated so far are kept and stored in the library");
-        plot.setToolTipText("Score of each evaluation (dots) and best score of the current stage (line); lower is better");
+        run.setToolTipText(formatHint("Starts the optimization in the background (locally or on the selected host).<ul>"
+                + "<li>the processing chain at start is stored in the library (unless already there)</li>"
+                + "<li>the run works on a copy of the processing chain: the configuration is only changed when a result is applied</li>"
+                + "<li>changes of the processing chain during the run are not used: a warning is shown (in HITL mode the optimization restarts)</li></ul>"));
+        pause.setToolTipText(formatHint("Pauses / resumes the optimization after the current evaluation"));
+        cancel.setToolTipText(formatHint("Stops the optimization: the evaluation in progress is interrupted (frame by frame during the segmentation; during the tracking for the spot trackers, linking included); the best values evaluated so far are kept and stored in the library"));
+        plot.setToolTipText(formatHint("Score of each evaluation (dots) and best score of the current stage (line); lower is better"));
         run.addActionListener(e -> startRun());
-        addTask.setToolTipText("<html>Adds this optimization (object class, stage(s), curated data, settings, execution host) to the task list of the Home tab,<br>so that several optimizations are run one after the other (Run Selected Tasks)</html>");
+        addTask.setToolTipText(formatHint("<html>Adds this optimization (object class, stage(s), curated data, settings, execution host) to the task list of the Home tab,<br>so that several optimizations are run one after the other (Run Selected Tasks)</html>"));
         addTask.addActionListener(e -> addToTaskList());
         pause.addActionListener(e -> togglePause());
         cancel.addActionListener(e -> cancelRun());
@@ -261,7 +300,7 @@ public class ParameterTuningPanel {
         executorRow.add(hosts);
         runButtons.setLayout(new FlowLayout(FlowLayout.LEFT, 4, 2));
         JButton attach = new JButton("Attach remote run…");
-        attach.setToolTipText("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends");
+        attach.setToolTipText(formatHint("Follows a run started on a remote host (e.g. in a previous session): progress is shown and its result is added to the library when it ends"));
         attach.addActionListener(e -> attachRun());
         executorRow.add(attach);
         runButtons.add(run);
@@ -269,38 +308,53 @@ public class ParameterTuningPanel {
         runButtons.add(pause);
         runButtons.add(cancel);
         runButtons.add(status);
-        JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        hitl.setToolTipText("<html><b>Human-in-the-loop mode</b>: each new best configuration found by the running optimization is copied to the processing chain of the dataset<br>(the processing chain at the start of each run is stored in the library).<br>When the curated selections change (objects added, removed or edited), or when the processing chain is edited, the optimization restarts from the current configuration on the current curated data.<br>A new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</html>");
+        JPanel hitlRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2)), nextFramesRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
+        hitl.setToolTipText(formatHint("<b>Human-in-the-loop mode</b>: the processing chain follows the optimization while you curate.<ul>"
+                + "<li>each configuration better than the current one (scored at the start of each stage) is copied to the processing chain of the dataset; the processing chain at the start of each run is stored in the library</li>"
+                + "<li>when the processing chain is edited, the optimization restarts from the current configuration</li>"
+                + "<li>when the curated selections change (objects added, removed or edited), the changes accumulate: the optimization restarts on the updated data once they reach the percentage set next to this box, or when it ends (the changes are written in the log)</li>"
+                + "<li>a new configuration also restarts the background processing of the next frames, after the frame where objects were edited last</li></ul>"));
         hitl.addActionListener(e -> setHITL(hitl.isSelected()));
-        frameAction.setToolTipText("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")");
-        windowSize.setToolTipText("Number of frames processed (and written) at once");
-        contextFrames.setToolTipText("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>");
-        nextFrames.setToolTipText("<html>Segments and / or tracks, in the background and by windows of frames, the frames that follow:<ul><li>the displayed frame of the active hyperstack</li><li>the last selected object of the active kymograph</li></ul>until the end of the parent track. Frames containing curated objects, and frames edited during the processing, are not modified;<br>a window is computed again if objects of its frames are edited during its computation. Track post-filters are applied one window later (tracks continue in the next window).<br>Pre-filtered images are computed once (on the whole parent track if a track pre-filter requires it) and cached until stopped.<br>Shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + " (stop: " + shortcut(bacmman.ui.Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, "alt + G") + ")</html>");
-        stopFrames.setToolTipText("Stops the background processing of the next frames (frames already written are kept)");
+        frameAction.setToolTipText(formatHint("Action of the background processing of the next frames (shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + ")"));
+        windowSize.setToolTipText(formatHint("Number of frames processed (and written) at once"));
+        contextFrames.setToolTipText(formatHint("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>"));
+        nextFrames.setToolTipText(formatHint("Segments and / or tracks, in the background and by windows of frames, the frames that follow the displayed frame of the active hyperstack, or the last selected object of the active kymograph, until the end of the parent track.<ul>"
+                + "<li>frames containing curated objects, and frames edited during the processing, are not modified</li>"
+                + "<li>a window is computed again if objects of its frames are edited during its computation</li>"
+                + "<li>track post-filters are applied one window later (tracks continue in the next window)</li>"
+                + "<li>pre-filtered images are computed once (on the whole parent track if a track pre-filter requires it) and cached until stopped</li></ul>"
+                + "Shortcut: " + shortcut(bacmman.ui.Shortcuts.ACTION.PROCESS_NEXT_FRAMES, "ctrl + G") + " (stop: " + shortcut(bacmman.ui.Shortcuts.ACTION.STOP_PROCESS_NEXT_FRAMES, "alt + G") + ")"));
+        stopFrames.setToolTipText(formatHint("Stops the background processing of the next frames (frames already written are kept)"));
         nextFrames.addActionListener(e -> processNextFrames());
         stopFrames.addActionListener(e -> stopNextFrames());
         for (JSpinner sp : new JSpinner[]{windowSize, contextFrames}) ((JSpinner.DefaultEditor) sp.getEditor()).getTextField().setColumns(3);
         hitlRow.add(hitl);
-        hitlRow.add(new JLabel("| Next frames:"));
-        hitlRow.add(frameAction);
-        hitlRow.add(new JLabel("window"));
-        hitlRow.add(windowSize);
-        hitlRow.add(new JLabel("context"));
-        hitlRow.add(contextFrames);
-        hitlRow.add(nextFrames);
-        hitlRow.add(stopFrames);
-        hitlRow.add(nextFramesStatus);
+        hitlRow.add(new JLabel("restart from"));
+        ((JSpinner.DefaultEditor) restartPercent.getEditor()).getTextField().setColumns(3);
+        hitlRow.add(restartPercent);
+        hitlRow.add(new JLabel("% changed"));
+        restartPercent.setToolTipText(formatHint("When curated objects are added, edited or removed, the HITL optimization restarts on the updated data only when the changed objects reach this percentage of the curated objects of the running optimization (changes accumulate; written in the log). Below it, the optimization continues on the data it started with, and restarts on the updated data when it ends.<br>0: restarts at each change. A change of the processing chain always restarts it"));
+        restartPercent.addChangeListener(e -> saveState());
+        nextFramesRow.add(new JLabel("Next frames:"));
+        nextFramesRow.add(frameAction);
+        nextFramesRow.add(new JLabel("window"));
+        nextFramesRow.add(windowSize);
+        nextFramesRow.add(new JLabel("context"));
+        nextFramesRow.add(contextFrames);
+        nextFramesRow.add(nextFrames);
+        nextFramesRow.add(stopFrames);
+        nextFramesRow.add(nextFramesStatus);
         JPanel reviewRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2)), reviewStatusRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        review.setToolTipText("<html><b>Review of the curated data</b>: creates selections of curated objects that may be wrongly annotated, using the probabilities given by the processing pipeline (e.g. spot quality probability, link probability):<ul>"
+        review.setToolTipText(formatHint("<html><b>Review of the curated data</b>: creates selections of curated objects that may be wrongly annotated, using the probabilities given by the processing pipeline (e.g. spot quality probability, link probability):<ul>"
                 + "<li><em>Review &lt;class&gt; segmentation</em>: curated objects whose probability is below the threshold (curated data used for segmentation)</li>"
                 + "<li><em>Review &lt;class&gt; not detected</em>: curated objects that the segmenter does not detect, even without minimal quality (often objects too faint for the segmenter rather than annotation errors)</li>"
                 + "<li><em>Review &lt;class&gt; tracking</em>: both ends of curated links whose probability is below the threshold (or that are not candidate links), and of very likely links (probability above 1 - threshold) between curated objects that are not curated (curated data used for tracking)</li>"
                 + "<li><em>Review &lt;class&gt; missed</em> (option <em>missed objects</em>): very likely objects (probability above 1 - threshold) that are not curated are created in the curated object class (and added to curated selections of this class): delete the wrong ones</li></ul>"
-                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. DistanceTracker)</html>");
-        reviewMode.setToolTipText("<html><b>Current model</b>: probabilities given by the current models of the pipeline (a model trained on the curated data may have learned its errors).<br><b>Cross-validated</b>: the curated data is cut into contiguous segments of frames; each segment is scored by a model fitted on the other segments (models that are not fitted, e.g. neural networks, are only recalibrated)</html>");
-        reviewFolds.setToolTipText("<html>Number of segments (models) of the cross-validation. 0: automatic, depending on the amount of curated data<br>(10 below 200 curated objects / links, 5 below 1000, 3 above: models keep enough training data and the review stays fast)</html>");
-        reviewThreshold.setToolTipText("Curated objects / links with a probability below this threshold are suspicious; non-curated objects / links with a probability above 1 - threshold are possibly missing");
-        reviewMissed.setToolTipText("Creates the very likely objects that are not curated (selection Review <class> missed, distinct from the other review selections)");
+                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. DistanceTracker)</html>"));
+        reviewMode.setToolTipText(formatHint("Which models give the probabilities:<ul><li><b>Current model</b>: the current models of the pipeline (a model trained on the curated data may have learned its errors)</li><li><b>Cross-validated</b>: the curated data is cut into contiguous segments of frames; each segment is scored by a model fitted on the other segments (models that are not fitted, e.g. neural networks, are only recalibrated)</li></ul>"));
+        reviewFolds.setToolTipText(formatHint("<html>Number of segments (models) of the cross-validation. 0: automatic, depending on the amount of curated data<br>(10 below 200 curated objects / links, 5 below 1000, 3 above: models keep enough training data and the review stays fast)</html>"));
+        reviewThreshold.setToolTipText(formatHint("Curated objects / links with a probability below this threshold are suspicious; non-curated objects / links with a probability above 1 - threshold are possibly missing"));
+        reviewMissed.setToolTipText(formatHint("Creates the very likely objects that are not curated (selection Review <class> missed, distinct from the other review selections)"));
         ((JSpinner.DefaultEditor) reviewFolds.getEditor()).getTextField().setColumns(2);
         ((JSpinner.DefaultEditor) reviewThreshold.getEditor()).getTextField().setColumns(3);
         review.addActionListener(e -> reviewAnnotations());
@@ -323,6 +377,7 @@ public class ParameterTuningPanel {
         controls.add(executorRow);
         controls.add(runButtons);
         controls.add(hitlRow);
+        controls.add(nextFramesRow);
         runPanel.add(controls, BorderLayout.NORTH);
         plot.setPreferredSize(new Dimension(400, 260));
         plot.setMinimumSize(new Dimension(300, 200));
@@ -330,7 +385,7 @@ public class ParameterTuningPanel {
         plotScroll.setBorder(BorderFactory.createEmptyBorder());
         runPanel.add(plotScroll, BorderLayout.CENTER);
         JPanel lib = new JPanel(new BorderLayout());
-        lib.add(libraryContainer, BorderLayout.CENTER);
+        lib.add(scrollable(libraryContainer, 900), BorderLayout.CENTER); // minimal width: scrolled horizontally below it
         CollapsiblePanel runFold = new CollapsiblePanel("Run", runPanel, true);
         CollapsiblePanel libFold = new CollapsiblePanel("Library: current processing chain vs optimized processing chains (Optimization/library of the dataset)", lib, true);
         libFold.setCollapsed(true);
@@ -383,6 +438,35 @@ public class ParameterTuningPanel {
         for (JComponent c : panels) if (c instanceof CollapsiblePanel) ((CollapsiblePanel) c).addToggleListener(layout);
         layout.run();
         return p;
+    }
+
+    /**
+     * Scroll pane of {@param content}: it fills the viewport, and scrolls horizontally when the viewport is narrower than {@param minWidth} (and vertically when it is lower than the minimum height of {@param content})
+     */
+    static JScrollPane scrollable(JPanel content, int minWidth) {
+        class Tracking extends JPanel implements Scrollable {
+            Tracking() {
+                super(new BorderLayout());
+                add(content, BorderLayout.CENTER);
+            }
+            @Override
+            public Dimension getPreferredSize() {
+                Dimension d = super.getPreferredSize();
+                return new Dimension(Math.max(minWidth, getParent() instanceof JViewport ? Math.min(d.width, getParent().getWidth()) : d.width), Math.max(d.height, content.getMinimumSize().height));
+            }
+            public Dimension getPreferredScrollableViewportSize() { return new Dimension(minWidth, super.getPreferredSize().height); }
+            public int getScrollableUnitIncrement(Rectangle r, int o, int d) { return 16; }
+            public int getScrollableBlockIncrement(Rectangle r, int o, int d) { return Math.max(16, (o == SwingConstants.VERTICAL ? r.height : r.width) - 16); }
+            public boolean getScrollableTracksViewportWidth() {
+                return getParent() instanceof JViewport && getParent().getWidth() >= minWidth;
+            }
+            public boolean getScrollableTracksViewportHeight() {
+                return getParent() instanceof JViewport && getParent().getHeight() >= content.getMinimumSize().height;
+            }
+        }
+        JScrollPane sp = new JScrollPane(new Tracking(), JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        sp.setBorder(BorderFactory.createEmptyBorder());
+        return sp;
     }
 
     /** scroll pane of {@param content}: it fills the viewport, and scrolls vertically when the viewport is smaller than its minimum height */
@@ -455,6 +539,27 @@ public class ParameterTuningPanel {
     public void focusGained() {
         MasterDAO<?, ?> db = db();
         String sel = (String) objectClass.getSelectedItem();
+        java.nio.file.Path dsDir = db == null ? null : db.getDatasetDir();
+        boolean datasetChanged = !Objects.equals(dsDir, stateDataset);
+        if (datasetChanged) { // another dataset: its last tuned object class and the state recorded for it
+            stateDataset = dsDir;
+            setModel.objectClass = -1;
+            Object last = readState().get("lastObjectClass");
+            if (last instanceof String) sel = (String) last;
+            restoringState = true; // the object classes are listed again: the state is not recorded until the last object class is selected
+        }
+        try {
+            focusGainedImpl(db, sel, datasetChanged);
+        } finally {
+            restoringState = false;
+        }
+        if (datasetChanged) {
+            setModel.objectClass = -1;
+            loadObjectClass();
+        }
+    }
+
+    void focusGainedImpl(MasterDAO<?, ?> db, String sel, boolean datasetChanged) {
         List<String> names = new ArrayList<>();
         if (db != null) {
             Experiment xp = db.getExperiment();
@@ -466,15 +571,136 @@ public class ParameterTuningPanel {
             objectClass.removeAllItems();
             names.forEach(objectClass::addItem);
             if (sel != null && names.contains(sel)) objectClass.setSelectedItem(sel);
-        } else loadObjectClass();
+        } else if (datasetChanged && sel != null && names.contains(sel)) objectClass.setSelectedItem(sel);
+        else if (!datasetChanged) loadObjectClass();
         List<String> execs = new ArrayList<>();
         execs.add(LOCAL);
         RemoteHosts.list().forEach(h -> execs.add(h.getName()));
         String ex = (String) executor.getSelectedItem();
         executor.removeAllItems();
         execs.forEach(executor::addItem);
-        executor.setSelectedItem(execs.contains(ex) ? ex : LOCAL);
+        executor.setSelectedItem(pendingExecutor != null && execs.contains(pendingExecutor) ? pendingExecutor : execs.contains(ex) ? ex : LOCAL);
+        pendingExecutor = null;
         updateButtons();
+    }
+
+    // ---------- state of the tab ----------
+    /** state of the tab recorded in the dataset (Optimization/{@value #STATE_FILE}): last tuned object class, and for each object class the curated data, stage, execution host, options of the review and of the next frames. The parameters to tune and the settings of the stages are stored in the processing chain (configuration) */
+    static final String STATE_FILE = "tuning_state.json";
+    java.nio.file.Path stateDataset;
+    boolean restoringState;
+    /** recorded host, selected once the hosts are listed */
+    String pendingExecutor;
+
+    java.nio.file.Path stateFile() {
+        MasterDAO<?, ?> db = db();
+        return db == null || db.getDatasetDir() == null ? null : db.getDatasetDir().resolve(OptimizationLibrary.DIR).resolve(STATE_FILE);
+    }
+
+    org.json.simple.JSONObject readState() {
+        java.nio.file.Path f = stateFile();
+        if (f == null || !java.nio.file.Files.exists(f)) return new org.json.simple.JSONObject();
+        try {
+            Object o = new org.json.simple.parser.JSONParser().parse(new String(java.nio.file.Files.readAllBytes(f), java.nio.charset.StandardCharsets.UTF_8));
+            return o instanceof org.json.simple.JSONObject ? (org.json.simple.JSONObject) o : new org.json.simple.JSONObject();
+        } catch (Exception e) {
+            logger.warn("could not read the state of the parameter tuning: {}", f, e);
+            return new org.json.simple.JSONObject();
+        }
+    }
+
+    /**
+     * Records the state of the tab for the current object class (and the object class as the last tuned one)
+     */
+    void saveState() {
+        if (restoringState) return;
+        java.nio.file.Path f = stateFile();
+        String oc = (String) objectClass.getSelectedItem();
+        if (f == null || oc == null || setModel.objectClass != objectClassIdx()) return;
+        org.json.simple.JSONObject root = readState();
+        root.put("lastObjectClass", oc);
+        org.json.simple.JSONObject classes = root.get("objectClasses") instanceof org.json.simple.JSONObject ? (org.json.simple.JSONObject) root.get("objectClasses") : new org.json.simple.JSONObject();
+        org.json.simple.JSONObject st = new org.json.simple.JSONObject();
+        org.json.simple.JSONArray sets = new org.json.simple.JSONArray();
+        setModel.sets.forEach(r -> sets.add(r.toJSONEntry()));
+        st.put("curatedData", sets);
+        if (stageChoice.getSelectedItem() != null) st.put("stage", stageChoice.getSelectedItem());
+        if (executor.getSelectedItem() != null) st.put("executor", executor.getSelectedItem());
+        st.put("cache", cache.getSelected());
+        st.put("mainParametersOnly", emphasizedOnly.isSelected());
+        org.json.simple.JSONObject review = new org.json.simple.JSONObject();
+        review.put("mode", reviewMode.getSelectedItem());
+        review.put("segments", reviewFolds.getValue());
+        review.put("threshold", reviewThreshold.getValue());
+        review.put("missed", reviewMissed.isSelected());
+        st.put("review", review);
+        org.json.simple.JSONObject next = new org.json.simple.JSONObject();
+        next.put("action", frameAction.getSelectedItem());
+        next.put("window", windowSize.getValue());
+        next.put("context", contextFrames.getValue());
+        next.put("hitlRestartPercent", restartPercent.getValue());
+        st.put("nextFrames", next);
+        classes.put(oc, st);
+        root.put("objectClasses", classes);
+        try {
+            java.nio.file.Files.createDirectories(f.getParent());
+            java.nio.file.Path tmp = f.resolveSibling(STATE_FILE + ".tmp");
+            java.nio.file.Files.write(tmp, root.toJSONString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(tmp, f, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (Exception e) {
+            logger.warn("could not record the state of the parameter tuning: {}", f, e);
+        }
+    }
+
+    /**
+     * Restores the state recorded for object class {@param oc} (curated data, stage, host, options)
+     */
+    void restoreState(String oc) {
+        if (oc == null) return;
+        Object classes = readState().get("objectClasses");
+        Object o = classes instanceof org.json.simple.JSONObject ? ((org.json.simple.JSONObject) classes).get(oc) : null;
+        if (!(o instanceof org.json.simple.JSONObject)) return;
+        org.json.simple.JSONObject st = (org.json.simple.JSONObject) o;
+        boolean prev = restoringState;
+        restoringState = true;
+        try {
+            if (st.get("curatedData") instanceof org.json.simple.JSONArray) {
+                setModel.sets.clear();
+                for (Object r : (org.json.simple.JSONArray) st.get("curatedData")) {
+                    try {
+                        setModel.sets.add(CuratedSetReference.fromJSONEntry((org.json.simple.JSONObject) r));
+                    } catch (RuntimeException e) {
+                        logger.warn("recorded curated data could not be read: {}", r, e);
+                    }
+                }
+                setModel.fireTableDataChanged();
+            }
+            if (st.get("stage") != null) stageChoice.setSelectedItem(st.get("stage"));
+            if (st.get("executor") instanceof String) {
+                pendingExecutor = (String) st.get("executor");
+                for (int i = 0; i < executor.getItemCount(); ++i) if (executor.getItemAt(i).equals(pendingExecutor)) executor.setSelectedIndex(i);
+            }
+            if (st.get("cache") instanceof Boolean) cache.setSelected((Boolean) st.get("cache"));
+            if (st.get("mainParametersOnly") instanceof Boolean && emphasizedOnly.isSelected() != (Boolean) st.get("mainParametersOnly")) {
+                emphasizedOnly.setSelected((Boolean) st.get("mainParametersOnly"));
+            }
+            if (st.get("review") instanceof org.json.simple.JSONObject) {
+                org.json.simple.JSONObject r = (org.json.simple.JSONObject) st.get("review");
+                if (r.get("mode") != null) reviewMode.setSelectedItem(r.get("mode"));
+                if (r.get("segments") instanceof Number) reviewFolds.setValue(((Number) r.get("segments")).intValue());
+                if (r.get("threshold") instanceof Number) reviewThreshold.setValue(((Number) r.get("threshold")).doubleValue());
+                if (r.get("missed") instanceof Boolean) reviewMissed.setSelected((Boolean) r.get("missed"));
+            }
+            if (st.get("nextFrames") instanceof org.json.simple.JSONObject) {
+                org.json.simple.JSONObject n = (org.json.simple.JSONObject) st.get("nextFrames");
+                if (n.get("action") != null) frameAction.setSelectedItem(n.get("action"));
+                if (n.get("window") instanceof Number) windowSize.setValue(((Number) n.get("window")).intValue());
+                if (n.get("context") instanceof Number) contextFrames.setValue(((Number) n.get("context")).intValue());
+                if (n.get("hitlRestartPercent") instanceof Number) restartPercent.setValue(((Number) n.get("hitlRestartPercent")).intValue());
+            }
+        } finally {
+            restoringState = prev;
+        }
     }
 
     /**
@@ -488,7 +714,7 @@ public class ParameterTuningPanel {
     }
 
     static BooleanParameter cacheParameter(boolean value) {
-        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Pre-filtered images, and intermediate results of plugins that support it (e.g. predictions of DiSTNet2D), are written to the cache directory of the optimization library and deleted when the optimization stops: they are computed once per parent track instead of once per evaluation");
+        return new BooleanParameter("Cache Pre-Filtered Images", value).setHint("Keeps on disk the intermediate images that do not change between evaluations (e.g. pre-filtered images, predictions of a neural network), so that they are computed once instead of at each evaluation: much faster, but uses disk space. They are deleted when the optimization stops.<br><br>Technical: pre-filtered images, and intermediate results of plugins that support it (e.g. predictions of DiSTNet2D), are written per parent track to the cache directory of the optimization library");
     }
 
     /**
@@ -531,17 +757,32 @@ public class ParameterTuningPanel {
         stageChoice.removeAllItems();
         stages.forEach(stageChoice::addItem);
         if (selStage != null && stages.contains(selStage)) stageChoice.setSelectedItem(selStage);
-        stageChoice.setToolTipText(pc != null && mode == null ? "<html><b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments</html>" : "<html>Stage(s) of the pipeline to optimize. Each stage has its own settings (problem type, search, evaluations).<br>When only the tracking stage is optimized, the segmentation uses the current parameters.<br><b>Joint segmentation and tracking</b>: segmentation and tracking parameters are optimized together, scored on the tracking result (settings of the tracking stage):<br>slower, but segmentation parameters are chosen for their effect on tracking</html>");
+        stageChoice.setToolTipText(formatHint(pc != null && mode == null ? "<b>The processing pipeline of this object class cannot be optimized</b>: it must have a segmenter (and optionally a tracker), or a tracker that segments" : "Stage(s) of the pipeline to optimize; each stage has its own settings (problem type, search, evaluations).<ul>"
+                + "<li><b>Segmentation stage</b>: segmentation parameters, scored on the segmentation</li>"
+                + "<li><b>Tracking stage</b>: tracking parameters, with the current segmentation</li>"
+                + "<li><b>Segmentation then tracking</b>: both stages one after the other</li>"
+                + "<li><b>Joint segmentation and tracking</b>: segmentation and tracking parameters together, scored on the tracking result (settings of the tracking stage): slower, but segmentation parameters are chosen for their effect on tracking</li></ul>"));
         settingsRoot = new GroupParameter("Settings", groups);
         if (settingsTree != null) settingsTree.flush();
-        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> storeSettings(), (s, l) -> {}, s -> {}, null, null).rootVisible(false);
+        settingsTree = new ConfigurationTreeGenerator(null, settingsRoot, v -> {
+            storeSettings();
+            saveState();
+        }, (s, l) -> {}, s -> {}, null, null).rootVisible(false);
         settingsTree.expandAll(1); // stages and their settings; details of the objectives are collapsed
         settingsScroll.setViewportView(settingsTree.getTree());
-        if (pc != null && setModel.objectClass != objectClassIdx()) { // curated sets are specific to an object class
-            setModel.sets.clear();
-            setModel.objectClass = objectClassIdx();
-            setModel.fireTableDataChanged();
+        if (pc != null && setModel.objectClass != objectClassIdx()) { // curated sets are specific to an object class: those recorded for this object class
+            boolean prev = restoringState;
+            restoringState = true;
+            try {
+                setModel.sets.clear();
+                setModel.objectClass = objectClassIdx();
+                setModel.fireTableDataChanged();
+            } finally {
+                restoringState = prev;
+            }
+            restoreState((String) objectClass.getSelectedItem());
         }
+        saveState(); // last tuned object class
         updateUseEditor();
         refreshParameters();
         refreshLibrary();
@@ -552,15 +793,15 @@ public class ParameterTuningPanel {
         StageParameters sp = new StageParameters();
         boolean seg = stage == OptimizationHint.STAGE.SEGMENTATION;
         sp.problem = seg ? new PluginParameter<>("Problem Type", bacmman.plugins.SegmentationProblem.class, false) : new PluginParameter<>("Problem Type", bacmman.plugins.TrackingProblem.class, false);
-        sp.problem.setHint("Type of problem of the " + (seg ? "segmentation" : "tracking") + " stage: objective that is minimized (adjustable). The default is given by the plugins of the pipeline (e.g. a spot segmenter: spot detection, then spot tracking)");
+        sp.problem.setHint("What the " + (seg ? "segmentation" : "tracking") + " stage tries to improve, and how the result is compared to the curated data (e.g. spot detection, cell tracking). The default is chosen from the plugins of the processing pipeline; its scoring can be adjusted (e.g. the importance of missed versus false objects).<br><br>Technical: objective minimized by the stage; the default is given by the plugins of the pipeline (e.g. a spot segmenter: spot detection, then spot tracking)");
         sp.problem.setPlugin(s.getProblem(pc, stage));
-        sp.search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, false).setHint("Algorithm that explores the values of the numerical parameters (choice parameters are enumerated: one search per combination of choices)");
+        sp.search = new PluginParameter<>("Search Algorithm", ParameterSearch.class, false).setHint("How the values of the parameters are searched: <em>Compass</em> improves them step by step from their current values (economical); <em>Random</em> first explores the whole ranges (less dependent on the current values, more evaluations).<br><br>Technical: algorithm for the numerical parameters; choice parameters (e.g. a quality formula) are enumerated: one search per combination of choices");
         ParameterSearch ps = s.getSearch(stage);
         sp.search.setPlugin(ps != null ? ps : new bacmman.plugins.plugins.optimization.CompassParameterSearch());
         Integer max = s.getMaxEvaluations(stage);
-        sp.evaluations = new BoundedNumberParameter("Evaluations per Combination", 0, max == null ? 60 : max, 1, null).setHint("Maximal number of evaluations of the search, for each combination of choice parameters");
+        sp.evaluations = new BoundedNumberParameter("Evaluations per Combination", 0, max == null ? 60 : max, 1, null).setHint("Maximal number of settings tried by the search. Each evaluation runs the processing on the curated data and scores it: more evaluations can find better values but take longer.<br><br>Technical: maximal number of evaluations of the search, for each combination of choice parameters (the current configuration is also evaluated once at the start of the stage)");
         stageParameters.put(stage, sp);
-        return new GroupParameter(name, sp.problem, sp.search, sp.evaluations).setHint("Settings of the " + name.toLowerCase() + ", stored in the processing chain. They are kept when another stage is optimized");
+        return new GroupParameter(name, sp.problem, sp.search, sp.evaluations).setHint("Settings of the " + name.toLowerCase() + ": what is improved (<em>Problem Type</em>), how the values are searched (<em>Search Algorithm</em>) and for how long (<em>Evaluations</em>).<br><br>Technical: stored in the processing chain; they are kept when another stage is optimized");
     }
 
     void storeSettings() {
@@ -597,11 +838,20 @@ public class ParameterTuningPanel {
         else sb.append("<br>parameter without optimization hint (added by the user)");
         sb.append(", ").append(r.stage.name().toLowerCase()).append(" stage");
         if (r.spec.isDerived()) sb.append("<br>derived: ").append(r.spec);
+        if (!r.spec.getInfluenced().isEmpty()) sb.append("<br>changing it changes the meaning of: ").append(r.spec.getInfluenced().stream().map(ip -> String.join(" / ", ip)).collect(Collectors.joining(", "))).append(" (re-adjusted when the search changes it)");
         if (p != null && p.getHintText() != null) sb.append("<br><br>").append(p.getHintText());
-        return sb.append("</html>").toString();
+        return formatHint(sb.append("</html>").toString());
     }
 
     // ---------- parameters ----------
+
+    /** @return whether parameters of {@param stage} are tuned by the selected stage(s) (shown in the table) */
+    boolean shownStage(OptimizationHint.STAGE stage) {
+        String st = (String) stageChoice.getSelectedItem();
+        if (STAGE_SEG.equals(st)) return stage != OptimizationHint.STAGE.TRACKING;
+        if (STAGE_TRACK.equals(st)) return stage != OptimizationHint.STAGE.SEGMENTATION;
+        return true; // both stages, joint
+    }
 
     void refreshParameters() {
         ProcessingChain pc = chain();
@@ -611,6 +861,8 @@ public class ParameterTuningPanel {
             try {
                 List<String> header = null;
                 for (OptimizationSettings.Resolved r : pc.getOptimizationSettings().resolve(pc)) { // a header row for each plugin, then its parameters with short names
+                    if (emphasizedOnly.isSelected() && !r.spec.isOptimized() && !OptimizationHints.isEmphasized(pc, r.spec.get(pc))) continue; // simple view: emphasized parameters, and selected ones
+                    if (!shownStage(r.stage)) continue; // parameters of the selected stage(s)
                     List<String> pp = pluginPath(pc, r);
                     if (!pp.equals(header)) {
                         header = pp;
@@ -760,7 +1012,9 @@ public class ParameterTuningPanel {
                 case 1: {
                     List<String> path = s.getPath();
                     int k = Math.min(prefix.getOrDefault(res, 0), path.size() - 1);
-                    return "    " + String.join(" › ", path.subList(k, path.size()));
+                    String name = "    " + String.join(" › ", path.subList(k, path.size()));
+                    if (!s.getInfluenced().isEmpty()) name += "  → " + s.getInfluenced().stream().map(ip -> ip.get(ip.size() - 1)).collect(Collectors.joining(", ")); // one-way influence: re-tuned when this parameter moves
+                    return name;
                 }
                 case 2:
                     return res.stage.name().toLowerCase();
@@ -993,12 +1247,12 @@ public class ParameterTuningPanel {
         list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         list.setSelectedIndex(0);
         int parentOC = xp.experimentStructure.getParentObjectClassIdx(oc);
-        list.setToolTipText("<html>A selection of " + (parentOC < 0 ? "viewfields" : xp.getStructure(parentOC).getName()) + " (parent class) defines curated parent tracks.<br>A selection of another class is a filter: parent tracks are generated from it, and only objects within the selected objects are considered</html>");
+        list.setToolTipText(formatHint("<html>A selection of " + (parentOC < 0 ? "viewfields" : xp.getStructure(parentOC).getName()) + " (parent class) defines curated parent tracks.<br>A selection of another class is a filter: parent tracks are generated from it, and only objects within the selected objects are considered</html>"));
         JComboBox<String> use = new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new));
-        use.setToolTipText("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING: parent tracks must be continuous as required by the pipeline</li><li>BOTH</li></ul></html>");
+        use.setToolTipText(formatHint("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING: parent tracks must be continuous as required by the pipeline</li><li>BOTH</li></ul></html>"));
         JComboBox<String> role = new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new));
         role.setSelectedItem(CuratedSetReference.ROLE.SPLIT.name());
-        role.setToolTipText("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        role.setToolTipText(formatHint("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks are divided between optimization and evaluation (a track stays on its side when tracks are added)</li><li>TRAIN_AND_TEST: the same data is used to optimize and to evaluate. Not recommended (the evaluation is optimistic: it does not show how the parameters perform on other data), but it allows working with a small curated dataset</li></ul></html>"));
         JPanel p = new JPanel(new BorderLayout(4, 4));
         p.add(new JScrollPane(list), BorderLayout.CENTER);
         JPanel opts = new JPanel(new GridLayout(0, 2, 4, 4));
@@ -1078,11 +1332,11 @@ public class ParameterTuningPanel {
         bg.add(byPos);
         List<Selection> otherSels = other.getSelectionDAO() == null ? Collections.emptyList() : other.getSelectionDAO().getSelections().stream().sorted(Comparator.comparing(Selection::getName)).collect(Collectors.toList());
         JComboBox<String> selection = new JComboBox<>(otherSels.stream().map(x -> x.getName() + " (" + (x.getObjectClassIdx() < 0 ? "Viewfield" : source.getStructure(x.getObjectClassIdx()).getName()) + ")").toArray(String[]::new));
-        selection.setToolTipText("Curated selection of the other dataset: parent tracks, or a filter (objects of another class)");
+        selection.setToolTipText(formatHint("Curated selection of the other dataset: parent tracks, or a filter (objects of another class)"));
         JList<String> posList = new JList<>(source.getPositionsAsString());
         posList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         posList.setVisibleRowCount(4);
-        posList.setToolTipText("Positions whose objects are all curated");
+        posList.setToolTipText(formatHint("Positions whose objects are all curated"));
         (otherSels.isEmpty() ? byPos : bySel).setSelected(true);
         bySel.setEnabled(!otherSels.isEmpty());
         g.gridx = 0; p.add(bySel, g); g.gridx = 1; p.add(selection, g); g.gridy++;
@@ -1109,17 +1363,17 @@ public class ParameterTuningPanel {
             Integer d = defaults.get(t);
             c.setSelectedIndex(d == null ? 0 : d + 1);
             String why = t == oc ? "curated objects" : (t == target.experimentStructure.getParentObjectClassIdx(oc) ? "parent class" : (t == target.experimentStructure.getSegmentationParentObjectClassIdx(oc) ? "segmentation parent" : "referenced by the segmenter / tracker, or ancestor"));
-            c.setToolTipText("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + " (" + why + ")");
+            c.setToolTipText(formatHint("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + " (" + why + ")"));
             c.addActionListener(e -> validate.run());
             combos.put(t, c);
             g.gridx = 0; p.add(new JLabel(target.getStructure(t).getName() + " (" + why + ") ←"), g); g.gridx = 1; p.add(c, g); g.gridy++;
         }
         JTextField name = new JTextField(OptimizationLibrarySafe.name(other.getDBName()));
-        name.setToolTipText("Name of the extracted training set (sub-folder of Optimization/training_sets of this dataset)");
+        name.setToolTipText(formatHint("Name of the extracted training set (sub-folder of Optimization/training_sets of this dataset)"));
         JComboBox<String> use = new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new));
-        use.setToolTipText("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING</li><li>BOTH</li></ul></html>");
+        use.setToolTipText(formatHint("<html>Stage(s) that use this curated data:<ul><li>SEGMENTATION</li><li>TRACKING</li><li>BOTH</li></ul></html>"));
         JComboBox<String> role = new JComboBox<>(Arrays.stream(CuratedSetReference.ROLE.values()).map(Enum::name).toArray(String[]::new));
-        role.setToolTipText("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks alternate between optimization and evaluation</li></ul></html>");
+        role.setToolTipText(formatHint("<html>Role:<ul><li>TRAIN: parameters are optimized on it</li><li>TEST: only used to evaluate the optimized parameters</li><li>SPLIT: parent tracks are divided between optimization and evaluation (a track stays on its side when tracks are added)</li><li>TRAIN_AND_TEST: the same data is used to optimize and to evaluate. Not recommended (the evaluation is optimistic: it does not show how the parameters perform on other data), but it allows working with a small curated dataset</li></ul></html>"));
         g.gridx = 0; p.add(new JLabel("Training set name"), g); g.gridx = 1; p.add(name, g); g.gridy++;
         g.gridx = 0; p.add(new JLabel("Use"), g); g.gridx = 1; p.add(use, g); g.gridy++;
         g.gridx = 0; p.add(new JLabel("Role"), g); g.gridx = 1; p.add(role, g); g.gridy++;
@@ -1220,9 +1474,14 @@ public class ParameterTuningPanel {
         job = new OptimizationJob(db, oc, new ArrayList<>(setModel.sets), null)
                 .setCachePreFilteredImages(cache.getSelected())
                 .setLogger(s -> SwingUtilities.invokeLater(() -> log(s)))
+                .setLibraryListener(() -> SwingUtilities.invokeLater(this::refreshLibrary)) // best configuration so far added to the library
+                .setDetailListener(d -> SwingUtilities.invokeLater(() -> { // progress within the current evaluation
+                    if (running()) status.setText((statusBase == null ? "" : statusBase + "  —  ") + d);
+                }))
                 .setProgressListener(p -> SwingUtilities.invokeLater(() -> {
-                    plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
-                    status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
+                    plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, p.values);
+                    statusBase = p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore);
+                    status.setText(statusBase);
                     onProgress(p);
                 }));
         if (hitl.isSelected()) {
@@ -1318,6 +1577,10 @@ public class ParameterTuningPanel {
                         log("HITL: " + restartReason + ": the optimization restarts from the current configuration");
                         startRun();
                     }
+                } else if (hitl.isSelected() && hitlRunStarted && !pendingCuratedObjects.isEmpty() && fres != null && fres.status == OptimizationRun.STATUS.DONE) { // changes not used by the run that ended
+                    log("HITL: the run ended; " + pendingCuratedObjects.size() + " curated object(s) changed during the run: the optimization restarts on the updated data");
+                    restartForced = true;
+                    restartHITL();
                 }
                 refreshLibrary();
                 if (fres != null) selectRun(fres.name);
@@ -1443,7 +1706,7 @@ public class ParameterTuningPanel {
         OptimizationRun r = remote.get(runs.getSelectedIndex());
         plot.clear();
         remoteRun = SshOptimizationExecutor.attach(r, lib, p -> SwingUtilities.invokeLater(() -> {
-            plot.add(p.evaluation, p.score.value, p.bestScore, p.stage);
+            plot.add(p.evaluation, p.score.value, p.bestScore, p.stage, p.values);
             status.setText(p.stage + " #" + p.stageEvaluation + "  best " + format(p.bestScore));
         }), s -> SwingUtilities.invokeLater(() -> log(s)), 3);
         if (remoteRun == null) {
@@ -1491,8 +1754,8 @@ public class ParameterTuningPanel {
         JTextArea out = new JTextArea(8, 60);
         out.setEditable(false);
         JButton add = new JButton("Add…"), edit = new JButton("Edit…"), install = new JButton("Install bacmman"), check = new JButton("Check"), remove = new JButton("Remove"), close = new JButton("Close");
-        install.setToolTipText("Copies to the host the libraries of this application needed by the open dataset (core, database module, modules of its plugins and their dependencies; only missing or changed jars), sets the classpath of the host, then checks that the classes load on the host");
-        check.setToolTipText("Checks ssh, work directory, java, docker, and the bacmman installation (missing or changed libraries are listed and can be synchronized)");
+        install.setToolTipText(formatHint("Copies to the host the libraries of this application needed by the open dataset (core, database module, modules of its plugins and their dependencies; only missing or changed jars), sets the classpath of the host, then checks that the classes load on the host"));
+        check.setToolTipText(formatHint("Checks ssh, work directory, java, docker, and the bacmman installation (missing or changed libraries are listed and can be synchronized)"));
         Runnable enable = () -> {
             boolean sel = list.getSelectedValue() != null;
             edit.setEnabled(sel);
@@ -1643,10 +1906,10 @@ public class ParameterTuningPanel {
     public static RemoteHost editHost(Component mainPanel, RemoteHost h) {
         JTextField name = new JTextField(h == null ? "" : h.getName()), dest = new JTextField(h == null ? "" : h.getDestination()), work = new JTextField(h == null ? "" : h.getWorkDir()),
                 java = new JTextField(h == null ? "java" : h.getJavaCommand()), opts = new JTextField(h == null ? "-Xmx16g" : (h.getJavaOptions() == null ? "" : h.getJavaOptions())), cp = new JTextField(h == null || h.getClasspath() == null ? "" : h.getClasspath(), 30);
-        work.setToolTipText("Directory on the host where datasets and runs are copied, e.g. ~/bacmman-remote or /storage/bacmman-remote (relative paths are relative to the home directory)");
+        work.setToolTipText(formatHint("Directory on the host where datasets and runs are copied, e.g. ~/bacmman-remote or /storage/bacmman-remote (relative paths are relative to the home directory)"));
         JTextField pyEnv = new JTextField(h == null || h.getPythonEnvDir().equals(h.getDefaultPythonEnvDir()) ? "" : h.getPythonEnvDir());
-        pyEnv.setToolTipText("Folder of the host where python environments are installed, when training runs without Docker (Container: Python Environment). Leave empty to use the folder " + RemoteHost.DEFAULT_PYTHON_ENV_SUBDIR + " of the Work directory (default), so that all files of BACMMAN on the host are in the same folder. Several GB per environment; downloaded packages are shared by the environments of a folder");
-        cp.setToolTipText("Classpath of a bacmman installation on the host, of the same version as this one, e.g. ~/bacmman-remote/lib/*. Leave empty and use Install bacmman to copy the libraries of this application");
+        pyEnv.setToolTipText(formatHint("Folder of the host where python environments are installed, when training runs without Docker (Container: Python Environment). Leave empty to use the folder " + RemoteHost.DEFAULT_PYTHON_ENV_SUBDIR + " of the Work directory (default), so that all files of BACMMAN on the host are in the same folder. Several GB per environment; downloaded packages are shared by the environments of a folder"));
+        cp.setToolTipText(formatHint("Classpath of a bacmman installation on the host, of the same version as this one, e.g. ~/bacmman-remote/lib/*. Leave empty and use Install bacmman to copy the libraries of this application"));
         JPanel p = new JPanel(new GridLayout(0, 2, 4, 4));
         p.add(new JLabel("Name *"));
         p.add(name);
@@ -1714,8 +1977,12 @@ public class ParameterTuningPanel {
                 curationListener = (selection, change, position, objects) -> {
                     if (nextFramesProcessing != null && nextFramesProcessing.isOwnWrite()) return; // written by the background processing
                     if (selection == null || !curatedSelectionNames().contains(selection.getName())) return;
+                    int n = objects == null ? 0 : objects.size();
+                    List<String> keys = objects == null ? Collections.emptyList() : objects.stream().map(o -> position + ":" + o.getId()).collect(Collectors.toList());
                     SwingUtilities.invokeLater(() -> {
-                        restartReason = "curated data changed";
+                        pendingCuratedObjects.addAll(keys);
+                        curationChanges.computeIfAbsent(selection.getName(), k -> new int[2])[change == bacmman.data_structure.SelectionTracker.CHANGE.REMOVED ? 1 : 0] += n;
+                        restartReason = "curated data changed (" + curationChanges.entrySet().stream().map(e -> e.getKey() + ": " + e.getValue()[0] + " object(s) added or modified, " + e.getValue()[1] + " removed").collect(Collectors.joining("; ")) + ")";
                         restartTimer.restart();
                     });
                 };
@@ -1751,12 +2018,14 @@ public class ParameterTuningPanel {
     }
 
     void onProgress(bacmman.processing.optimization.ProcessingOptimizer.Progress p) {
-        if (!hitl.isSelected() || p.score == null || p.score.value > p.bestScore) return;
-        Double last = copiedBest.get(p.stage);
-        if (last == null && p.stageEvaluation <= 1) { // first evaluation of the stage: values of the processing chain
-            copiedBest.put(p.stage, p.bestScore);
+        if (!hitl.isSelected() || p.score == null) return;
+        if (p.initial || copiedBest.get(p.stage) == null && p.stageEvaluation <= 1) { // first evaluation of the stage: configuration of the processing chain (reference)
+            copiedBest.put(p.stage, p.score.value);
+            log("HITL: " + p.stage + ": current configuration: score " + format(p.score.value) + " (a configuration is copied to the processing chain only if its score is lower)");
             return;
         }
+        if (p.score.value > p.bestScore) return;
+        Double last = copiedBest.get(p.stage);
         if (last != null && p.bestScore >= last) return;
         copiedBest.put(p.stage, p.bestScore);
         pendingBest = p;
@@ -1793,6 +2062,17 @@ public class ParameterTuningPanel {
     /** restarts the HITL optimization on the current curated data and configuration (after a change of the curated data or of the configuration, see {@link #restartReason}) */
     void restartHITL() {
         if (!hitl.isSelected() || !hitlRunStarted) return;
+        if (running() && !restartForced && !restartPending) { // curated data changed: the run continues while the changes are small compared to its curated data
+            int total = job != null ? job.getCuratedObjectCount() : -1;
+            int pct = (Integer) restartPercent.getValue(), n = pendingCuratedObjects.size();
+            if (total > 0 && pct > 0 && n * 100. < pct * total) {
+                log(String.format("HITL: %s: %d curated object(s) changed since the run started, %.1f%% of its %d curated objects (restart from %d%%): the optimization continues on its data; it restarts on the updated data when the changes reach %d%% or when it ends", restartReason, n, 100. * n / total, total, pct, pct));
+                return;
+            }
+        }
+        restartForced = false;
+        curationChanges.clear();
+        pendingCuratedObjects.clear();
         if (running()) {
             if (restartPending) return;
             restartPending = true;
@@ -1825,6 +2105,7 @@ public class ParameterTuningPanel {
         runReference = current;
         if (hitl.isSelected() && hitlRunStarted) {
             restartReason = "configuration changed";
+            restartForced = true;
             restartTimer.restart(); // edits in a short time: one restart
         } else if (!configurationWarned) {
             configurationWarned = true;
@@ -2131,19 +2412,48 @@ public class ParameterTuningPanel {
             p.setRangeGridlinePaint(Color.lightGray);
             ((org.jfree.chart.axis.NumberAxis) p.getRangeAxis()).setAutoRangeIncludesZero(false);
             ((org.jfree.chart.axis.NumberAxis) p.getDomainAxis()).setStandardTickUnits(org.jfree.chart.axis.NumberAxis.createIntegerTickUnits());
+            renderer.setDefaultToolTipGenerator((ds, series, item) -> { // hover: values of the parameters of the evaluation (dots) or of the best configuration (lines)
+                Map<Integer, String> m = texts.get(ds.getSeriesKey(series));
+                String t = m == null ? null : m.get((int) Math.round(ds.getXValue(series, item)));
+                return t == null ? null : formatHint(t);
+            });
             org.jfree.chart.ChartPanel cp = new org.jfree.chart.ChartPanel(chart);
             cp.setMouseWheelEnabled(true);
+            cp.setInitialDelay(100);
+            cp.setDismissDelay(30000);
             add(cp, BorderLayout.CENTER);
         }
+
+        /** tooltip of each point: series key → evaluation → text */
+        final Map<Comparable<?>, Map<Integer, String>> texts = new HashMap<>();
+        /** values of the best configuration of each stage */
+        final Map<String, String> bestValues = new HashMap<>();
 
         void clear() {
             scores.clear();
             best.values().forEach(data::removeSeries);
             best.clear();
+            texts.clear();
+            bestValues.clear();
+        }
+
+        static String describe(Map<String, Object> values) {
+            if (values == null || values.isEmpty()) return "";
+            return "<ul>" + values.entrySet().stream().map(e -> "<li>" + e.getKey() + " = " + (e.getValue() instanceof Number ? String.format("%.4g", ((Number) e.getValue()).doubleValue()) : String.valueOf(e.getValue())) + "</li>").collect(Collectors.joining()) + "</ul>";
         }
 
         void add(int evaluation, double score, double bestScore, String stage) {
-            if (Double.isFinite(score)) scores.add(evaluation, score);
+            add(evaluation, score, bestScore, stage, null);
+        }
+
+        /** @param values values of the optimized parameters of the evaluation (shown on hover) */
+        void add(int evaluation, double score, double bestScore, String stage, Map<String, Object> values) {
+            String v = describe(values);
+            if (Double.isFinite(score)) {
+                scores.add(evaluation, score);
+                texts.computeIfAbsent(scores.getKey(), k -> new HashMap<>()).put(evaluation, "<b>" + stage + ", evaluation " + evaluation + "</b>: score " + String.format("%.5g", score) + v);
+            }
+            if (Double.isFinite(score) && score <= bestScore) bestValues.put(stage, v); // new best of the stage
             if (!Double.isFinite(bestScore)) return;
             org.jfree.data.xy.XYSeries b = best.computeIfAbsent(stage, st -> {
                 org.jfree.data.xy.XYSeries ns = new org.jfree.data.xy.XYSeries("best: " + st, false, true);
@@ -2155,6 +2465,7 @@ public class ParameterTuningPanel {
                 return ns;
             });
             b.add(evaluation, bestScore);
+            texts.computeIfAbsent(b.getKey(), k -> new HashMap<>()).put(evaluation, "<b>best of the " + stage + " after evaluation " + evaluation + "</b>: score " + String.format("%.5g", bestScore) + bestValues.getOrDefault(stage, ""));
         }
     }
 }

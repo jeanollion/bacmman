@@ -22,8 +22,10 @@ public class CuratedSetReference {
         TRAIN,
         /** the set is only used to evaluate the optimized parameters */
         TEST,
-        /** tracks alternate between optimization and evaluation */
-        SPLIT
+        /** tracks are divided between optimization and evaluation (see {@link CuratedTracks#stableSplit()}) */
+        SPLIT,
+        /** the same tracks are used for optimization and evaluation: the evaluation is optimistic (it does not measure how the parameters generalize), but small curated datasets can be used */
+        TRAIN_AND_TEST
     }
     /** dataset directory, null: dataset of the optimized processing chain */
     public String dataset;

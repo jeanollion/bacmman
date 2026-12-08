@@ -258,6 +258,7 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
         }
         this.pv.initPV(input, parentMask, gaussScale, normMode, backgroundEstimation);
         if (pv.getGaussianMap()==null || pv.getLaplacianMap()==null) throw new RuntimeException("Mutation Segmenter not parametrized");//setMaps(computeMaps(input, input));
+        bacmman.processing.optimization.EvaluationMonitor.check(parent); // parameter optimization: stops when cancelled (maps are the longest step)
 
         QUALITY_FORMULA qFormula;
         Image[] secondarySPZ, primarySPZ; // in case there are several z
@@ -289,6 +290,7 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
         
         // 4D local max
         ImageByte[] seedsSPZ = new ImageByte[primarySPZ.length];
+        bacmman.processing.optimization.EvaluationMonitor.check(parent);
         Filters.LocalMax[] lmZ = new Filters.LocalMax[primarySPZ.length];
         for (int z = 0; z<primarySPZ.length; ++z) {
             lmZ[z] = new Filters.LocalMax(new ImageMask2D(parent.getMask(), parent.getMask().sizeZ()!=input.sizeZ()?0:z));

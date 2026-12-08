@@ -40,10 +40,26 @@ public class ProcessingChain extends PluginParameter<ProcessingPipeline> impleme
         return ConfigIDAware.resolveLink(this, configID); // links to local repositories are stored relative to the dataset folder
     }
 
+    /** comparisons shown to the user that ignore the optimization settings (e.g. configuration library: the settings are not displayed), see {@link #ignoringOptimizationSettings} */
+    static final ThreadLocal<Boolean> IGNORE_OPTIMIZATION_SETTINGS = ThreadLocal.withInitial(() -> false);
+
+    /**
+     * Runs {@param comparison} with {@link #sameContent} ignoring the optimization settings of processing chains (they are not displayed in comparison views, e.g. the configuration library). Other comparisons (e.g. unsaved changes of the configuration) include them
+     */
+    public static <T> T ignoringOptimizationSettings(java.util.function.Supplier<T> comparison) {
+        boolean prev = IGNORE_OPTIMIZATION_SETTINGS.get();
+        IGNORE_OPTIMIZATION_SETTINGS.set(true);
+        try {
+            return comparison.get();
+        } finally {
+            IGNORE_OPTIMIZATION_SETTINGS.set(prev);
+        }
+    }
+
     @Override
     public boolean sameContent(Parameter other) {
         if (!super.sameContent(other)) return false;
-        if (other instanceof ProcessingChain && !optimizationSettings.sameContent(((ProcessingChain) other).optimizationSettings)) return false;
+        if (!IGNORE_OPTIMIZATION_SETTINGS.get() && other instanceof ProcessingChain && !optimizationSettings.sameContent(((ProcessingChain) other).optimizationSettings)) return false;
         return bacmman.github.gist.GistConfiguration.sameLink(this.getConfigID(), ((ConfigIDAware)other).getConfigID())
                 && Objects.equals(this.getConfigItemIdx(), ((ConfigIDAware)other).getConfigItemIdx());
     }

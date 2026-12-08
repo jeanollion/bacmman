@@ -153,7 +153,9 @@ public class SegmentOnly extends SegmentationProcessingPipeline<SegmentOnly> imp
         try {
             boolean multithreadF = multithread;
             pops = safeMap(Utils.parallel(allParents.stream(), parallel), subParent -> ProgressContext.call(null, () -> { // segmentation of a single parent does not report progress: it is counted here. No context, as other threads of the parallel stream do not see it
+                bacmman.processing.optimization.EvaluationMonitor.check(subParent); // parameter optimization: stops when cancelled
                 RegionPopulation pop = segmentParent(structureIdx, subParent, parentStructureIdx, subSegmentation, ref2D, multithreadF, applyToSegmenter, accessor);
+                bacmman.processing.optimization.EvaluationMonitor.frameDone(subParent, "segmentation");
                 progress.increment();
                 return pop;
             })).collect(Collectors.toList());

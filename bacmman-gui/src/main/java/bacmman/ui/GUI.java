@@ -1195,6 +1195,20 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 addToSelectionActionPerformed(0);
             }
         });
+        actionMap.put(Shortcuts.ACTION.ADD_CONTAINER_TO_SEL0, new AbstractAction("Add containing objects to selection 0") {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                addContainersToSelectionActionPerformed(0);
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.ADD_CHILDREN_TO_SEL0, new AbstractAction("Add contained objects to selection 0") {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                addChildrenToSelectionActionPerformed(0);
+            }
+        });
         actionMap.put(Shortcuts.ACTION.REM_FROM_SEL0, new AbstractAction("Remove from selection 0") {
             @Override
             public void actionPerformed(ActionEvent e) {
@@ -1220,6 +1234,20 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             public void actionPerformed(ActionEvent e) {
                 if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
                 addToSelectionActionPerformed(1);
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.ADD_CONTAINER_TO_SEL1, new AbstractAction("Add containing objects to selection 1") {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                addContainersToSelectionActionPerformed(1);
+            }
+        });
+        actionMap.put(Shortcuts.ACTION.ADD_CHILDREN_TO_SEL1, new AbstractAction("Add contained objects to selection 1") {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (!ImageWindowManagerFactory.getImageManager().isCurrentFocusOwnerAnImage()) return;
+                addChildrenToSelectionActionPerformed(1);
             }
         });
         actionMap.put(Shortcuts.ACTION.REM_FROM_SEL1, new AbstractAction("Remove from selection 1") {
@@ -6036,6 +6064,58 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
     public void updateSelectionListUI() {
         selectionList.updateUI();
     }
+    /**
+     * Adds to the active selections of group {@param selNumber} the objects of their object class that contain the selected objects (see {@link SegmentedObject#getParent(int)}: parent, or most overlapping object of the first common parent), e.g. the bacteria that contain manually created spots
+     */
+    public void addContainersToSelectionActionPerformed(int selNumber) {
+        addRelatedObjectsToSelection(selNumber, (o, oc) -> {
+            SegmentedObject c = o.getParent(oc);
+            return c == null ? Stream.empty() : Stream.of(c);
+        }, "contain");
+    }
+
+    /**
+     * Adds to the active selections of group {@param selNumber} the objects of their object class contained in the selected objects (see {@link SegmentedObject#getChildren(int)}: children, or overlapping objects of the first common parent), e.g. the spots of selected bacteria
+     */
+    public void addChildrenToSelectionActionPerformed(int selNumber) {
+        addRelatedObjectsToSelection(selNumber, (o, oc) -> {
+            Stream<SegmentedObject> c = o.getChildren(oc);
+            return c == null ? Stream.empty() : c;
+        }, "are contained in");
+    }
+
+    /**
+     * Adds to the active selections of group {@param selNumber} the objects of their object class related to the selected objects by {@param related} (selected object, object class → related objects)
+     * @param relation verb of the message when no object is related
+     */
+    void addRelatedObjectsToSelection(int selNumber, java.util.function.BiFunction<SegmentedObject, Integer, Stream<SegmentedObject>> related, String relation) {
+        if (!this.checkConnection()) return;
+        List<Selection> selList = this.getAddObjectsSelection(selNumber);
+        if (selList.isEmpty()) return;
+        List<SegmentedObject> current = ImageWindowManagerFactory.getImageManager().getSelectedLabileObjectsOrTracks(null);
+        if (current.isEmpty()) return;
+        int added = 0, missing = 0;
+        for (Selection s : selList) {
+            if (s.getObjectClassIdx() < 0) continue;
+            List<SegmentedObject> containers = new ArrayList<>();
+            for (SegmentedObject o : current) {
+                List<SegmentedObject> r = o.getStructureIdx() < 0 ? Collections.emptyList() : related.apply(o, s.getObjectClassIdx()).collect(Collectors.toList());
+                if (r.isEmpty()) ++missing;
+                for (SegmentedObject c : r) if (!containers.contains(c)) containers.add(c);
+            }
+            if (containers.isEmpty()) continue;
+            s.addElements(containers);
+            db.getSelectionDAO().store(s);
+            added += containers.size();
+        }
+        if (added == 0) Utils.displayTemporaryMessage("No object of the class of the active selection " + relation + " the selected object(s)", 5000);
+        else if (missing > 0) Utils.displayTemporaryMessage("For " + missing + " selected object(s), no object of the class of the active selection " + relation + " them", 5000);
+        selectionList.updateUI();
+        GUI.updateRoiDisplayForSelections();
+        resetSelectionHighlight();
+        if (db.isConfigurationReadOnly()) Utils.displayTemporaryMessage("Changes in selections will not be stored as database could not be locked", 5000);
+    }
+
     public void addToSelectionActionPerformed(int selNumber) {
         if (!this.checkConnection()) return;
         List<Selection> selList = this.getAddObjectsSelection(selNumber);

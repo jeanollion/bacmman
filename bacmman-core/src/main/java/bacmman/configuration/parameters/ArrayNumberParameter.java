@@ -92,9 +92,35 @@ public class ArrayNumberParameter extends ListParameterImpl<BoundedNumberParamet
             super.setContentFrom(other);
         } else if (other instanceof NumberParameter) {
             setValue(((NumberParameter) other).getValue().doubleValue());
+        } else if (other instanceof ArrayNumberRangeParameter) { // values of the range
+            setValue(((ArrayNumberRangeParameter) other).getArrayDouble());
         } else throw new IllegalArgumentException("wrong parameter type");
         if (this instanceof Deactivable && other instanceof Deactivable) ((Deactivable)this).setActivated(((Deactivable)other).isActivated());
     }
+    /** same values, or an {@link ArrayNumberRangeParameter} with the same values */
+    @Override
+    public boolean sameContent(Parameter other) {
+        if (other instanceof ArrayNumberRangeParameter) return Arrays.equals(getArrayDouble(), ((ArrayNumberRangeParameter) other).getArrayDouble());
+        return super.sameContent(other);
+    }
+
+    /** JSON of this parameter (list of values), or of an {@link ArrayNumberRangeParameter} (Min, Max, Step): its values */
+    @Override
+    public void initFromJSONEntry(Object json, boolean partialInit) {
+        if (isRangeJSON(json)) {
+            ArrayNumberRangeParameter range = new ArrayNumberRangeParameter(getName(), 6, 0, 0, 1, null, null);
+            range.initFromJSONEntry(json);
+            setValue(range.getArrayDouble());
+            return;
+        }
+        super.initFromJSONEntry(json, partialInit);
+    }
+
+    static boolean isRangeJSON(Object json) {
+        if (!bacmman.utils.JSONUtils.isJSONArrayMap(json) || ((org.json.simple.JSONArray) json).isEmpty()) return false;
+        return ((org.json.simple.JSONArray) json).stream().anyMatch(o -> ((org.json.simple.JSONObject) o).containsKey("Min"));
+    }
+
     public int[] getArrayInt() {
         return getActivatedChildren().stream().mapToInt(p -> (int)Math.round(p.getValue().doubleValue())).toArray();
     }

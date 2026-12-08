@@ -1035,6 +1035,13 @@ public class ConfigurationLibrary {
         return res;
     }
 
+    /** @return a copy of {@param o} without the optimization settings of processing chains (not displayed in the library) */
+    protected static JSONObject withoutOptimizationSettings(JSONObject o) {
+        JSONObject res = new JSONObject(o);
+        res.remove(bacmman.processing.optimization.OptimizationSettings.JSON_KEY);
+        return res;
+    }
+
     protected static JSONObject copy(JSONObject o) {
         try {
             return JSONUtils.parse(o.toJSONString());
@@ -1113,7 +1120,7 @@ public class ConfigurationLibrary {
             int linkedIdx = GistConfiguration.TYPE.WHOLE.equals(linked.getType()) && GistConfiguration.TYPE.PROCESSING.equals(type) ? block.getConfigItemIdx() : -1;
             ContainerParameter linkedBlock = GistConfiguration.getParameter(linked, linkedIdx, type, null);
             if (linkedBlock == null) return null;
-            if (withoutLinkKeys(edited).equals(withoutLinkKeys((JSONObject) linkedBlock.toJSONEntry())))
+            if (withoutOptimizationSettings(withoutLinkKeys(edited)).equals(withoutOptimizationSettings(withoutLinkKeys((JSONObject) linkedBlock.toJSONEntry())))) // optimization settings are not displayed in the library: not compared
                 return null; // not modified
             return new EditedLinkedBlock(type, objectClass, edited, block, linked, linkedIdx);
         } catch (IOException | RuntimeException e) {

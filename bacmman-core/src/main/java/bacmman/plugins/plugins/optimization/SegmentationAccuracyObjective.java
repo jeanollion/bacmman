@@ -25,14 +25,14 @@ import java.util.*;
  * Score (minimized) = Σ weight × count / number of curated objects + contour weight × (1 - SEG) [+ discrimination weight × (1 - discrimination of false positives by quality)]
  */
 public class SegmentationAccuracyObjective implements SegmentationObjective, Hint {
-    final BoundedNumberParameter proportion = new BoundedNumberParameter("Inclusion Proportion", 3, 0.5, 0.5, 1).setHint("An object belongs to (covers) a curated object if more than this proportion of the object (the curated object) is inside the other");
-    final BoundedNumberParameter missWeight = new BoundedNumberParameter("Miss Weight", 3, 1, 0, null);
-    final BoundedNumberParameter fpWeight = new BoundedNumberParameter("False Positive Weight", 3, 1, 0, null);
-    final BoundedNumberParameter overWeight = new BoundedNumberParameter("Over-segmentation Weight", 3, 1, 0, null).setHint("Weight of curated objects split into several objects");
-    final BoundedNumberParameter underWeight = new BoundedNumberParameter("Under-segmentation Weight", 3, 1, 0, null).setHint("Weight of curated objects merged into a single object");
-    final BoundedNumberParameter contourWeight = new BoundedNumberParameter("Contour Weight", 3, 1, 0, null).setHint("Weight of 1 - SEG (mean Jaccard index of curated objects with the object covering them)");
-    final BoundedNumberParameter discriminationWeight = new BoundedNumberParameter("Discrimination Weight", 3, 0, 0, null).setHint("Weight of 1 - discrimination of false positives by the quality of objects (see Spot Detection Objective). 0: quality is ignored");
-    final BoundedNumberParameter tpRetention = new BoundedNumberParameter("Retained Proportion", 3, 0.95, 0.5, 1).setHint("For the discrimination: the quality threshold keeps this proportion of detected curated objects");
+    final BoundedNumberParameter proportion = new BoundedNumberParameter("Inclusion Proportion", 3, 0.5, 0.5, 1).setHint("How much of an object must be inside another to be considered part of it. Higher values are stricter: objects must coincide more to be matched.<br><br>Technical: an object belongs to (covers) a curated object if more than this proportion of the object (of the curated object) is inside the other");
+    final BoundedNumberParameter missWeight = new BoundedNumberParameter("Miss Weight", 3, 1, 0, null).setHint("Importance of curated cells that are not found.<br><br>Technical: weight of the proportion of curated objects without matching object");
+    final BoundedNumberParameter fpWeight = new BoundedNumberParameter("False Positive Weight", 3, 1, 0, null).setHint("Importance of segmented objects that are not curated cells (false objects).<br><br>Technical: weight of the proportion of objects without matching curated object");
+    final BoundedNumberParameter overWeight = new BoundedNumberParameter("Over-segmentation Weight", 3, 1, 0, null).setHint("Importance of curated cells cut into several pieces. Increase it if cut cells are worse for your analysis than merged cells.<br><br>Technical: weight of the proportion of curated objects covered by several objects");
+    final BoundedNumberParameter underWeight = new BoundedNumberParameter("Under-segmentation Weight", 3, 1, 0, null).setHint("Importance of several curated cells merged into a single object. Increase it if merged cells are worse for your analysis than cut cells.<br><br>Technical: weight of the proportion of curated objects merged with others into one object");
+    final BoundedNumberParameter contourWeight = new BoundedNumberParameter("Contour Weight", 3, 1, 0, null).setHint("Importance of the precision of the contours of the cells that are found. Increase it to favor accurate shapes (e.g. for size or fluorescence measurements).<br><br>Technical: weight of 1 − SEG (mean Jaccard index of the curated objects with the object covering them)");
+    final BoundedNumberParameter discriminationWeight = new BoundedNumberParameter("Discrimination Weight", 3, 0, 0, null).setHint("Importance of a quality that ranks real cells above false objects, so that a quality threshold could remove the false objects. 0 (default): the quality is ignored.<br><br>Technical: weight of 1 − discrimination of the false positives by the quality of the objects (see Spot Detection Objective)");
+    final BoundedNumberParameter tpRetention = new BoundedNumberParameter("Retained Proportion", 3, 0.95, 0.5, 1).setHint("Used with the discrimination: the quality threshold is placed so that it keeps this proportion of the detected curated cells. Lower values tolerate more false objects but accept losing more real cells to the threshold.<br><br>Technical: (1 − Retained Proportion) quantile of the quality of the detected curated objects");
 
     public SegmentationAccuracyObjective setWeights(double miss, double falsePositive, double overSegmentation, double underSegmentation, double contour) {
         missWeight.setValue(miss);
@@ -115,6 +115,6 @@ public class SegmentationAccuracyObjective implements SegmentationObjective, Hin
 
     @Override
     public String getHintText() {
-        return "Segmentation criterion suited to cells: missed and false objects, over-segmentation (curated object split), under-segmentation (curated objects merged) and contour accuracy (SEG)";
+        return "Scores a cell segmentation compared to curated cells (lower is better): missed cells, false cells, curated cells cut into several pieces, several curated cells merged into one, and how well the contours match. Increase a weight to make that kind of error count more.<br><br>Technical: weighted sum of the proportions of missed, false, over-segmented and under-segmented objects, and of 1 − SEG (mean Jaccard index)";
     }
 }

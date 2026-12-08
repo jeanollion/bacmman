@@ -411,6 +411,29 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      */
     abstract void solveComponent(int[] nodes, int workers);
 
+    /** shared watcher of the CP-SAT searches of cancellable problems (see {@link LinkingProblem#setCancellation}) */
+    static final java.util.concurrent.ScheduledExecutorService CANCELLATION_WATCHER = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "LinkingCancellationWatcher");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /**
+     * Solves {@param model} with {@param cp}: when the problem is cancellable (e.g. parameter optimization), the search is stopped when it is cancelled, and {@link bacmman.processing.optimization.OptimizationCancelledException} is thrown
+     */
+    com.google.ortools.sat.CpSolverStatus solveCancellable(com.google.ortools.sat.CpSolver cp, com.google.ortools.sat.CpModel model) {
+        if (!problem.isCancellable()) return cp.solve(model);
+        java.util.concurrent.ScheduledFuture<?> watch = CANCELLATION_WATCHER.scheduleAtFixedRate(() -> {
+            if (problem.isCancelled()) cp.stopSearch();
+        }, 200, 200, java.util.concurrent.TimeUnit.MILLISECONDS);
+        try {
+            return cp.solve(model);
+        } finally {
+            watch.cancel(false);
+            problem.checkCancelled();
+        }
+    }
+
     /**
      * Adds costs to objects and links before {@link #solve()}, e.g. the opposite of the errors for loss-augmented inference (structured learning)
      * @param node added to the cost of each object (graph index), null: none

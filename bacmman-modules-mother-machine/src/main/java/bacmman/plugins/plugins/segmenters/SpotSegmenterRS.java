@@ -55,8 +55,8 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     public final static Logger logger = LoggerFactory.getLogger(SpotSegmenterRS.class);
     // scales
     NumberParameter smoothScale = new BoundedNumberParameter("Smooth globalScale", 5, 1.5, 0, 5).setHint("Scale (in pixels) for gaussian smooth <br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
-    BoundedNumberParameter radius = new BoundedNumberParameter("Radius", 1, 5, 1, null);
-    ArrayNumberParameter radii = new ArrayNumberParameter("Radial Symmetry Radii", 0, radius).setSorted(true).setValue(1, 2, 3, 4).setHint("Radii used in the transformation. <br />Low values tend to add noise and detect small objects, high values tend to remove details and detect large objects");
+    // radii of the radial symmetry transform (configurations saved with an explicit list of radii are converted, see ArrayNumberRangeParameter)
+    ArrayNumberRangeParameter radii = new ArrayNumberRangeParameter("Radial Symmetry Radii", 1, 1, 2, 0.5, 0.5, null).setHint("Radii used in the radial symmetry transformation (in pixels): from <em>Min</em> (about the radius of the smallest spots to detect) to <em>Max</em> (largest spots) by <em>Step</em>.<br />Low values tend to add noise and detect small objects, high values tend to remove details and detect large objects. Changing the radii changes the values of the radial symmetry image, and thus the suitable <em>Radial Symmetry Threshold</em>");
     NumberParameter typicalSigma = new BoundedNumberParameter("Typical sigma", 1, 2, 1, null).setHint("Typical sigma of spot when fitted by a gaussian. Gaussian fit will be performed on an area of span 2 * σ +1 around the center. When two (or more) spot have spans that overlap, they are fitted together");
     ScaleXYZParameter maxLocalRadius = new ScaleXYZParameter("Max local radius", 1.5, 1.5 * 3, false).setNumberParameters(1, null, 1, true, true).setHint("Radius of local maxima filter for seed detection step. Increasing the value will decrease false positive spots but decrease the capacity to segment close spots. <br/> This parameter also defines the z-anisotropy ratio used for gaussian fit and gaussian and radial symmetry transform");
     enum NORMALIZATION_MODE {NO_NORMALIZATION, GLOBAL, PER_CELL, PER_CELL_CENTER}
@@ -76,8 +76,8 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     public EnumChoiceParameter<LOCAL_MAX_MODE> localMaxMode = new EnumChoiceParameter<>("Local Max Image", LOCAL_MAX_MODE.values(), LOCAL_MAX_MODE.Gaussian).setHint("On which image local max filter will be run to detects seeds");
 
     //NumberParameter symmetryThresholdLegacy = new NumberParameter<>("Radial Symmetry Threshold", 2, 5).setEmphasized(true) // was 2.25
-    PluginParameter<Thresholder> symmetryThreshold = new PluginParameter<>("Radial Symmetry Threshold", Thresholder.class, new BackgroundThresholder(3, 3, 2), false).setEmphasized(true).setHint("Radial Symmetry threshold for selection of watershed seeds.<br />Higher values tend to increase false negative detections and decrease false positive detection.<br /><br />Radial Symmetry transform allows to highlight spots in an image by estimating the local radial symmetry. Implementation of the algorithm described in Loy & Zelinsky, IEEE, 2003<br />  Configuration hint: refer to the <em>Radial Symmetry</em> image displayed in test mode");
-    PluginParameter<Thresholder> intensityThreshold = new PluginParameter<>("Seed Threshold", Thresholder.class, new BackgroundThresholder(3, 3, 2), false).setEmphasized(true).setHint("Threshold on gaussian for selection of watershed seeds.<br /> Higher values tend to increase false negative detections and decrease false positive detections.<br />Configuration hint: refer to <em>Gaussian</em> image displayed in test mode"); // was 1.6
+    PluginParameter<Thresholder> symmetryThreshold = new PluginParameter<>("Radial Symmetry Threshold", Thresholder.class, new ConstantValue(0.3), false).setEmphasized(true).setHint("Radial Symmetry threshold for selection of watershed seeds.<br />Higher values tend to increase false negative detections and decrease false positive detection.<br /><br />Radial Symmetry transform allows to highlight spots in an image by estimating the local radial symmetry. Implementation of the algorithm described in Loy & Zelinsky, IEEE, 2003<br />  Configuration hint: refer to the <em>Radial Symmetry</em> image displayed in test mode");
+    PluginParameter<Thresholder> intensityThreshold = new PluginParameter<>("Seed Threshold", Thresholder.class, new ConstantValue(3), false).setEmphasized(true).setHint("Threshold on gaussian for selection of watershed seeds.<br /> Higher values tend to increase false negative detections and decrease false positive detections.<br />Configuration hint: refer to <em>Gaussian</em> image displayed in test mode"); // was 1.6
     NumberParameter minOverlap = new BoundedNumberParameter("Min Overlap %", 1, 20, 0, 100).setHint("When the center of a spot (after gaussian fit) is located oustide the parent object class (e.g. bacteria), the spot is erased if the overlap percentage with the bacteria is inferior to this value. (0%: spots are never erased)");
 
     enum QUALITY {sqGR, sqIR, GR, IR, G, I}
@@ -199,6 +199,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         //logger.debug("get maps..");
         Image smooth = pv.getSmoothedMap();
         Image radSym = pv.getRadialSymmetryMap();
+        bacmman.processing.optimization.EvaluationMonitor.check(parent); // parameter optimization: stops when cancelled (maps are the longest step)
 
         double thresholdSeeds = thresholderSeeds.runThresholder(radSym, parent);
         double intensityThreshold = intensityThresholder.runThresholder(smooth, parent);
@@ -244,6 +245,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             List<Image> radSymPlanes = radSym.splitZPlanes();
             IntStream.range(0, fitImagePlanes.size()).forEachOrdered(z -> {
                 List<Point> seedsZ = seeds.stream().filter(p -> p.get(2)==z).collect(Collectors.toList());
+                bacmman.processing.optimization.EvaluationMonitor.check(parent); // parameter optimization: stops when cancelled (gaussian fit)
                 Map<Point, Spot> seedMapSpotsZ = fitAndSetQuality(radSymPlanes.get(z), smoothPlanes.get(z), fitImagePlanes.get(z), seedsZ, seedsZ, typicalSigma.getDoubleValue(), typicalSigma.getDoubleValue() * getAnisotropyRatio(input), quality.getSelectedEnum(), parallel);
                 removeSpotsFarFromSeeds.accept(seedMapSpotsZ);
                 segmentedSpots.addAll(seedMapSpotsZ.values());
@@ -251,6 +253,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             segmentedSpots.forEach(s->s.setIs2D(false));
         } else {
             //logger.debug("gaussian fit...");
+            bacmman.processing.optimization.EvaluationMonitor.check(parent); // parameter optimization: stops when cancelled (gaussian fit)
             Map<Point, Spot> seedMapSpot = fitAndSetQuality(radSym, smooth, fitImage, seeds, seeds, typicalSigma.getDoubleValue(), typicalSigma.getDoubleValue() * getAnisotropyRatio(input), quality.getSelectedEnum(), parallel);
             removeSpotsFarFromSeeds.accept(seedMapSpot);
             segmentedSpots.addAll(seedMapSpot.values());
@@ -398,7 +401,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
 
     @Override
     public RegionPopulation splitObject(Image input, SegmentedObject parent, int objectClassIdx, Region object) {
-        Image wsMap = FastRadialSymmetryTransformUtil.runTransform(input, radii.getArrayDouble(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 1.5, 1, 0, parallel, 1.5, 1.5 * getAnisotropyRatio(input));
+        Image wsMap = FastRadialSymmetryTransformUtil.runTransform(input, getRadii(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 1.5, 1, 0, parallel, 1.5, 1.5 * getAnisotropyRatio(input));
         wsMap = object.isAbsoluteLandMark() ? wsMap.cropWithOffset(object.getBounds()) : wsMap.crop(object.getBounds());
         RegionPopulation res =  WatershedObjectSplitter.splitInTwoSeedSelect(wsMap, object.getMask(), true, true, manualSplitVerbose, parallel);
         res.translate(object.getBounds(), object.isAbsoluteLandMark());
@@ -447,7 +450,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         Image[] maps = new Image[3];
         Function<Image, Image> gaussF = smoothScale > 0 ? f->ImageDerivatives.gaussianSmooth(f, ImageDerivatives.getScaleArray(smoothScale, smoothScale * getAnisotropyRatio(rawSource), rawSource), parallel).setName("gaussian: "+smoothScale) : f -> TypeConverter.toFloat(f, null, true);
         maps[0] = planeByPlane && filteredSource.sizeZ()>1 && smoothScale > 0 ? ImageOperations.applyPlaneByPlane(filteredSource, gaussF) : gaussF.apply(filteredSource); //
-        Function<Image, Image> symF = f->FastRadialSymmetryTransformUtil.runTransform(f, radii.getArrayDouble(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 0.5,1, 0, parallel, 1.5, 1.5 * getAnisotropyRatio(rawSource));
+        Function<Image, Image> symF = f->FastRadialSymmetryTransformUtil.runTransform(f, getRadii(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 0.5,1, 0, parallel, 1.5, 1.5 * getAnisotropyRatio(rawSource));
         maps[1] = planeByPlane && filteredSource.sizeZ()>1 ? ImageOperations.applyPlaneByPlane(filteredSource, symF) : symF.apply(filteredSource);
         if (parentMask.sizeZ() == 1 && filteredSource.sizeZ() > 1) parentMask = new ImageMask2D(parentMask);
         if (localMax) {
@@ -503,10 +506,21 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     }
 
     // optimization hints: thresholds are given by the thresholder plugins (e.g. sigma factors of BackgroundThresholder)
+    /**
+     * @return radii of the radial symmetry transform
+     */
+    public double[] getRadii() {
+        return radii.getArrayDouble();
+    }
+
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
         return java.util.stream.Stream.of(
-                bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4),
+                bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4).influences(intensityThreshold), // the seed threshold applies to the smoothed image
+                bacmman.processing.optimization.OptimizationHint.of(normMode).tunable(false), // changes the scale of the thresholds completely
+                bacmman.processing.optimization.OptimizationHint.of(radii.getMin()).range(1, 2).influences(symmetryThreshold), // the values of the radial symmetry image depend on the radii; Min ≤ Max: validity of the radii
+                bacmman.processing.optimization.OptimizationHint.of(radii.getMax()).range(2, 3).influences(symmetryThreshold),
+                bacmman.processing.optimization.OptimizationHint.of(backgroundEstimation.getParameter().getActionableParameter()).tunable(false),
                 bacmman.processing.optimization.OptimizationHint.of(typicalSigma).range(1, 4),
                 bacmman.processing.optimization.OptimizationHint.of(minOverlap).selectedByDefault(false),
                 bacmman.processing.optimization.OptimizationHint.of(quality),

@@ -34,7 +34,7 @@ import bacmman.plugins.ThresholderHisto;
  *
  * @author Jean Ollion
  */
-public class ConstantValue implements SimpleThresholder, Thresholder, ThresholderHisto, HintSimple {
+public class ConstantValue implements SimpleThresholder, Thresholder, ThresholderHisto, HintSimple, bacmman.plugins.Optimizable {
     NumberParameter value = new NumberParameter<>("Value", 8, 1).setEmphasized(true);
     
     public ConstantValue() {}
@@ -44,6 +44,19 @@ public class ConstantValue implements SimpleThresholder, Thresholder, Thresholde
     
     public Parameter[] getParameters() {
         return new Parameter[]{value};
+    }
+
+    /**
+     * The value can be tuned: default range from a quarter to four times the current value (logarithmic scale); [-1, 1] if the value is zero
+     */
+    @Override
+    public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
+        double v = value.getValue().doubleValue();
+        bacmman.processing.optimization.OptimizationHint h = bacmman.processing.optimization.OptimizationHint.of(value);
+        if (v > 0) h.range(v / 4, v * 4).log(true);
+        else if (v < 0) h.range(v * 4, v / 4).log(false);
+        else h.range(-1, 1).log(false);
+        return java.util.Collections.singletonList(h);
     }
 
     public boolean does3D() {

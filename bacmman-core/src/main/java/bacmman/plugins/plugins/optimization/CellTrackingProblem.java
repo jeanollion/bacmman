@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class CellTrackingProblem implements TrackingProblem, Hint {
-    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective(), false).setHint("Objective of the tracking stage (pre-configured for cells: can be adjusted)");
+    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective(), false).setHint("How the tracking is scored (pre-configured for cells). It can be adjusted, e.g. the importance of missed links versus wrong links");
 
     @Override
     public TrackingObjective getObjective() {
@@ -19,6 +19,6 @@ public class CellTrackingProblem implements TrackingProblem, Hint {
 
     @Override
     public String getHintText() {
-        return "Cell tracking: scored by AOGM, cells matched by overlap. The segmentation is fixed (current segmentation parameters), except for a joint segmentation and tracking stage";
+        return "Tunes cell tracking: the links between cells are compared to the curated tracks. The segmentation is not changed (except with joint segmentation and tracking).<br><br>Technical: tracking objective AOGM, cells matched by overlap";
     }
 }

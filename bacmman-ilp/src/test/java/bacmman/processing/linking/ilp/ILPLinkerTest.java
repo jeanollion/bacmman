@@ -56,6 +56,24 @@ public class ILPLinkerTest {
     }
 
 
+    /** cancellation (e.g. parameter optimization): a cancelled problem stops; a cancellable problem that is not cancelled gives the same links */
+    @Test
+    public void cancellation() {
+        List<Pt> pts = new ArrayList<>();
+        for (int f = 0; f < 5; ++f) {
+            pts.add(new Pt(f, f * 0.5));
+            pts.add(new Pt(f, 10 + f * 0.5));
+        }
+        try {
+            run(problem(pts, 2, 0).setCancellation(() -> true), new ILPCosts());
+            fail("cancelled linking should stop");
+        } catch (RuntimeException e) {
+            assertNotNull("cancellation: " + e, bacmman.processing.optimization.EvaluationMonitor.cancellationCause(e));
+        }
+        Linker.LinkingResult<Pt> res = run(problem(pts, 2, 0).setCancellation(() -> false), new ILPCosts());
+        assertEquals(8, res.graph.edgeCount());
+    }
+
     @Test
     public void twoParallelTracks() {
         List<Pt> pts = new ArrayList<>();

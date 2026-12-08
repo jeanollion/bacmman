@@ -17,6 +17,7 @@ public class CompassSearch {
     double initialStep = 0.25, minStep = 1. / 64;
     int maxEvaluations = 200;
     double minRelativeImprovement = 0;
+    int compensationEvaluations = 4;
     Consumer<String> log = logger::info;
 
     public static class Evaluation {
@@ -55,6 +56,14 @@ public class CompassSearch {
         return this;
     }
 
+    /**
+     * @param compensationEvaluations maximal number of evaluations used to re-tune each parameter influenced by a moved parameter (see {@link TunableParameter#influenced}), before the move is judged
+     */
+    public CompassSearch setCompensationEvaluations(int compensationEvaluations) {
+        this.compensationEvaluations = Math.max(0, compensationEvaluations);
+        return this;
+    }
+
     public CompassSearch setLogger(Consumer<String> log) {
         this.log = log;
         return this;
@@ -72,6 +81,11 @@ public class CompassSearch {
         Map<String, Double> cache = new HashMap<>();
         List<Evaluation> history = new ArrayList<>();
         double best = evaluate(u, score, cache, history);
+        int[][] influenced = new int[n][];
+        for (int i = 0; i < n; ++i) {
+            TunableParameter pi = parameters.get(i);
+            influenced[i] = java.util.stream.IntStream.range(0, n).filter(j -> parameters.get(j) != pi && pi.influenced.contains(parameters.get(j))).toArray();
+        }
         double step = initialStep;
         while (step >= minStep && history.size() < maxEvaluations) {
             boolean improved = false;
@@ -80,8 +94,32 @@ public class CompassSearch {
                     double[] cand = u.clone();
                     cand[i] = Math.max(0, Math.min(1, u[i] + dir * step));
                     if (cand[i] == u[i]) continue;
-                    double s = evaluate(cand, score, cache, history);
-                    if (s < best - Math.max(1e-9, minRelativeImprovement * Math.abs(best))) {
+                    double[] move = cand.clone();
+                    double s = evaluateCompensated(cand, influenced[i], step, score, cache, history);
+                    if (!improves(s, best) && invalid.contains(key(move))) { // move blocked by a validity constraint (e.g. Min ≤ Max of a range): combined with a move of another parameter, the search can slide along the constraint
+                        double[] combined = null;
+                        for (int j = 0; j < n && combined == null && history.size() < maxEvaluations; ++j) {
+                            if (j == i) continue;
+                            for (int dj : new int[]{1, -1}) {
+                                double[] c = move.clone();
+                                c[j] = Math.max(0, Math.min(1, move[j] + dj * step));
+                                if (c[j] == move[j]) continue;
+                                double sc = evaluateCompensated(c, influenced[i], step, score, cache, history);
+                                if (improves(sc, best)) {
+                                    s = sc;
+                                    combined = c;
+                                    break;
+                                }
+                            }
+                        }
+                        if (combined != null) {
+                            best = s;
+                            u = combined;
+                            improved = true;
+                            break;
+                        }
+                    }
+                    if (improves(s, best)) {
                         best = s;
                         u = cand;
                         improved = true;
@@ -90,8 +128,8 @@ public class CompassSearch {
                             double[] further = u.clone();
                             further[i] = Math.max(0, Math.min(1, u[i] + dir * step));
                             if (further[i] == u[i]) break;
-                            double s2 = evaluate(further, score, cache, history);
-                            if (s2 < best - Math.max(1e-9, minRelativeImprovement * Math.abs(best))) {
+                            double s2 = evaluateCompensated(further, influenced[i], step, score, cache, history);
+                            if (improves(s2, best)) {
                                 best = s2;
                                 u = further;
                             } else break;
@@ -109,6 +147,39 @@ public class CompassSearch {
         return history;
     }
 
+    /**
+     * Score of {@param u} after a short re-tuning of the parameters {@param influenced} (moves of ±{@param step}, kept while they improve; at most {@link #compensationEvaluations} evaluations each): a move of a parameter that changes the meaning of others is judged with adapted values of the others. {@param u} is updated with the re-tuned values
+     */
+    double evaluateCompensated(double[] u, int[] influenced, double step, ToDoubleFunction<List<TunableParameter>> score, Map<String, Double> cache, List<Evaluation> history) {
+        double s = evaluate(u, score, cache, history);
+        for (int d : influenced) {
+            int count = 0;
+            for (int dir : new int[]{1, -1}) {
+                boolean moved = false;
+                while (count < compensationEvaluations && history.size() < maxEvaluations) {
+                    double[] c = u.clone();
+                    c[d] = Math.max(0, Math.min(1, u[d] + dir * step));
+                    if (c[d] == u[d]) break;
+                    double sc = evaluate(c, score, cache, history);
+                    ++count;
+                    if (improves(sc, s)) {
+                        s = sc;
+                        System.arraycopy(c, 0, u, 0, u.length);
+                        moved = true;
+                    } else break;
+                }
+                if (moved) break;
+            }
+        }
+        return s;
+    }
+
+    /** @return whether {@param s} is better than {@param best} by at least the minimal improvement; any valid score improves on an invalid one (infinite) */
+    boolean improves(double s, double best) {
+        if (Double.isInfinite(best)) return s < best;
+        return s < best - Math.max(1e-9, minRelativeImprovement * Math.abs(best));
+    }
+
     double[] values(double[] u) {
         double[] v = new double[u.length];
         for (int i = 0; i < u.length; ++i) v[i] = parameters.get(i).fromUnit(u[i]);
@@ -124,12 +195,24 @@ public class CompassSearch {
         return sb.toString();
     }
 
+    /** keys of the invalid configurations met by the search (see {@link TunableParameter#isValid}) */
+    final Set<String> invalid = new HashSet<>();
+
+    String key(double[] u) {
+        return Arrays.toString(values(u));
+    }
+
     double evaluate(double[] u, ToDoubleFunction<List<TunableParameter>> score, Map<String, Double> cache, List<Evaluation> history) {
         double[] v = values(u);
         String key = Arrays.toString(v);
         Double cached = cache.get(key);
         if (cached != null) return cached;
         for (int i = 0; i < u.length; ++i) parameters.get(i).set(v[i]);
+        if (!TunableParameter.allValid(parameters)) { // invalid configuration (e.g. Min > Max of a range): not evaluated, not counted
+            cache.put(key, Double.POSITIVE_INFINITY);
+            invalid.add(key);
+            return Double.POSITIVE_INFINITY;
+        }
         double s = score.applyAsDouble(parameters);
         cache.put(key, s);
         history.add(new Evaluation(v, s));

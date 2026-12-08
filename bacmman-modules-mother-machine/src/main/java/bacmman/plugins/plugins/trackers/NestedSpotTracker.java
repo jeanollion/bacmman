@@ -235,6 +235,7 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         });
         //Map<SegmentedObject, BacteriaSpineLocalizer> lMap = parallele(parentWithSpine.stream(), true).collect(Collectors.toMap(b->b, b->new BacteriaSpineLocalizer(b.getRegion()))); // spine are long to compute: better performance when computed all at once
         MultipleException me = new MultipleException();
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: spines"); // parameter optimization: progress, stops when cancelled
         Map<SegmentedObject, BacteriaSpineLocalizer> lMap = Utils.toMapWithNullValues(Utils.parallel(parentWithSpine.stream(), true), b->b, Utils.applyREx(b-> new BacteriaSpineLocalizer(b.getRegion(), coordinates3D)), true, me);  // spine are long to compute: better performances when computed all at once
         final HashMapGetCreate<SegmentedObject, BacteriaSpineLocalizer> localizerMap = HashMapGetCreate.getRedirectedMap(Utils.applyCollectEx((SegmentedObject s) -> new BacteriaSpineLocalizer(s.getRegion(), coordinates3D), me), HashMapGetCreate.Syncronization.SYNC_ON_KEY);
         localizerMap.putAll(lMap);
@@ -255,6 +256,7 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         });
         Map<Integer, List<SegmentedObject>> objectsF = SegmentedObjectUtils.getChildrenByFrame(parentTrack, structureIdx);
         long t0 = System.currentTimeMillis();
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: candidates");
         tmi.addObjects(objectsF);
         long t1 = System.currentTimeMillis();
         if (LQSpots || logger.isDebugEnabled()) {
@@ -264,6 +266,7 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         }
         if (LQSpots) { // sequence to remove LQ spots
             distParams.includeLQ=false;
+            bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: frame to frame");
             boolean ok = tmi.processFTF(maxLinkingDistance); //FTF only with HQ
             distParams.includeLQ=true;
             if (ok) ok = tmi.processFTF(maxLinkingDistance); // FTF HQ+LQ
@@ -280,7 +283,9 @@ public class NestedSpotTracker implements TrackerSegmenter, TestableProcessingPl
         }
         long t2 = System.currentTimeMillis();
         boolean ok = true; 
+        bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: frame to frame");
         ok = tmi.processFTF(maxLinkingDistance);
+        if (ok) bacmman.processing.optimization.EvaluationMonitor.step(parentTrack.get(0), "tracking: gap closing");
         if (ok) ok = tmi.processSegments(maxLinkingDistanceGC, maxFrameDiff-1, allowSplit, allowMerge);
         if (ok && LQSpots) {
             //switchCrossingLinksWithLQBranches(tmi, maxLinkingDistanceGC/Math.sqrt(2), maxLinkingDistanceGC, maxGap); // remove crossing links

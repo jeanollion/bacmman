@@ -393,7 +393,32 @@ public class CuratedTracks {
     }
 
     /**
-     * @return two disjoint subsets of tracks (alternating tracks): the first to optimize parameters, the second to evaluate them
+     * Two disjoint subsets of tracks, the first to optimize parameters, the second to evaluate them. The side of each track is given by its identity (position, parent object at the first frame), so that adding or removing tracks does not move the others (curated data that grows during a human-in-the-loop session: the evaluation data stays the same). With at least 2 tracks, both subsets are non-empty
+     */
+    public List<List<Track>> stableSplit() {
+        List<Track> a = new ArrayList<>(), b = new ArrayList<>();
+        for (Track t : tracks) (side(t) == 0 ? a : b).add(t);
+        if (tracks.size() > 1 && (a.isEmpty() || b.isEmpty())) { // all on one side: the track with the smallest identity goes to the other side
+            List<Track> full = a.isEmpty() ? b : a, empty = a.isEmpty() ? a : b;
+            Track m = full.stream().min(java.util.Comparator.comparing(CuratedTracks::identity)).get();
+            full.remove(m);
+            empty.add(m);
+        }
+        return Arrays.asList(a, b);
+    }
+
+    static String identity(Track t) {
+        return t.position + "/" + bacmman.data_structure.SegmentedObjectUtils.getIndices(t.parentTrack.get(0));
+    }
+
+    static int side(Track t) {
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(identity(t).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return (int) (crc.getValue() % 2);
+    }
+
+    /**
+     * @return two disjoint subsets of tracks (alternating tracks): the first to optimize parameters, the second to evaluate them (see also {@link #stableSplit()})
      */
     public List<List<Track>> split() {
         List<Track> a = new ArrayList<>(), b = new ArrayList<>();

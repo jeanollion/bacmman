@@ -61,6 +61,7 @@ public class OptimizationHints {
                             if (h == null) continue;
                             ParameterSpec spec = toSpec(root, instance, path, h);
                             if (spec == null) continue;
+                            if (!isEmphasized(root, spec.get(root))) spec.setOptimized(false); // selected by default: emphasized parameters only
                             if (res.stream().anyMatch(e -> e.spec.getPath().equals(spec.getPath()))) continue; // hint of an enclosing plugin overrides the hint of a nested plugin
                             res.add(new Entry(spec, h, h.stage == OptimizationHint.STAGE.ANY ? pluginStage : h.stage, pp.getPluginName(), new ArrayList<>(path)));
                         }
@@ -106,6 +107,22 @@ public class OptimizationHints {
         return false;
     }
 
+    /**
+     * Main parameter: {@param p} and the parameters that contain it within its segmenter / tracker are emphasized (e.g. the value of a constant threshold is a main parameter if the threshold is emphasized in the segmenter)
+     * @return whether {@param p} is a main parameter
+     */
+    public static boolean isEmphasized(Parameter root, Parameter p) {
+        if (p == null) return false;
+        for (Parameter cur = p; cur != null && cur != root; cur = cur.getParent() instanceof Parameter ? (Parameter) cur.getParent() : null) {
+            if (cur != p && cur instanceof PluginParameter && ((PluginParameter<?>) cur).isOnePluginSet()) { // parameters of the main plugins: segmenter, tracker, processing pipeline
+                Class<?> c = ((PluginParameter<?>) cur).getSelectedPluginClass();
+                if (bacmman.plugins.Segmenter.class.isAssignableFrom(c) || bacmman.plugins.Tracker.class.isAssignableFrom(c) || bacmman.plugins.ProcessingPipeline.class.isAssignableFrom(c)) return true;
+            }
+            if (!cur.isEmphasized()) return false;
+        }
+        return true;
+    }
+
     static ParameterSpec toSpec(Parameter root, Plugin instance, List<String> pluginPath, OptimizationHint h) {
         List<String> rel = relativePath(instance, h.parameter);
         if (rel == null) return null;
@@ -135,6 +152,13 @@ public class OptimizationHints {
             }
         }
         if (!h.selectedByDefault) spec.setOptimized(false);
+        for (Parameter t : h.influenced) {
+            List<String> tRel = relativePath(instance, t);
+            if (tRel == null) continue;
+            List<String> tPath = new ArrayList<>(pluginPath);
+            tPath.addAll(tRel);
+            spec.addInfluenced(tPath);
+        }
         return spec;
     }
 

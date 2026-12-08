@@ -58,6 +58,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
 
     @Override
     void solveComponent(int[] nodes, int workers) {
+        problem.checkCancelled(); // e.g. cancelled parameter optimization
         if (solvePinned(nodes)) return;
         if (hasCoverGroups(nodes)) { // segmentation alternatives: the whole component with the MIP solver (the reduced-cost fixing splits components by links, which would separate exclusive objects), CP-SAT as fallback
             List<Integer> edgeIdx = new ArrayList<>();
@@ -770,7 +771,7 @@ public class ILPSolver<S extends GraphObject<S>> extends AbstractLinkingSolver<S
         if (timeLimit > 0) params.setMaxTimeInSeconds(timeLimit);
         if (relativeGapLimit > 0) params.setRelativeGapLimit(relativeGapLimit);
         params.setLogSearchProgress(verbose);
-        CpSolverStatus status = solver.solve(model);
+        CpSolverStatus status = solveCancellable(solver, model);
         if (!CpSolverStatus.OPTIMAL.equals(status) && !CpSolverStatus.FEASIBLE.equals(status)) {
             throw new RuntimeException("ILP linking: no solution for a component of " + nodes.length + " objects. Status: " + status + (CpSolverStatus.UNKNOWN.equals(status) ? " (time limit reached before any solution was found)" : ""));
         }

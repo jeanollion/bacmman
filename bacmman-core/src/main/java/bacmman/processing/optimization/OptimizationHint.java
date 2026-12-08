@@ -22,6 +22,8 @@ public class OptimizationHint {
     Parameter relativeTo;
     double ratio = 1;
     boolean selectedByDefault = true;
+    boolean tunable = true;
+    final java.util.List<Parameter> influenced = new java.util.ArrayList<>();
 
     public OptimizationHint(Parameter parameter) {
         if (!(parameter instanceof NumberParameter) && !(parameter instanceof AbstractChoiceParameter)) throw new IllegalArgumentException("Parameter " + parameter.getName() + " is neither numerical nor a choice");
@@ -76,6 +78,27 @@ public class OptimizationHint {
         this.relativeTo = source;
         this.ratio = ratio;
         return this;
+    }
+
+    /**
+     * Not tunable: the parameter is never proposed for optimization, and cannot be selected (e.g. a normalization scheme: changing it changes the scale of the thresholds completely, which a search cannot follow)
+     */
+    public OptimizationHint tunable(boolean tunable) {
+        this.tunable = tunable;
+        return this;
+    }
+
+    /**
+     * One-way influence: changing this parameter changes the meaning (scale) of {@param targets} (or of the tunable parameters they contain, e.g. the value of a threshold plugin), e.g. the smoothing scale and an intensity threshold on the smoothed image.
+     * When the search moves this parameter, it re-tunes the influenced parameters before judging the move
+     */
+    public OptimizationHint influences(Parameter... targets) {
+        for (Parameter t : targets) if (t != null) influenced.add(t);
+        return this;
+    }
+
+    public boolean isTunable() {
+        return tunable;
     }
 
     /** whether the parameter is selected for optimization by default (otherwise it is only proposed) */
