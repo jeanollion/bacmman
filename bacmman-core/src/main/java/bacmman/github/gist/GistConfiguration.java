@@ -1,12 +1,14 @@
 package bacmman.github.gist;
 
 import bacmman.configuration.experiment.ConfigIDAware;
+import bacmman.configuration.experiment.ConfigurationMapping;
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Position;
 import bacmman.configuration.experiment.Structure;
 import bacmman.configuration.parameters.*;
 import bacmman.core.RepositoryGateway;
 import bacmman.plugins.Hint;
+import bacmman.ui.gui.MappingPanel;
 import bacmman.ui.logger.ProgressDisplay;
 import bacmman.utils.IconUtils;
 import bacmman.utils.JSONUtils;
@@ -34,15 +36,15 @@ import static bacmman.github.gist.GistConfiguration.TYPE.*;
 public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
     public static final Logger logger = LoggerFactory.getLogger(GistConfiguration.class);
 
-    public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, UserAuth auth, Component ui) {
-        copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, GistRepository.github(auth), ui);
+    public static boolean copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, UserAuth auth, Component ui) {
+        return copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, GistRepository.github(auth), ui);
     }
 
     /**
      * @param repository repository from which linked configuration blocks (auto-update) are retrieved
      */
-    public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui) {
-        copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, true);
+    public static boolean copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui) {
+        return copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, true);
     }
 
     /**
@@ -239,8 +241,8 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
     /**
      * @param externalLinks true if xp is outside of the repository (e.g. a dataset): links to the repository are stored as urls for repositories other than GitHub. false if xp belongs to the repository (auto-update of library configurations)
      */
-    public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks) {
-        copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, externalLinks, LINK_MODE.UPDATE);
+    public static boolean copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks) {
+        return copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, externalLinks, LINK_MODE.UPDATE);
     }
 
     /**
@@ -251,8 +253,17 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
 
     /**
      * @param mode see {@link LINK_MODE}
+     * @param ui parent of the dialogs, null: no dialog (measurements: object classes / channels are converted only when they all map by name, see {@link MappingPanel#forCopy(Component, Collection, Experiment, String)})
+     * @return false if the user cancelled the copy
      */
-    public static void copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks, LINK_MODE mode) {
+    public static boolean copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks, LINK_MODE mode) {
+        return copyRemoteToLocal(xp, localItemIdx, configBlockType, remote, remoteID, remoteIdx, repository, ui, externalLinks, mode, null);
+    }
+
+    /**
+     * @param mappingMemory last choices of the user for the mapping of object classes / channels of copies between the same configurations (see {@link MappingPanel#forCopy(Component, Collection, Experiment, String, ConfigurationMapping.MappingMemory)}), null: none
+     */
+    public static boolean copyRemoteToLocal(Experiment xp, int localItemIdx, TYPE configBlockType, ContainerParameter remote, String remoteID, int remoteIdx, GistRepository repository, Component ui, boolean externalLinks, LINK_MODE mode, ConfigurationMapping.MappingMemory mappingMemory) {
         String link = externalLinks ? externalLink(repository, remoteID) : remoteID;
         Map<ConfigIDAware, Boolean> autoUpdate = new IdentityHashMap<>(); // UPDATE: auto update of the blocks before the copy
         java.util.function.Consumer<ConfigIDAware> saveAutoUpdate = b -> {
@@ -269,6 +280,13 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 Boolean au = autoUpdate.get(b);
                 if (au != null) b.getAutoUpdate().setSelected(au);
             } else b.getAutoUpdate().setSelected(LINK_MODE.LINK_AUTO_UPDATE.equals(mode));
+        };
+        // blocks: object classes and channels selected by the copied parameters are converted (see MappingPanel.forCopy)
+        ConfigurationMapping.CopyMapping mapping = WHOLE.equals(configBlockType) ? ConfigurationMapping.CopyMapping.none() : MappingPanel.forCopy(ui, Collections.singletonList(remote), xp, ConfigurationMapping.describe(remote), mappingMemory);
+        if (mapping == null) return false; // cancelled
+        java.util.function.Consumer<Parameter> remap = copy -> {
+            List<String> removed = mapping.apply(Collections.singletonList(remote), Collections.singletonList(copy));
+            if (!removed.isEmpty()) logger.info("Measurements removed (object class / channel without mapping): {}", removed);
         };
         switch (configBlockType) {
             case WHOLE: {
@@ -296,18 +314,21 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 if (pIdx < 0) { // template is selected
                     saveAutoUpdate.accept(xp.getPreProcessingTemplate());
                     xp.getPreProcessingTemplate().setContentFrom(remoteXP.getPreProcessingTemplate());
+                    remap.accept(xp.getPreProcessingTemplate());
                     setLink.accept(xp.getPreProcessingTemplate());
                     boolean differ = xp.getPositions().stream().anyMatch(p -> !p.getPreProcessingChain().sameContent(remoteXP.getPreProcessingTemplate()));
                     if (differ && (ui==null || Utils.promptBoolean("Also copy pre-processing to all positions ?", ui))) {
                         xp.getPositions().forEach(p -> {
                             saveAutoUpdate.accept(p.getPreProcessingChain());
                             p.getPreProcessingChain().setContentFrom(remoteXP.getPreProcessingTemplate());
+                            remap.accept(p.getPreProcessingChain());
                             setLink.accept(p.getPreProcessingChain());
                         });
                     }
                 } else { // one position is selected
                     saveAutoUpdate.accept(xp.getPosition(pIdx).getPreProcessingChain());
                     xp.getPosition(pIdx).getPreProcessingChain().setContentFrom(remoteXP.getPreProcessingTemplate());
+                    remap.accept(xp.getPosition(pIdx).getPreProcessingChain());
                     setLink.accept(xp.getPosition(pIdx).getPreProcessingChain());
                 }
                 break;
@@ -315,6 +336,7 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
             case MEASUREMENTS: {
                 saveAutoUpdate.accept(xp.getMeasurements());
                 xp.getMeasurements().initFromJSONEntry(remote.toJSONEntry());
+                remap.accept(xp.getMeasurements());
                 setLink.accept(xp.getMeasurements());
                 break;
             }
@@ -323,11 +345,13 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 Experiment remoteXP = getExperiment(content, configBlockType, remoteID, repository, false);
                 saveAutoUpdate.accept(xp.getStructure(localItemIdx).getProcessingPipelineParameter());
                 xp.getStructure(localItemIdx).getProcessingPipelineParameter().setContentFrom(remoteXP.getStructure(0).getProcessingPipelineParameter());
+                remap.accept(xp.getStructure(localItemIdx).getProcessingPipelineParameter());
                 setLink.accept(xp.getStructure(localItemIdx).getProcessingPipelineParameter());
                 if (!LINK_MODE.NONE.equals(mode)) xp.getStructure(localItemIdx).getProcessingPipelineParameter().setConfigItemIdx(remoteIdx);
                 break;
             }
         }
+        return true;
     }
 
     public static void updateConfigIdAwareParameter(Experiment xp, ConfigIDAware cia, UserAuth auth, Component ui) throws IOException {
@@ -476,7 +500,7 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
         id = gist.getID();
         visible = gist.isVisible();
         {
-            String fileName = gist.getFileNames().stream().filter(GistConfiguration::isConfigurationFile).findFirst().orElse(null); // supposes there is only one file that corresponds to a configuration file according to its name
+            String fileName = gist.getFileNames().stream().filter(GistConfiguration::isConfigurationFile).findFirst().orElse(null); // supposes there is only one file that is mapped to a configuration file according to its name
             if (fileName!=null) {
                 // parse file name:
                 type = TYPE.fromFileName(fileName);
@@ -943,20 +967,29 @@ public class GistConfiguration implements Hint, Comparable<GistConfiguration> {
                 };
                 int maxChannel = res.getPreProcessingTemplate().getTransformations(false).stream()
                         .mapToInt(t -> Math.max( t.getInputChannel(), maxChan.applyAsInt(t.getOutputChannels()) )).max().orElse(0);
-                for (int i = 0; i<=maxChannel; ++i) res.getChannelImages().insert(res.getChannelImages().createChildInstance("Channel #"+i));
+                for (int i = 0; i<=maxChannel; ++i) res.getChannelImages().insert(res.getChannelImages().createChildInstance(ConfigurationMapping.CHANNEL_PLACEHOLDER+i));
                 break;
             case MEASUREMENTS:
                 res.getMeasurements().initFromJSONEntry(jsonContent, partialInit);
                 res.getMeasurements().setConfigID(id);
-                // add object classes to avoid getting display errors
-                int maxOC = res.getMeasurements().getChildren().stream().mapToInt(m -> m.getParameters().stream().mapToInt(p -> p instanceof ObjectClassParameter ? ((ObjectClassParameter)p).getSelectedClassIdx() : 0 ).max().getAsInt()).max().orElse(0);
-                for (int i = 0; i<=maxOC; ++i) res.getStructures().insert(res.getStructures().createChildInstance("Object Class #"+i));
+                // add object classes and channels to avoid getting display errors
+                ConfigurationMapping.UsedIndices used = ConfigurationMapping.usedIndices(Collections.singletonList(res.getMeasurements()), true);
+                int maxOC = used.objectClasses.isEmpty() ? 0 : used.objectClasses.last();
+                for (int i = 0; i<=maxOC; ++i) res.getStructures().insert(res.getStructures().createChildInstance(ConfigurationMapping.OBJECT_CLASS_PLACEHOLDER+i));
+                int maxCh = used.channels.isEmpty() ? -1 : used.channels.last();
+                for (int i = 0; i<=maxCh; ++i) res.getChannelImages().insert(res.getChannelImages().createChildInstance(ConfigurationMapping.CHANNEL_PLACEHOLDER+i));
                 break;
             case PROCESSING:
                 res.getChannelImages().insert(res.getChannelImages().createChildInstance());
                 res.getStructures().insert(res.getStructures().createChildInstance());
                 res.getStructure(0).getProcessingPipelineParameter().initFromJSONEntry(jsonContent, partialInit);
                 res.getStructure(0).getProcessingPipelineParameter().setConfigID(id);
+                // object classes and channels without names (placeholders), to display the selected ones
+                ConfigurationMapping.UsedIndices usedP = ConfigurationMapping.usedIndices(Collections.singletonList(res.getStructure(0).getProcessingPipelineParameter()), true);
+                res.getStructure(0).setName(ConfigurationMapping.OBJECT_CLASS_PLACEHOLDER + 0);
+                res.getChannelImages().getChildAt(0).setName(ConfigurationMapping.CHANNEL_PLACEHOLDER + 0);
+                for (int i = 1; i<=(usedP.objectClasses.isEmpty() ? 0 : usedP.objectClasses.last()); ++i) res.getStructures().insert(res.getStructures().createChildInstance(ConfigurationMapping.OBJECT_CLASS_PLACEHOLDER+i));
+                for (int i = 1; i<=(usedP.channels.isEmpty() ? 0 : usedP.channels.last()); ++i) res.getChannelImages().insert(res.getChannelImages().createChildInstance(ConfigurationMapping.CHANNEL_PLACEHOLDER+i));
                 break;
         }
         return res;

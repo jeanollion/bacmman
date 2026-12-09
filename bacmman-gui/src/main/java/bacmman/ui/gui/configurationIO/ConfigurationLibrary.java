@@ -1,17 +1,20 @@
 package bacmman.ui.gui.configurationIO;
 
 import bacmman.configuration.experiment.ConfigIDAware;
+import bacmman.configuration.experiment.ConfigurationMapping;
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Position;
 import bacmman.configuration.experiment.Structure;
 import bacmman.configuration.parameters.ContainerParameter;
 import bacmman.configuration.parameters.Parameter;
+import bacmman.configuration.parameters.ParameterUtils;
 import bacmman.core.RepositoryGateway;
 import bacmman.core.localcopy.LocalCopies;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.github.gist.*;
 import bacmman.ui.GUI;
 import bacmman.ui.PropertyUtils;
+import bacmman.ui.gui.MappingPanel;
 import bacmman.ui.gui.configuration.ConfigurationTreeGenerator;
 import bacmman.ui.gui.image_interaction.ImageWindowManagerFactory;
 import bacmman.ui.gui.objects.CollapsiblePanel;
@@ -249,7 +252,7 @@ public class ConfigurationLibrary {
                 "<li><em>Processing</em>: processing pipelines of object classes</li>" +
                 "<li><em>Measurements</em>: measurement lists</li></ul>" +
                 "Repository entries can be standalone blocks or blocks of whole configurations", true));
-        remoteSelectorJSP.setToolTipText(formatHint("Choose the configuration to display, edit or copy. <br/>The first level of the tree represents the folders. <br/>When the Scope is not set to <em>Whole configuration</em>, entries can be either standalone blocks or part of a complete configuration entry. A suffix is added to the name to indicate the type of configuration block: <ul> <li>[PP] for a pre-processing block</li> <li>[P] for a processing block</li> <li>[M] for a measurement block</li> <li>If the scope is <em>Pre-Processing</em> or <em>Measurement</em>, the corresponding block from <em>Whole configuration</em> entries is added without a suffix.</li> <li>If the scope is <em>Processing</em>, for each object class of each <em>Whole configuration</em> entry, a processing block is added with the name of the object class as a suffix.</li> </ul> <br/>Without password, the public configurations of an account are loaded with <em>Load Public Configurations</em>, and they cannot be modified.", true));
+        remoteSelectorJSP.setToolTipText(formatHint("Choose the configuration to display, edit or copy. <br/>The first level of the tree represents the folders. <br/>When the Scope is not set to <em>Whole configuration</em>, entries can be either standalone blocks or part of a complete configuration entry. A suffix is added to the name to indicate the type of configuration block: <ul> <li>[PP] for a pre-processing block</li> <li>[P] for a processing block</li> <li>[M] for a measurement block</li> <li>If the scope is <em>Pre-Processing</em> or <em>Measurement</em>, the mapped block from <em>Whole configuration</em> entries is added without a suffix.</li> <li>If the scope is <em>Processing</em>, for each object class of each <em>Whole configuration</em> entry, a processing block is added with the name of the object class as a suffix.</li> </ul> <br/>Without password, the public configurations of an account are loaded with <em>Load Public Configurations</em>, and they cannot be modified.", true));
         localGistSelectorJSP.setToolTipText(formatHint("Choose the configuration of repository A to display, edit or copy. See the hint of the configuration selector of repository B", true));
         modeJCB.setToolTipText(formatHint("<em>Current Dataset vs Repository</em>: compare / copy the configuration of the current dataset (left) with configurations of a repository (right)<br/><em>Repository A vs Repository B</em>: compare / copy configurations of two repositories (or of the same repository)<br/><em>Local Copy vs Original</em> (when a local copy is open): compare / copy the configuration of the local copy (left) with the configuration of its original (right). The configuration of the original is displayed with the paths of the local copy", true));
         updateOriginalModeItem();
@@ -596,6 +599,14 @@ public class ConfigurationLibrary {
             if (bacmmanLogger != null) bacmmanLogger.setMessage("Configurations are not of the same type");
             return;
         }
+        ConfigurationMapping.CopyMapping mapping = ConfigurationMapping.CopyMapping.none(); // blocks: object classes and channels selected by the copied parameters are converted
+        if (!(source instanceof Experiment)) {
+            mapping = MappingPanel.forCopy(mainPanel, Collections.singletonList(source), ParameterUtils.getExperiment(dest), ConfigurationMapping.describe(source), mappingMemory(to == sideA));
+            if (mapping == null) {
+                if (bacmmanLogger != null) bacmmanLogger.setMessage("Copy cancelled");
+                return;
+            }
+        }
         Object json;
         if (source instanceof Experiment && sourceRepository == null) { // dataset: positions and notes are not copied
             Experiment xp = ((Experiment) source).duplicate();
@@ -633,8 +644,10 @@ public class ConfigurationLibrary {
             GistConfiguration.toExternalForm(jo, targetRepository, false); // as displayed
         }
         javax.swing.tree.TreeModel treeModel = target.getTree().getModel();
+        List<String> removed = Collections.emptyList();
         try {
             dest.initFromJSONEntry(json);
+            removed = mapping.apply(Collections.singletonList(source), Collections.singletonList(dest));
         } catch (RuntimeException e) {
             logger.error("Error copying configuration", e);
             dest.initFromJSONEntry(destJSON);
@@ -645,6 +658,7 @@ public class ConfigurationLibrary {
         updateCompareParameters();
         checkModified();
         if (bacmmanLogger != null) bacmmanLogger.setMessage(description + ". Click <Save changes> to store it");
+        if (!removed.isEmpty() && bacmmanLogger != null) bacmmanLogger.setMessage("Measurements removed (object class / channel without mapping): " + String.join(", ", removed));
     }
 
     /**
@@ -691,7 +705,10 @@ public class ConfigurationLibrary {
         if (localConfig == null) return;
         String remoteID = remoteSelector.getSelectedGist().getID();
         int remoteIdx = remoteSelector.getSelectedGistNode().getObjectClassIdx();
-        GistConfiguration.copyRemoteToLocal(xp, this.localSelectorJCB.getSelectedIndex(), currentMode, remoteConfig.getRoot(), remoteID, remoteIdx, remoteSelector.getSelectedGist().getRepository().withAuth(getAuth()), this.mainPanel, true, linkMode);
+        if (!GistConfiguration.copyRemoteToLocal(xp, this.localSelectorJCB.getSelectedIndex(), currentMode, remoteConfig.getRoot(), remoteID, remoteIdx, remoteSelector.getSelectedGist().getRepository().withAuth(getAuth()), this.mainPanel, true, linkMode, mappingMemory(true))) {
+            if (bacmmanLogger != null) bacmmanLogger.setMessage("Copy cancelled");
+            return;
+        }
         javax.swing.tree.TreeModel model = localConfig.getTree().getModel();
         if (model instanceof bacmman.ui.gui.configuration.ConfigurationTreeModel) ((bacmman.ui.gui.configuration.ConfigurationTreeModel) model).resetLinkedBlocks(localConfig.getRoot()); // copied content: not a modification of linked blocks
         updateCompareParameters();
@@ -1555,7 +1572,7 @@ public class ConfigurationLibrary {
     }
 
     /**
-     * Called when the item of the current dataset changes: the corresponding item of the original is displayed
+     * Called when the item of the current dataset changes: the mapped item of the original is displayed
      */
     protected void syncOriginalSelection() {
         if (!originalMode || originalItemsMode == null || !originalItemsMode.equals(currentMode)) return; // items of the original are being updated
@@ -1570,7 +1587,7 @@ public class ConfigurationLibrary {
     }
 
     /**
-     * @return block of the configuration {@param xp} corresponding to the item {@param itemIdx} of the scope {@param mode}
+     * @return block of the configuration {@param xp} mapped to the item {@param itemIdx} of the scope {@param mode}
      */
     protected static ContainerParameter getItem(Experiment xp, GistConfiguration.TYPE mode, int itemIdx) {
         if (xp == null || mode == null || itemIdx < 0) return null;
@@ -1620,6 +1637,14 @@ public class ConfigurationLibrary {
             if (bacmmanLogger != null) bacmmanLogger.setMessage("Configurations are not of the same type");
             return;
         }
+        ConfigurationMapping.CopyMapping mapping = ConfigurationMapping.CopyMapping.none(); // blocks: object classes and channels selected by the copied parameters are converted
+        if (!(src instanceof Experiment)) {
+            mapping = MappingPanel.forCopy(mainPanel, Collections.singletonList(src), ParameterUtils.getExperiment(dest), ConfigurationMapping.describe(src), mappingMemory(toLocal));
+            if (mapping == null) {
+                if (bacmmanLogger != null) bacmmanLogger.setMessage("Copy cancelled");
+                return;
+            }
+        }
         Object json = JSONValue.parse(JSONValue.toJSONString(src.toJSONEntry())); // copy
         Object destJSON = dest.toJSONEntry();
         if (src instanceof Experiment && json instanceof JSONObject && destJSON instanceof JSONObject) {
@@ -1631,8 +1656,10 @@ public class ConfigurationLibrary {
             }
         }
         javax.swing.tree.TreeModel treeModel = target.getTree().getModel();
+        List<String> removed = Collections.emptyList();
         try {
             dest.initFromJSONEntry(json);
+            removed = mapping.apply(Collections.singletonList(src), Collections.singletonList(dest));
         } catch (RuntimeException e) {
             logger.error("Error copying configuration", e);
             dest.initFromJSONEntry(destJSON);
@@ -1649,6 +1676,7 @@ public class ConfigurationLibrary {
             if (configurationChanged != null) configurationChanged.run();
             if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration of the original copied to the local copy");
         } else if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration of the local copy copied to the configuration of the original. Click <Save changes (original)> to write it to the original");
+        if (!removed.isEmpty() && bacmmanLogger != null) bacmmanLogger.setMessage("Measurements removed (object class / channel without mapping): " + String.join(", ", removed));
     }
 
     /**
@@ -2197,7 +2225,28 @@ public class ConfigurationLibrary {
         }
     }
 
+    // last choices of the user for the mapping of object classes / channels of copies between the two displayed configurations (index 0: copies to the left, 1: to the right). Forgotten when one of the displayed configurations changes
+    final ConfigurationMapping.MappingMemory[] mappingMemories = new ConfigurationMapping.MappingMemory[2];
+    ContainerParameter mappingMemoryLeft, mappingMemoryRight;
+
+    /**
+     * @param toLeft direction of the copy
+     * @return last choices of the user for copies between the displayed configurations in this direction, null if no configuration is displayed on one side
+     */
+    ConfigurationMapping.MappingMemory mappingMemory(boolean toLeft) {
+        if (localConfig == null || remoteConfig == null) return null;
+        if (localConfig.getRoot() != mappingMemoryLeft || remoteConfig.getRoot() != mappingMemoryRight) { // another configuration is displayed: choices are forgotten
+            mappingMemoryLeft = localConfig.getRoot();
+            mappingMemoryRight = remoteConfig.getRoot();
+            mappingMemories[0] = new ConfigurationMapping.MappingMemory();
+            mappingMemories[1] = new ConfigurationMapping.MappingMemory();
+        }
+        return mappingMemories[toLeft ? 0 : 1];
+    }
+
     private void updateCompareParameters() {
+        if (localConfig != null) localConfig.setMappingMemory(source -> remoteConfig != null && source == remoteConfig ? mappingMemory(true) : null);
+        if (remoteConfig != null) remoteConfig.setMappingMemory(source -> localConfig != null && source == localConfig ? mappingMemory(false) : null);
         if (localConfig == null || remoteConfig == null || !localConfig.getRoot().getClass().equals(remoteConfig.getRoot().getClass())) {
             if (localConfig != null) localConfig.setCompareTree(null, false);
             if (remoteConfig != null) remoteConfig.setCompareTree(null, false);
