@@ -43,7 +43,7 @@ public class ConicalNeighborhood extends DisplacementNeighborhood {
         ConditionalNeighborhoodZ res = new ConditionalNeighborhoodZ(null);
         for (int z = 0; z<radii.length; ++z) {
             int sMin = Math.max(0, z-zRangeDown);
-            int sMax = Math.min(radii.length-1, z+zRangeDown);
+            int sMax = Math.min(radii.length-1, z+zRangeUp);
             res.setNeighborhood(z, new ConicalNeighborhood(radii[z], Arrays.copyOfRange(radii, sMin, z), Arrays.copyOfRange(radii, Math.min(z+1, sMax+1), sMax+1), excludeCenter));
         }
         return res;

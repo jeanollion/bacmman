@@ -21,6 +21,7 @@ import java.util.stream.Stream;
 public class FastRadialSymmetryTransformUtil {
     public final static Logger logger = LoggerFactory.getLogger(FastRadialSymmetryTransformUtil.class);
     public enum GRADIENT_SIGN {POSITIVE_ONLY, NEGATIVE_ONLY, BOTH}
+    static final double SUB_PIXEL_SMOOTH = 0.5;
     public static class Kappa {
         private final double[] sortedRadii;
         private final double[] kappa;
@@ -54,6 +55,14 @@ public class FastRadialSymmetryTransformUtil {
      * @return
      */
     public static Image runTransform(Image input, double[] radii, Kappa kappaFunction, boolean useOrientationOnly, GRADIENT_SIGN gradientSign, double smoothFactor, double alpha, double smallGradientThreshold, boolean parallel, double... gradientScale){
+        return runTransform(input, radii, kappaFunction, useOrientationOnly, gradientSign, smoothFactor, alpha, smallGradientThreshold, false, parallel, gradientScale);
+    }
+
+    /**
+     * See {@link #runTransform(Image, double[], Kappa, boolean, GRADIENT_SIGN, double, double, double, boolean, double...)}
+     * @param subPixelVotes if true, each vote (at distance radius along the gradient) is split between the neighboring pixels with linear interpolation weights, instead of being cast to the closest pixel: the transform varies smoothly with the radius and the sub-pixel position of the spot
+     */
+    public static Image runTransform(Image input, double[] radii, Kappa kappaFunction, boolean useOrientationOnly, GRADIENT_SIGN gradientSign, double smoothFactor, double alpha, double smallGradientThreshold, boolean subPixelVotes, boolean parallel, double... gradientScale){
         if (gradientScale.length==0) gradientScale = new double[]{1.5};
         double scaleZ = gradientScale.length>1?gradientScale[1]:gradientScale[0]*input.getScaleXY()/input.getScaleZ();
         double ratioZ = (scaleZ / gradientScale[0]);
@@ -80,12 +89,20 @@ public class FastRadialSymmetryTransformUtil {
             double radius = radii[i];
             double kappa = kappaFunction.getKappa(radius);
             // get the O and M maps
-            computeOandMmapNoSaturation(Omap, Mmap, gradX, gradY, gradZ, gradM, radius, smallGradientThreshold>0 ? smallGradientThreshold * (mm[1]-mm[0]) + mm[0] : 0, gradientSign, parallel);
+            double gradThld = smallGradientThreshold>0 ? smallGradientThreshold * (mm[1]-mm[0]) + mm[0] : 0;
+            if (subPixelVotes) computeOandMmapSubPixel(Omap, Mmap, gradX, gradY, gradZ, gradM, radius, gradThld, gradientSign);
+            else computeOandMmapNoSaturation(Omap, Mmap, gradX, gradY, gradZ, gradM, radius, gradThld, gradientSign, false); // votes are accumulated in shared maps: not parallel (concurrent updates of the same pixel)
+            Image O = Omap, M = Mmap;
+            if (subPixelVotes) { // the symmetry measure is a product of O and M: a vote split between pixels would reduce it (x 1/16 for a spot centered between 4 pixels). Smoothing at the scale of the split (0.5 pixel) makes it independent of the sub-pixel position
+                O = ImageDerivatives.gaussianSmooth(Omap, ImageDerivatives.getScaleArray(SUB_PIXEL_SMOOTH, SUB_PIXEL_SMOOTH * ratioZ, Omap), parallel);
+                M = Mmap == null ? null : ImageDerivatives.gaussianSmooth(Mmap, ImageDerivatives.getScaleArray(SUB_PIXEL_SMOOTH, SUB_PIXEL_SMOOTH * ratioZ, Mmap), parallel);
+            }
+            final Image Of = O, Mf = M;
             // computeOandMmap(Omap, Mmap, gradX, gradY, gradZ, gradM, radius, (float)kappa, smallGradientThreshold>0 ? smallGradientThreshold * (mm[1]-mm[0]) + mm[0] : 0, gradientSign);
 
             // symmetry measure at this radius value (not smoothed)
-            if (Mmap==null) BoundingBox.loop(gradM, (x, y, z) -> F.setPixel(x, y, z, Math.signum(Omap.getPixel(x, y, z)) * Math.pow(Math.abs(Omap.getPixel(x, y, z)/kappa),alpha)), parallel);
-            else BoundingBox.loop(gradM, (x, y, z) -> F.setPixel(x, y, z, (float)((Mmap.getPixel(x, y, z)/kappa) * Math.pow(Math.abs(Omap.getPixel(x, y, z)/kappa),alpha))), parallel);
+            if (Mf==null) BoundingBox.loop(gradM, (x, y, z) -> F.setPixel(x, y, z, Math.signum(Of.getPixel(x, y, z)) * Math.pow(Math.abs(Of.getPixel(x, y, z)/kappa),alpha)), parallel);
+            else BoundingBox.loop(gradM, (x, y, z) -> F.setPixel(x, y, z, (float)((Mf.getPixel(x, y, z)/kappa) * Math.pow(Math.abs(Of.getPixel(x, y, z)/kappa),alpha))), parallel);
             Image smoothed = ImageDerivatives.gaussianSmooth(F, ImageDerivatives.getScaleArray(smoothFactor*radius, smoothFactor*radius * ratioZ, F), parallel);
 
             ImageOperations.addImage(output, smoothed, output, radius); // multiplied by radius so that sum of all elements of the kernel is radius
@@ -188,6 +205,43 @@ public class FastRadialSymmetryTransformUtil {
         // do not consider gradients with too small magnitudes
         if (gradientThld>0) BoundingBox.loop(gradM, gradZ==null ? fun2D: fun3D, (x, y, z)->gradM.getPixel(x, y, z)>gradientThld, parallel);
         else BoundingBox.loop(gradM, gradZ==null ? fun2D: fun3D, parallel);
+    }
+
+    /**
+     * Orientation and magnitude projection maps with sub-pixel votes: the vote of a pixel lands at p ± radius x gradient / |gradient| and is split between the 4 (2D) or 8 (3D) surrounding pixels with linear interpolation weights. Not parallel (concurrent updates)
+     */
+    private static void computeOandMmapSubPixel(Image Omap, Image Mmap, Image gradX, Image gradY, Image gradZ, Image gradM, double radius, double gradientThld, GRADIENT_SIGN gradientSign) {
+        int sX = Omap.sizeX(), sY = Omap.sizeY(), sZ = Omap.sizeZ();
+        BoundingBox.loop(new bacmman.image.SimpleBoundingBox(gradM).resetOffset(), (x, y, z) -> {
+            double m = gradM.getPixel(x, y, z);
+            if (!(m > gradientThld) || !(m > 0)) return;
+            double ux = gradX.getPixel(x, y, z) / m, uy = gradY.getPixel(x, y, z) / m, uz = gradZ == null ? 0 : gradZ.getPixel(x, y, z) / m;
+            for (int sign = 1; sign >= -1; sign -= 2) {
+                if (sign == 1 && GRADIENT_SIGN.NEGATIVE_ONLY.equals(gradientSign)) continue;
+                if (sign == -1 && GRADIENT_SIGN.POSITIVE_ONLY.equals(gradientSign)) continue;
+                double fx = x + sign * radius * ux, fy = y + sign * radius * uy, fz = z + sign * radius * uz;
+                int x0 = (int)Math.floor(fx), y0 = (int)Math.floor(fy), z0 = gradZ == null ? z : (int)Math.floor(fz);
+                double wx = fx - x0, wy = fy - y0, wz = gradZ == null ? 0 : fz - z0;
+                for (int dz = 0; dz <= (gradZ == null ? 0 : 1); ++dz) {
+                    int zz = z0 + dz;
+                    if (zz < 0 || zz >= sZ) continue;
+                    double wwz = gradZ == null ? 1 : (dz == 0 ? 1 - wz : wz);
+                    for (int dy = 0; dy <= 1; ++dy) {
+                        int yy = y0 + dy;
+                        if (yy < 0 || yy >= sY) continue;
+                        double wwy = wwz * (dy == 0 ? 1 - wy : wy);
+                        for (int dx = 0; dx <= 1; ++dx) {
+                            int xx = x0 + dx;
+                            if (xx < 0 || xx >= sX) continue;
+                            double w = wwy * (dx == 0 ? 1 - wx : wx);
+                            if (w == 0) continue;
+                            Omap.setPixel(xx, yy, zz, Omap.getPixel(xx, yy, zz) + sign * w);
+                            if (Mmap != null) Mmap.setPixel(xx, yy, zz, Mmap.getPixel(xx, yy, zz) + sign * w * m);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // methods used to calibrate kappa(radius)

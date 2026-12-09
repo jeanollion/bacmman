@@ -9,6 +9,7 @@ import java.util.Arrays;
  * Array of numbers defined by a range: from <em>Min</em> to <em>Max</em> (included) by <em>Step</em> (e.g. the radii of a transform).
  * Valid if it contains at least one value (Min ≤ Max): a parameter optimization only evaluates valid values.
  * It can be initialized from an {@link ArrayNumberParameter} (configurations saved with an explicit list of values, JSON or {@link #setContentFrom}): Min / Max are the smallest / largest values, and Step the largest step that produces all of them (greatest common divisor of the differences, at the precision of Step), e.g. 1, 2, 4 → 1 to 4 by 1 (3 added)
+ * or from a {@link NumberParameter} (configurations saved with a single value): Min = Max = the value, Step unchanged
  */
 public class ArrayNumberRangeParameter extends GroupParameterAbstract<ArrayNumberRangeParameter> {
     final BoundedNumberParameter min, max, step;
@@ -83,9 +84,13 @@ public class ArrayNumberRangeParameter extends GroupParameterAbstract<ArrayNumbe
         return b == 0 ? a : gcd(b, a % b);
     }
 
-    /** JSON of this parameter, or of an {@link ArrayNumberParameter} (list of numbers) */
+    /** JSON of this parameter, of an {@link ArrayNumberParameter} (list of numbers) or of a {@link NumberParameter} (single number) */
     @Override
     public void initFromJSONEntry(Object jsonEntry) {
+        if (jsonEntry instanceof Number) {
+            setFromValues(((Number) jsonEntry).doubleValue());
+            return;
+        }
         if (jsonEntry instanceof JSONArray && isNumberList((JSONArray) jsonEntry)) {
             setFromValues(((JSONArray) jsonEntry).stream().mapToDouble(o -> ((Number) o).doubleValue()).toArray());
             return;
@@ -99,10 +104,11 @@ public class ArrayNumberRangeParameter extends GroupParameterAbstract<ArrayNumbe
         return true;
     }
 
-    /** content of another range, or of an {@link ArrayNumberParameter} */
+    /** content of another range, of an {@link ArrayNumberParameter} or of a {@link NumberParameter} */
     @Override
     public void setContentFrom(Parameter other) {
         if (other instanceof ArrayNumberParameter) setFromValues(((ArrayNumberParameter) other).getArrayDouble());
+        else if (other instanceof NumberParameter) setFromValues(((NumberParameter<?>) other).getDoubleValue());
         else super.setContentFrom(other);
     }
 

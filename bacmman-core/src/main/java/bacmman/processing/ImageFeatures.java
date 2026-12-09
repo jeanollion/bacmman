@@ -87,8 +87,30 @@ public class ImageFeatures {
                 kernel[k] = c * he * Math.exp(k * k * mis2);
             }
             if (order % 2 == 1) kernel[0] = 0;
+            if (order <= 2) correctMoments(kernel, s, order, mis2);
         }
         return kernel;
+    }
+
+    /**
+     * Discrete moment correction of sampled derivative kernels (order 1 and 2), so that they are exact on polynomials: order 2 has a zero sum (no response to a constant) and gives 1 on x²/2, order 1 gives 1 on x.
+     * Sampled kernels violate these conditions at small scales (σ = 0.5: the order-2 kernel sums to -0.57 and overestimates the second derivative by 36%, so that a flat signal has a large laplacian) and slightly when truncated (≤ 0.5% for σ ≥ 0.75)
+     */
+    private static void correctMoments(double[] kernel, double s, int order, double mis2) {
+        int h = kernel.length;
+        if (order == 2) { // remove the sum with a sampled gaussian (full sum 1)
+            double[] g = new double[h];
+            double gSum = 0, kSum = 0;
+            for (int k = 0; k < h; ++k) {
+                g[k] = Math.exp(k * k * mis2);
+                gSum += k == 0 ? g[k] : 2 * g[k];
+                kSum += k == 0 ? kernel[k] : 2 * kernel[k];
+            }
+            for (int k = 0; k < h; ++k) kernel[k] -= kSum * g[k] / gSum;
+        }
+        double moment = 0; // response to x (order 1) or x²/2 (order 2) at 0, see gaussianDerivativeKernel
+        for (int k = 1; k < h; ++k) moment += order == 1 ? -2 * k * kernel[k] : k * k * kernel[k];
+        if (Math.abs(moment) > 1e-6) for (int k = 0; k < h; ++k) kernel[k] /= moment;
     }
 
     static Kernel1D gaussianDerivativeKernel(double s, int order, int size) {

@@ -48,7 +48,7 @@ public class MainParametersTest {
         }
         assertEquals("range around the value", 2.5 / 4, sym.spec.toJSONEntry().get("min") instanceof Number ? ((Number) sym.spec.toJSONEntry().get("min")).doubleValue() : 2.5 / 4, 1e-9);
         // smoothing scale influences the seed threshold (re-tuned when the scale moves)
-        ParameterSpec smooth = rows.stream().map(r -> r.spec).filter(sp -> sp.getPath().get(sp.getPath().size() - 1).equals("Smooth globalScale")).findAny().orElse(null);
+        ParameterSpec smooth = rows.stream().map(r -> r.spec).filter(sp -> sp.getPath().contains("Smooth Scale") && sp.getPath().get(sp.getPath().size() - 1).equals("Min")).findAny().orElse(null);
         assertNotNull(smooth);
         assertTrue(smooth.influences(seed.spec));
         assertFalse(smooth.influences(sym.spec));

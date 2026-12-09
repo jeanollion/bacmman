@@ -36,6 +36,7 @@ import bacmman.plugins.plugins.thresholders.BackgroundThresholder;
 import bacmman.utils.Utils;
 import bacmman.utils.geom.Point;
 import bacmman.data_structure.Region;
+import bacmman.data_structure.Voxel;
 import bacmman.data_structure.RegionPopulation;
 import bacmman.data_structure.SegmentedObject;
 
@@ -64,8 +65,9 @@ import java.util.stream.IntStream;
  */
 public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationProblemProvider {
     public static boolean debug = false;
-    ArrayNumberParameter scale = new ArrayNumberParameter("Scale", 0, new BoundedNumberParameter("Scale", 1, 2, 1, 10)).setSorted(true).setHint("Scale (in pixels) for Laplacian transform. <br />Configuration hint: determines the <em>Laplacian</em> image displayed in test mode");
-    ArrayNumberParameter gaussScale = new ArrayNumberParameter("Smooth Scale", 0, new BoundedNumberParameter("Scale", 1, 1, 0, 10)).setSorted(true).setHint("Scale (in pixels) for gaussian smooth (for a value lower than 0.5 no gaussian smooth)<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
+    // scales: ranges (configurations saved with an explicit list of scales are converted to the range that contains them, see ArrayNumberRangeParameter)
+    ArrayNumberRangeParameter scale = new ArrayNumberRangeParameter("Scale", 1, 2, 2, 0.5, 1, 10).setHint("Sizes of the spots to detect (in pixels), from <em>Min</em> to <em>Max</em> by <em>Step</em>: set them around the radius of the smallest and largest spots. With several sizes, each spot is detected at the size that fits it best, and two spots of different sizes can be told apart. More sizes take more time.<br />Configuration hint: determines the <em>Laplacian</em> image displayed in test mode<br /><br />Technical: scales σ of the Laplacian transform. Each Laplacian is scale-normalized (multiplied by σ² along each axis), so that a gaussian spot of amplitude A gives the same maximal value (≈ 1.25 A in 2D) at the scale that matches its size (σ = spot σ in 2D, 0.82 x spot σ in 3D), whatever its size: seeds are local maxima in space and scale (Laplacian scale-space). A spot larger (smaller) than the largest (smallest) scale is detected at that scale. Configurations saved with an explicit list of scales are converted to the range that contains them");
+    ArrayNumberRangeParameter gaussScale = new ArrayNumberRangeParameter("Smooth Scale", 1, 1, 1, 0.5, 0, 10).setHint("Amount of smoothing of the intensity (in pixels), from <em>Min</em> to <em>Max</em> by <em>Step</em>. Smoothing removes noise but blurs small spots: use about the radius of the spots. With several values, each spot uses the smoothing that fits its size.<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode<br /><br />Technical: scales σ of the gaussian transform (no smoothing below 0.5). Each gaussian is normalized by the noise level remaining after smoothing (multiplied by σ<sup>D/2</sup>, D = 2 or 3 the number of smoothed dimensions), so that values at different scales are comparable: a gaussian spot gets its largest value at σ = spot σ. When the <em>Watershed Map</em> is the Gaussian, seeds are local maxima in space and scale. Configurations saved with an explicit list of scales are converted to the range that contains them.<br />Change on 2026-12-09: the factor was max(1, σ) whatever the dimension; values (and the suitable <em>Seed Threshold</em>) change for scales lower than 1 (e.g. x 0.5 at σ = 0.5; x 0.28 without smoothing) and in 3D for scales other than 1 (x √σ)");
     NumberParameter minSpotSize = new BoundedNumberParameter("Min. Spot Size", 0, 5, 1, null).setHint("Spots under this size (in voxel number) will be removed");
     NumberParameter laplacianThld = new NumberParameter<>("Seed Laplacian Threshold", 2, 2.15).setEmphasized(true).setHint("Laplacian threshold for selection of watershed seeds.<br />Higher values tend to increase false negative detections and decrease false positive detection.<br /> Configuration hint: refer to the <em>Laplacian</em> image displayed in test mode<br />Change on 2026-11-17: the Laplacian is now computed with exact Gaussian derivatives instead of Gaussian smoothing followed by finite differences, which underestimated it. Laplacian values are higher than in previous versions, by up to ~25% for small spots at small scales, and by a few % at scale 4 and above. Thresholds tuned with previous versions (this one and the <em>Propagation Threshold</em>) may need to be increased"); // was 2.25
     NumberParameter propagationThld = new NumberParameter<>("Propagation Threshold", 2, 1.63).setEmphasized(true).setHint("Lower threshold for watershed propagation: watershed propagation stops at this value. <br />Lower value will yield larger spots.<br />Configuration hint: refer to <em>Laplacian</em> image displayed in test mode (or <em>Gaussian</em> if selected as watershed map)");
@@ -88,7 +90,7 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
     protected static String toolTipAlgo = "<br /><br /><em>Algorithmic Details</em>:<ul>"
             + "<li>Spots are detected using a seeded watershed algorithm applied on the Laplacian transform.</li> "
             + "<li>Seeds are set on the regional maxima of the Laplacian transform, within the mask of the segmentation parent. Selected seeds have a Laplacian value larger than <em>Seed Laplacian Threshold</em> and a Gaussian value superior to <em>Seed Threshold</em></li>"
-            + "<li>If several scales are provided, the Laplacian scale-space will be computed (3D for 2D input, and 4D for 3D input) and the seeds will be 3D/4D local extrema in the scale space in order to determine at the same time their scale and spatial localization</li>"
+            + "<li>If several scales are provided, the Laplacian scale-space will be computed (3D for 2D input, and 4D for 3D input) and the seeds will be 3D/4D local extrema in the scale space in order to determine at the same time their scale and spatial localization. Maps are normalized so that values at different scales are comparable: the Laplacian is multiplied by σ² (a gaussian spot gives the same value at its matching scale whatever its size), the Gaussian by σ<sup>D/2</sup> (same noise level at all scales). The neighborhood of a seed at a given scale is a disk of radius equal to each scale (cone in scale-space). Each spot is segmented by watershed on the map of its scale</li>"
             + "<li>Watershed propagation is done within the segmentation parent mask until Laplacian values reach the threshold defined in the <em>Propagation Threshold</em> parameter</li>"
             + "<li>A quality parameter defined as √(Laplacian x Gaussian) at the center of the spot is computed (used in <em>NestedSpotTracker</em>)</li></ul>" +
             "<br />In order to increase robustness to variations in the background fluorescence in bacteria, the input image is first normalized by subtracting the mean value and dividing by the standard-deviation value of the background signal within the cell. Laplacian & Gaussian transforms are then computed on the normalized image.";
@@ -146,25 +148,25 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
         return this;
     }
     
+    /** sets the range of Laplacian scales that contains {@param scale} */
     public SpotSegmenter setScale(double... scale) {
-        this.scale.setValue(scale);
+        this.scale.setFromValues(scale);
         return this;
     }
+    /** sets the range of gaussian scales that contains {@param scale} */
+    public SpotSegmenter setGaussianScale(double... scale) {
+        this.gaussScale.setFromValues(scale);
+        return this;
+    }
+    /** @return Laplacian scales (sorted, no duplicates); empty if the Laplacian is not used */
     public double[] getScale() {
         if (noLaplacian()) return new double[0];
-        double[] res = scale.getArrayDouble();
-        List<Double> res2 = Utils.toList(res);
-        Utils.removeDuplicates(res2, true);
-        if (res2.size()<res.length) return Utils.toDoubleArray(res2, false);
-        else return res;
+        return scale.getArrayDouble();
     }
+    /** @return gaussian scales (sorted, no duplicates); empty if the gaussian is not used */
     public double[] getGaussianScale() {
         if (noGaussian()) return new double[0];
-        double[] res = gaussScale.getArrayDouble();
-        List<Double> res2 = Utils.toList(res);
-        Utils.removeDuplicates(res2, true);
-        if (res2.size()<res.length) return Utils.toDoubleArray(res2, false);
-        else return res;
+        return gaussScale.getArrayDouble();
     }
     /**
      * See {@link #run(Image, SegmentedObject, double[], double[], int, double, double, double, NORMALIZATION_MODE, BackgroundEstimation)}
@@ -213,7 +215,7 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
             if (!gaussScaled) {
                 for (int i = 0; i<gauss.length; ++i) {
                     if (!gauss[i].sameDimensions(input)) gauss[i] = gauss[i].cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
-                    ImageOperations.affineOperation2WithOffset(gauss[i], gauss[i], gaussianNormalizationFactor(gaussianScale[i], ms), -ms[0]);
+                    ImageOperations.affineOperation2WithOffset(gauss[i], gauss[i], gaussianNormalizationFactor(gaussianScale[i], ms, gauss[i]), -ms[0]);
                 }
                 gaussScaled=true;
             }
@@ -282,38 +284,8 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
             primaryThld = laplacianThld;
         }
 
-        double[] radii = new double[scale.length];
-        for (int z = 0; z<radii.length; ++z) radii[z] = Math.max(1, scale[z]); //-0.5
-        Neighborhood n = radii.length>1 ? ConicalNeighborhood.generateScaleSpaceNeighborhood(radii, false) : new CylindricalNeighborhood(radii[0], 1, false);
-        //Neighborhood n = new CylindricalNeighborhood(1.5, lap.length, false);
-        //Neighborhood n = new CylindricalNeighborhood(1.5, 1, false);
-        
-        // 4D local max
-        ImageByte[] seedsSPZ = new ImageByte[primarySPZ.length];
         bacmman.processing.optimization.EvaluationMonitor.check(parent);
-        Filters.LocalMax[] lmZ = new Filters.LocalMax[primarySPZ.length];
-        for (int z = 0; z<primarySPZ.length; ++z) {
-            lmZ[z] = new Filters.LocalMax(new ImageMask2D(parent.getMask(), parent.getMask().sizeZ()!=input.sizeZ()?0:z));
-            lmZ[z].setUp(primarySPZ[z], n);
-            seedsSPZ[z] = new ImageByte("", primarySPZ[z]);
-        }
-
-        for (int zz = 0; zz<primarySPZ.length; ++zz) {
-            final int z = zz;
-            BoundingBox.loop(primarySPZ[z].getBoundingBox().resetOffset(), (x, y, sp)->{
-                double currentValue = primarySPZ[z].getPixel(x, y, sp);
-                if (parentMask.insideMask(x, y, z) && currentValue>=primaryThld && (secondarySPZ.length==0 || getGaussianValueMaxZ(secondarySPZ[z], x, y)>=secondaryThld)) { // check pixel is over thresholds
-                    if ( (z==0 || (z>0 && seedsSPZ[z-1].getPixel(x, y, sp)==0)) && lmZ[z].hasNoValueOver(currentValue, x, y, sp)) { // check if 1) was not already checked at previous plane [make it not parallelizable] && if is local max on this z plane
-                        boolean lm = true;
-                        if (z>0) lm = lmZ[z-1].hasNoValueOver(currentValue, x, y, sp); // check if local max on previous z plane
-                        if (lm && z<primarySPZ.length-1) lm = lmZ[z+1].hasNoValueOver(currentValue, x, y, sp); // check if local max on next z plane
-                        //logger.debug("candidate seed: x:{}, y:{}, z:{},value: {} local max ? {}, no value sup below:{} , no value sup over:{}", x, y, z, currentValue, lm, z>0?lmZ[z-1].hasNoValueOver(currentValue, x, y, sp):true, z<lapSPZ.length-1?lmZ[z+1].hasNoValueOver(currentValue, x, y, sp):true);
-                        if (lm) seedsSPZ[z].setPixel(x, y, sp, 1);
-                    }
-                }
-            });
-        }
-        
+        ImageByte[] seedsSPZ = detectScaleSpaceSeeds(primarySPZ, secondarySPZ, scale, primaryThld, secondaryThld, parent.getMask());
         ImageByte[] seedMaps = arrangeSpAndZPlanes(seedsSPZ, planeByPlane).toArray(new ImageByte[0]);
         Image[] wsMap = ((List<Image>)arrangeSpAndZPlanes(primarySPZ, planeByPlane)).toArray(new Image[0]);
         Image[] wsMapGauss = secondarySPZ.length==0 ? new Image[0] : ((List<Image>)arrangeSpAndZPlanes(secondarySPZ, planeByPlane)).toArray(new Image[0]);
@@ -363,6 +335,46 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
             }
         }
         return pop;
+    }
+
+    /**
+     * Seeds: local maxima in space and scale of the primary map over {@param primaryThld}, where the max over scales of the secondary map is over {@param secondaryThld}
+     * The neighborhood of a voxel at scale i contains, at each scale j, the voxels of the same plane within a radius max(1, scale[j]) (cone in scale-space), and the same in the previous and next z-planes. Maxima at the smallest / largest scale are kept (spots smaller / larger than the scale range). When several scales of the same voxel have the same value, only the smallest scale is a seed
+     * @param primarySPZ for each z-plane, primary map with scales as z-planes (see {@link Image#mergeImagesInZ(List)})
+     * @param secondarySPZ same as {@param primarySPZ} for the secondary map, can be empty
+     * @param scale scales of the primary map (sorted)
+     * @param mask mask of the segmentation parent (2D or same number of z-planes as the input)
+     * @return for each z-plane, seeds with scales as z-planes
+     */
+    public static ImageByte[] detectScaleSpaceSeeds(Image[] primarySPZ, Image[] secondarySPZ, double[] scale, double primaryThld, double secondaryThld, ImageMask mask) {
+        int sizeZ = primarySPZ.length;
+        ImageMask parentMask = mask.sizeZ()!=sizeZ ? new ImageMask2D(mask) : mask;
+        double[] radii = new double[scale.length];
+        for (int s = 0; s<radii.length; ++s) radii[s] = Math.max(1, scale[s]);
+        Neighborhood n = radii.length>1 ? ConicalNeighborhood.generateScaleSpaceNeighborhood(radii, false) : new CylindricalNeighborhood(radii[0], 1, false);
+        ImageByte[] seedsSPZ = new ImageByte[sizeZ];
+        Filters.LocalMax[] lmZ = new Filters.LocalMax[sizeZ];
+        for (int z = 0; z<sizeZ; ++z) {
+            lmZ[z] = new Filters.LocalMax(new ImageMask2D(mask, mask.sizeZ()!=sizeZ?0:z));
+            lmZ[z].setUp(primarySPZ[z], n);
+            seedsSPZ[z] = new ImageByte("", primarySPZ[z]);
+        }
+        for (int zz = 0; zz<sizeZ; ++zz) {
+            final int z = zz;
+            BoundingBox.loop(primarySPZ[z].getBoundingBox().resetOffset(), (x, y, sp)->{ // sp: scale index
+                double currentValue = primarySPZ[z].getPixel(x, y, sp);
+                if (parentMask.insideMask(x, y, z) && currentValue>=primaryThld && (secondarySPZ.length==0 || getGaussianValueMaxZ(secondarySPZ[z], x, y)>=secondaryThld)) { // check pixel is over thresholds
+                    if ( (z==0 || seedsSPZ[z-1].getPixel(x, y, sp)==0) && lmZ[z].hasNoValueOver(currentValue, x, y, sp)) { // 1) was not already a seed at previous plane (equal values) [make it not parallelizable] && 2) is local max on this z plane
+                        for (int s = 0; s<sp; ++s) if (seedsSPZ[z].getPixel(x, y, s)!=0) return; // same value at a smaller scale (the loop is in increasing scale): already a seed
+                        boolean lm = true;
+                        if (z>0) lm = lmZ[z-1].hasNoValueOver(currentValue, x, y, sp); // check if local max on previous z plane
+                        if (lm && z<sizeZ-1) lm = lmZ[z+1].hasNoValueOver(currentValue, x, y, sp); // check if local max on next z plane
+                        if (lm) seedsSPZ[z].setPixel(x, y, sp, 1);
+                    }
+                }
+            });
+        }
+        return seedsSPZ;
     }
 
     private static double getGaussianValueMaxZ(Image gaussian, int x, int y) {
@@ -437,30 +449,40 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
         if (pv.gauss ==null || pv.lap==null) setMaps(computeMaps(input, input));
         else logger.debug("manual seg: maps already set!");
         List<Region> seedObjects = RegionFactory.createSeedObjectsFromSeeds(seedsXYZ, input.sizeZ()==1, input.getScaleXY(), input.getScaleZ());
-        Image lap;
-        Image[] smooth;
+        Image[] primary;
+        Image[] secondary;
         QUALITY_FORMULA qFormula;
+        double[] primaryScales;
         if (watershedMap.getSelectedEnum().equals(WATERSHED_MAP.GAUSSIAN)) {
-            smooth = pv.getLaplacianMap(); // todo max in scale space for each seed?
-            lap = pv.getGaussianMap()[0]; // todo max in scale space for each seed?
+            primary = pv.getGaussianMap();
+            secondary = pv.getLaplacianMap();
+            primaryScales = getGaussianScale();
             if (qualityFormula.getSelectedEnum().equals(QUALITY_FORMULA.G)) qFormula = QUALITY_FORMULA.L;
             else if (qualityFormula.getSelectedEnum().equals(QUALITY_FORMULA.L)) qFormula = QUALITY_FORMULA.G;
             else qFormula = QUALITY_FORMULA.GL;
         } else {
-            lap = pv.getLaplacianMap()[0]; // todo max in scale space for each seed?
-            smooth = pv.getGaussianMap(); // todo max in scale space for each seed?
+            primary = pv.getLaplacianMap();
+            secondary = pv.getGaussianMap();
+            primaryScales = getScale();
             qFormula = qualityFormula.getSelectedEnum();
         }
-        WatershedTransform.WatershedConfiguration config = new WatershedTransform.WatershedConfiguration().decreasingPropagation(true).propagationCriterion(new WatershedTransform.ThresholdPropagationOnWatershedMap(this.propagationThld.getValue().doubleValue())).fusionCriterion(new WatershedTransform.SizeFusionCriterion(minSpotSize.getValue().intValue())).lowConectivity(false);
-        RegionPopulation pop =  WatershedTransform.watershed(lap, segmentationMask, seedObjects, config);
-        setCenterAndQuality(lap, smooth, pop, 0, qFormula);
+        // scale of each seed: scale with the largest value of the primary map at the seed
+        List<Region>[] seedsPerScale = new List[primary.length];
+        for (int i = 0; i<primary.length; ++i) seedsPerScale[i] = new ArrayList<>();
+        for (Region seed : seedObjects) {
+            Voxel v = seed.getVoxels().iterator().next();
+            int best = 0;
+            for (int i = 1; i<primary.length; ++i) if (primary[i].getPixel(v.x, v.y, v.z) > primary[best].getPixel(v.x, v.y, v.z)) best = i;
+            seedsPerScale[best].add(seed);
+        }
+        RegionPopulation[] pops = MultiScaleWatershedTransform.watershed(primary, segmentationMask, seedsPerScale, true, new MultiScaleWatershedTransform.ThresholdPropagationOnWatershedMap(this.propagationThld.getValue().doubleValue()), new MultiScaleWatershedTransform.SizeFusionCriterion(minSpotSize.getValue().intValue()));
+        for (int i = 0; i<pops.length; ++i) setCenterAndQuality(primary[i], secondary, pops[i], 0, qFormula);
+        RegionPopulation pop = MultiScaleWatershedTransform.combine(pops, input);
         if (verboseManualSeg) {
             Image seedMap = new ImageByte("seeds from: "+input.getName(), input);
             for (Point seed : seedsXYZ) seedMap.setPixel(seed.getIntPosition(0), seed.getIntPosition(1), seed.getIntPosition(2), 1);
             Core.showImage(seedMap);
-            Core.showImage(lap.setName("Laplacian (watershedMap). Scale: "+scale.getArrayDouble()[0]));
-            double[] gaussScale = getGaussianScale();
-            for (int i = 0; i<smooth.length; ++i) Core.showImage(smooth[i].setName("Gaussian Scale: "+gaussScale[0]));
+            for (int i = 0; i<primary.length; ++i) Core.showImage(primary[i].setName("Watershed map. Scale: "+primaryScales[i]));
             Core.showImage(pop.getLabelMap().setName("segmented from: "+input.getName()));
         }
         return pop;
@@ -588,10 +610,30 @@ public class SpotSegmenter implements Segmenter, TrackConfigurable<SpotSegmenter
     }
 
     /**
-     * @return normalized gaussian = (gaussian - ms[0]) x factor
+     * Smoothing scale equivalent to no smoothing, in terms of noise: a gaussian of scale σ divides the standard deviation of white noise by (2√π σ)<sup>D/2</sup> (D dimensions)
      */
-    public static double gaussianNormalizationFactor(double gaussianScale, double[] meanSigma) {
-        return Math.max(1, gaussianScale) / meanSigma[1];
+    public static final double NO_SMOOTHING_EQUIVALENT_SCALE = 1 / (2 * Math.sqrt(Math.PI));
+
+    /**
+     * Normalization of a map computed by {@link #computeGaussian(Image, double, double)}: normalized gaussian = (gaussian - ms[0]) x factor
+     * @param gaussianScale scale of {@link #computeGaussian(Image, double, double)} (no smoothing below 0.5)
+     * @param meanSigma background mean and standard deviation
+     * @param image the gaussian map (number of dimensions)
+     * @return {@link #gaussianScaleNormalization(double, int)} / meanSigma[1]
+     */
+    public static double gaussianNormalizationFactor(double gaussianScale, double[] meanSigma, ImageProperties image) {
+        return gaussianScaleNormalization(gaussianScale<0.5 ? 0 : gaussianScale, image.sizeZ()>1 ? 3 : 2) / meanSigma[1];
+    }
+
+    /**
+     * Scale normalization of a gaussian smoothed map, so that maps smoothed at different scales are comparable (scale-space): σ<sup>D/2</sup>.
+     * The standard deviation of white noise after smoothing is proportional to σ<sup>-D/2</sup>: the normalized map has the same noise level at all scales (signal-to-noise ratio), and a gaussian spot of standard deviation s has its largest normalized value at σ = s (matched filter), equal to A x (s/2)<sup>D/2</sup> for an amplitude A.
+     * Anisotropic smoothing (σ along X, Y and σ x ratio along Z) has the same normalization up to the constant √ratio, which is omitted (no change at σ = 1).
+     * @param smoothingScale σ along X and Y, 0: no smoothing (equivalent to {@link #NO_SMOOTHING_EQUIVALENT_SCALE})
+     * @param nDims number of smoothed dimensions
+     */
+    public static double gaussianScaleNormalization(double smoothingScale, int nDims) {
+        return Math.pow(Math.max(smoothingScale, NO_SMOOTHING_EQUIVALENT_SCALE), nDims / 2.);
     }
 
     /**

@@ -54,9 +54,13 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     public static boolean debug = false;
     public final static Logger logger = LoggerFactory.getLogger(SpotSegmenterRS.class);
     // scales
-    NumberParameter smoothScale = new BoundedNumberParameter("Smooth globalScale", 5, 1.5, 0, 5).setHint("Scale (in pixels) for gaussian smooth <br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode");
+    // smoothing scales (configurations saved with a single value are converted, see ArrayNumberRangeParameter). Renamed from "Smooth globalScale": loaded by position, keep it at the same index of the parameter list
+    ArrayNumberRangeParameter smoothScale = new ArrayNumberRangeParameter("Smooth Scale", 2, 1.5, 1.5, 0.5, 0, 5).setHint("Amount of smoothing of the intensity (in pixels), from <em>Min</em> to <em>Max</em> by <em>Step</em>. Smoothing removes noise but blurs small spots: use about the radius of the spots. With several values, each spot uses the smoothing that fits its size best.<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode<br /><br />Technical: scales σ of the gaussian transform (0: no smoothing). Each gaussian is normalized by the noise level remaining after smoothing (multiplied by σ<sup>D/2</sup>, D = 2 or 3 the number of smoothed dimensions), so that values at different scales are comparable: a gaussian spot gets its largest value at σ = spot σ. The <em>Gaussian</em> image is the maximum over the scales; when the <em>Local Max Image</em> is the Gaussian, seeds are local maxima in space and scale. Configurations saved with a single value are converted.<br />Change on 2026-12-09: the factor was max(1, σ) whatever the dimension; values (and the suitable <em>Seed Threshold</em>) change for scales lower than 1 (e.g. x 0.5 at σ = 0.5, x 0.28 without smoothing) and in 3D for scales other than 1 (x √σ)");
     // radii of the radial symmetry transform (configurations saved with an explicit list of radii are converted, see ArrayNumberRangeParameter)
-    ArrayNumberRangeParameter radii = new ArrayNumberRangeParameter("Radial Symmetry Radii", 1, 1, 2, 0.5, 0.5, null).setHint("Radii used in the radial symmetry transformation (in pixels): from <em>Min</em> (about the radius of the smallest spots to detect) to <em>Max</em> (largest spots) by <em>Step</em>.<br />Low values tend to add noise and detect small objects, high values tend to remove details and detect large objects. Changing the radii changes the values of the radial symmetry image, and thus the suitable <em>Radial Symmetry Threshold</em>");
+    ArrayNumberRangeParameter radii = new ArrayNumberRangeParameter("Radial Symmetry Radii", 1, 1, 2, 0.5, 0.5, null).setHint("Radii used in the radial symmetry transformation (in pixels): from <em>Min</em> (about the radius of the smallest spots to detect) to <em>Max</em> (largest spots) by <em>Step</em>. With <em>Radii Combination</em> = SCALE_SPACE, each spot is detected at the radius that fits it best (about 1.15 x the radius of the spot), and spots of different sizes are told apart.<br />Low values tend to add noise and detect small objects, high values tend to remove details and detect large objects.<br /><br />Technical: see <em>Radii Combination</em>. With SUM, changing the radii changes the values of the radial symmetry image, and thus the suitable <em>Radial Symmetry Threshold</em>; with SCALE_SPACE the values are normalized");
+    public enum RADII_COMBINATION {SCALE_SPACE, SUM}
+    EnumChoiceParameter<RADII_COMBINATION> radiiCombination = new EnumChoiceParameter<>("Radii Combination", RADII_COMBINATION.values(), RADII_COMBINATION.SCALE_SPACE).setLegacyInitializationValue(RADII_COMBINATION.SUM)
+            .setHint("How the radial symmetry images computed at the different radii are combined.<ul><li>SCALE_SPACE: each spot is detected at the radius that fits its size best, and its value is about its amplitude (intensity at its center above the background, in normalized intensity units) whatever its size. Spots of different sizes can be told apart.</li><li>SUM: the images are added (configurations saved before 2026-12-09); the value depends on the radii and on the size of the spot</li></ul>Changing this option changes the suitable <em>Radial Symmetry Threshold</em> completely.<br /><br />Technical: SCALE_SPACE: the transform at radius r uses gradients at scale 0.5·r (instead of 1.5) and is smoothed at 0.5·r (at least 1 pixel), so that it has the same shape at all radii; it is then divided by its largest value on gaussian spots of amplitude 1 (reached for spots of σ ≈ 0.87·r, whose gradient is steepest at distance r), computed numerically with the same settings (2D / 3D, anisotropy). Seeds are local maxima in space and radius (max over the radii, then local maxima in space within <em>Max local radius</em>). Votes are split between neighboring pixels (sub-pixel), so that the transform varies smoothly with the radius and the position of the spot. Because of the pixel size, radii below 1.5 hardly distinguish spots smaller than ~1.5 pixel, and the value of a spot varies by up to ~1.4 x with its position within the pixel (calibration: average). SUM: transform of Loy & Zelinsky (2003) summed over the radii with gradients at scale 1.5");
     NumberParameter typicalSigma = new BoundedNumberParameter("Typical sigma", 1, 2, 1, null).setHint("Typical sigma of spot when fitted by a gaussian. Gaussian fit will be performed on an area of span 2 * σ +1 around the center. When two (or more) spot have spans that overlap, they are fitted together");
     ScaleXYZParameter maxLocalRadius = new ScaleXYZParameter("Max local radius", 1.5, 1.5 * 3, false).setNumberParameters(1, null, 1, true, true).setHint("Radius of local maxima filter for seed detection step. Increasing the value will decrease false positive spots but decrease the capacity to segment close spots. <br/> This parameter also defines the z-anisotropy ratio used for gaussian fit and gaussian and radial symmetry transform");
     enum NORMALIZATION_MODE {NO_NORMALIZATION, GLOBAL, PER_CELL, PER_CELL_CENTER}
@@ -76,18 +80,19 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     public EnumChoiceParameter<LOCAL_MAX_MODE> localMaxMode = new EnumChoiceParameter<>("Local Max Image", LOCAL_MAX_MODE.values(), LOCAL_MAX_MODE.Gaussian).setHint("On which image local max filter will be run to detects seeds");
 
     //NumberParameter symmetryThresholdLegacy = new NumberParameter<>("Radial Symmetry Threshold", 2, 5).setEmphasized(true) // was 2.25
-    PluginParameter<Thresholder> symmetryThreshold = new PluginParameter<>("Radial Symmetry Threshold", Thresholder.class, new ConstantValue(0.3), false).setEmphasized(true).setHint("Radial Symmetry threshold for selection of watershed seeds.<br />Higher values tend to increase false negative detections and decrease false positive detection.<br /><br />Radial Symmetry transform allows to highlight spots in an image by estimating the local radial symmetry. Implementation of the algorithm described in Loy & Zelinsky, IEEE, 2003<br />  Configuration hint: refer to the <em>Radial Symmetry</em> image displayed in test mode");
-    PluginParameter<Thresholder> intensityThreshold = new PluginParameter<>("Seed Threshold", Thresholder.class, new ConstantValue(3), false).setEmphasized(true).setHint("Threshold on gaussian for selection of watershed seeds.<br /> Higher values tend to increase false negative detections and decrease false positive detections.<br />Configuration hint: refer to <em>Gaussian</em> image displayed in test mode"); // was 1.6
+    PluginParameter<Thresholder> symmetryThreshold = new PluginParameter<>("Radial Symmetry Threshold", Thresholder.class, new ConstantValue(1), false).setEmphasized(true).setHint("Radial Symmetry threshold for selection of watershed seeds (applied to the maximum over the radii).<br />With <em>Radii Combination</em> = SCALE_SPACE, the value of a spot is about its amplitude in normalized intensity units (e.g. in background standard deviations), e.g. 1 keeps spots whose center is at least 1 background standard deviation above the background (default; on curated data the best values were between 0.5 and 2) (configurations with <em>Radii Combination</em> = SUM used 0.3 by default).<br />Higher values tend to increase false negative detections and decrease false positive detection.<br /><br />Radial Symmetry transform allows to highlight spots in an image by estimating the local radial symmetry. Implementation of the algorithm described in Loy & Zelinsky, IEEE, 2003<br />  Configuration hint: refer to the <em>Radial Symmetry</em> image displayed in test mode");
+    PluginParameter<Thresholder> intensityThreshold = new PluginParameter<>("Seed Threshold", Thresholder.class, new ConstantValue(3), false).setEmphasized(true).setHint("Threshold on gaussian for selection of watershed seeds (applied to the maximum over the smoothing scales).<br /> Higher values tend to increase false negative detections and decrease false positive detections.<br />Configuration hint: refer to <em>Gaussian</em> image displayed in test mode"); // was 1.6
     NumberParameter minOverlap = new BoundedNumberParameter("Min Overlap %", 1, 20, 0, 100).setHint("When the center of a spot (after gaussian fit) is located oustide the parent object class (e.g. bacteria), the spot is erased if the overlap percentage with the bacteria is inferior to this value. (0%: spots are never erased)");
 
     enum QUALITY {sqGR, sqIR, GR, IR, G, I}
     EnumChoiceParameter<QUALITY> quality = new EnumChoiceParameter<>("Quality Formula", QUALITY.values(), QUALITY.IR).setLegacyInitializationValue(QUALITY.sqGR).setHint("G = gaussian value at center, I = fit Intensity (amplitude of fitted  gaussian), R = radial symetry transform value at center, sq = square root. e.g.: sqIR = sqrt(I x R)");
 
-    Parameter[] parameters = new Parameter[]{symmetryThreshold, intensityThreshold, normCond, radii, smoothScale, localMaxMode, maxLocalRadius, typicalSigma, sigmaRange, minOverlap, quality};
+    Parameter[] parameters = new Parameter[]{symmetryThreshold, intensityThreshold, normCond, radii, smoothScale, localMaxMode, maxLocalRadius, typicalSigma, sigmaRange, minOverlap, quality, radiiCombination}; // new parameters at the end: renamed parameters are loaded by position
     ProcessingVariables pv = new ProcessingVariables();
     boolean planeByPlane = false; // TODO set as parameter for "true" 3D images
     protected static String toolTipAlgo = "<br /><br /><em>Algorithmic Details</em>:<ul>"
-            + "<li>Spots are detected by performing a gaussian fit on raw intensity at the location of <em>seeds</em>, defined as the regional maxima of the Radial Symmetry transform, within the mask of the segmentation parent. Selected seeds have a Radial Symmetry value larger than <em>Radial Symmetry Seed Threshold</em> and a Gaussian value superior to <em>Seed Threshold</em></li>"
+            + "<li>Spots are detected by performing a gaussian fit on raw intensity at the location of <em>seeds</em>, defined as the regional maxima of the Radial Symmetry transform (or of the Gaussian transform, see <em>Local Max Image</em>), within the mask of the segmentation parent. Selected seeds have a Radial Symmetry value larger than <em>Radial Symmetry Seed Threshold</em> and a Gaussian value superior to <em>Seed Threshold</em></li>"
+            + "<li>Scale space: when several radii (<em>Radii Combination</em> = SCALE_SPACE) or several smoothing scales are given, the transform is computed at each of them and normalized so that values at different scales are comparable. Seeds are local maxima in space and scale: the maximum over the scales is computed at each pixel, then its local maxima in space (within <em>Max local radius</em>). The thresholds apply to the maximum over the scales</li>"
             +"<li>A Gaussian Fit is performed on each spot: see <em>Typical Sigma</em> parameter. Segmented spots can be Filtered according to their radii: see <em>Sigma Filter</em> parameter</li>"
             + "<li>A quality parameter defined as √(Radial Symmetry x Gaussian) at the center of the spot is computed (e.g. used in <em>NestedSpotTracker</em>)</li></ul>" +
             "<br />In order to increase robustness to variations in the background fluorescence in bacteria, the input image can be first normalized by subtracting the mean value and dividing by the standard-deviation value of the background signal within the cell. See <em>Intensity normalization parameter</em><br/>Radial Symmetry & Gaussian transforms are then computed on the normalized image.";
@@ -131,15 +136,17 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
 
     private static class ProcessingVariables {
         Image input;
-        Image smooth, radialSymmetry;
-        ImageByte localMax;
+        Image[] smooth, radialSymmetry; // one map per scale
+        ImageByte localMax; // precomputed local maxima (single map), or null
         boolean symScaled, smoothScaled;
         double[] ms;
-        double smoothScale;
+        double[] smoothScales;
+        boolean smoothPlaneByPlane;
         double globalScale = Double.NaN;
-        public void initPV(Image input, ImageMask mask, double smoothScale, NORMALIZATION_MODE norm, BackgroundEstimation backgroundEstimation) {
+        public void initPV(Image input, ImageMask mask, double[] smoothScales, boolean smoothPlaneByPlane, NORMALIZATION_MODE norm, BackgroundEstimation backgroundEstimation) {
             this.input=input;
-            this.smoothScale=smoothScale;
+            this.smoothScales=smoothScales;
+            this.smoothPlaneByPlane = smoothPlaneByPlane;
             if (ms == null) {
                 if (NORMALIZATION_MODE.NO_NORMALIZATION.equals(norm)) {
                     ms = new double[]{0, 1};
@@ -150,7 +157,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         }
 
         public ImageByte getLocalMaxMap() {
-            if (localMax==null) throw new RuntimeException("LocalMax map not initialized");
+            if (localMax==null) return null;
             if (!localMax.sameDimensions(input)) localMax = localMax.cropWithOffset(input.getBoundingBox());
             return localMax;
         }
@@ -158,22 +165,26 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         public Image getScaledInput() {
             return ImageOperations.affineOperation2WithOffset(input, null, 1/ms[1], -ms[0]).setName("Scaled Input");
         }
-        protected Image getSmoothedMap() {
+        protected Image[] getSmoothedMaps() {
             if (smooth==null) throw new RuntimeException("Smooth map not initialized");
             if (!smoothScaled) {
-                if (!smooth.sameDimensions(input)) smooth = smooth.cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
-                double s = Math.max(1, smoothScale);
-                ImageOperations.affineOperation2WithOffset(smooth, smooth, s/ms[1], -ms[0]);
+                for (int i = 0; i<smooth.length; ++i) {
+                    if (!smooth[i].sameDimensions(input)) smooth[i] = smooth[i].cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
+                    double s = SpotSegmenter.gaussianScaleNormalization(smoothScales[i], smooth[i].sizeZ()>1 && !smoothPlaneByPlane ? 3 : 2); // scale-space normalization
+                    ImageOperations.affineOperation2WithOffset(smooth[i], smooth[i], s/ms[1], -ms[0]);
+                }
                 smoothScaled=true;
             }
             return smooth;
         }
-        
-        protected Image getRadialSymmetryMap() {
+
+        protected Image[] getRadialSymmetryMaps() {
             if (radialSymmetry==null) throw new RuntimeException("Radial Symmetry map not initialized");
             if (!symScaled) {
-                if (!radialSymmetry.sameDimensions(input)) radialSymmetry = radialSymmetry.cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
-                ImageOperations.affineOperation2WithOffset(radialSymmetry, radialSymmetry, 1/ms[1], 0);
+                for (int i = 0; i<radialSymmetry.length; ++i) {
+                    if (!radialSymmetry[i].sameDimensions(input)) radialSymmetry[i] = radialSymmetry[i].cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
+                    ImageOperations.affineOperation2WithOffset(radialSymmetry[i], radialSymmetry[i], 1/ms[1], 0); // scale-space normalization is applied when the maps are computed
+                }
                 symScaled =true;
             }
             return radialSymmetry;
@@ -194,11 +205,12 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
      */
     public RegionPopulation run(Image input, int objectClassIdx, SegmentedObject parent, Thresholder thresholderSeeds, Thresholder intensityThresholder) {
         ImageMask parentMask = parent.getMask().sizeZ()!=input.sizeZ() ? new ImageMask2D(parent.getMask()) : parent.getMask();
-        this.pv.initPV(input, parentMask, smoothScale.getValue().doubleValue(), normMode.getSelectedEnum(), backgroundEstimation);
-        if (pv.smooth==null || pv.getRadialSymmetryMap()==null) throw new RuntimeException("Spot Segmenter not parametrized");//setMaps(computeMaps(input, input));
-        //logger.debug("get maps..");
-        Image smooth = pv.getSmoothedMap();
-        Image radSym = pv.getRadialSymmetryMap();
+        this.pv.initPV(input, parentMask, getSmoothScales(), planeByPlane, normMode.getSelectedEnum(), backgroundEstimation);
+        if (pv.smooth==null || pv.radialSymmetry==null) throw new RuntimeException("Spot Segmenter not parametrized");//setMaps(computeMaps(input, input));
+        Image[] smoothMaps = pv.getSmoothedMaps();
+        Image[] radSymMaps = pv.getRadialSymmetryMaps();
+        Image smooth = maxOverScales(smoothMaps).setName("Gaussian");
+        Image radSym = maxOverScales(radSymMaps).setName("RadialSymmetryTransform");
         bacmman.processing.optimization.EvaluationMonitor.check(parent); // parameter optimization: stops when cancelled (maps are the longest step)
 
         double thresholdSeeds = thresholderSeeds.runThresholder(radSym, parent);
@@ -209,8 +221,9 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             if (!(intensityThresholder instanceof ConstantValue)) Core.userLog("Intensity Threshold: "+intensityThreshold);
         }
 
-        //logger.debug("local max...");
-        final ImageByte seedMap = pv.getLocalMaxMap();
+        Image[] primaryMaps = LOCAL_MAX_MODE.Gaussian.equals(localMaxMode.getSelectedEnum()) ? smoothMaps : radSymMaps;
+        ImageByte precomputedLM = primaryMaps.length == 1 ? pv.getLocalMaxMap() : null; // single scale: local maxima computed on the parent (same as before scale space)
+        final ImageByte seedMap = precomputedLM != null ? precomputedLM : scaleSpaceLocalMax(primaryMaps, parentMask, getLocalMaxNeighborhood(input), parallel);
         //logger.debug("get seeds...");
         List<Point> seeds = new ArrayList<>();
         BoundingBox.loop(new SimpleBoundingBox(seedMap).resetOffset(),
@@ -226,6 +239,15 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             //stores.get(parent).addIntermediateImage("Seeds", seeMapDisplay);
             stores.get(parent).addIntermediateImage("Gaussian", smooth);
             stores.get(parent).addIntermediateImage("RadialSymmetryTransform", radSym);
+            Function<Image[], LazyImage5DPlane> getImage5D = (SZ) -> new LazyImage5DPlane<>("", fcz->SZ[fcz[1]].getZPlane(fcz[2]), new int[]{1, SZ.length, SZ[0].sizeZ()});
+            if (smoothMaps.length>1) stores.get(parent).addIntermediateImage("Gaussian: Scale-space", getImage5D.apply(smoothMaps));
+            if (radSymMaps.length>1) stores.get(parent).addIntermediateImage("RadialSymmetryTransform: Scale-space", getImage5D.apply(radSymMaps));
+            if (primaryMaps.length>1 && stores.get(parent).isExpertMode()) { // scale of each seed
+                ImageFloat seedScale = new ImageFloat("Seed Scale", seedMap);
+                double[] scales = primaryMaps == smoothMaps ? getSmoothScales() : getRadii();
+                for (Point p : seeds) seedScale.setPixel(p.getIntPosition(0), p.getIntPosition(1), p.getIntPosition(2), scales[argMaxScale(primaryMaps, p.getIntPosition(0), p.getIntPosition(1), p.getIntPosition(2))]);
+                stores.get(parent).addIntermediateImage("Seed Scale", seedScale);
+            }
         }
         List<Spot> segmentedSpots;
         Image fitImage = getParent(parent, objectClassIdx).getPreFilteredImage(objectClassIdx); // we need full image to fit. In case segmentation is occurring in segmentation parent, then fit will occur in parent
@@ -277,6 +299,121 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
 
         return pop;
     }
+    /**
+     * @return pixel-wise maximum of {@param maps} (the map itself if there is only one)
+     */
+    public static Image maxOverScales(Image[] maps) {
+        if (maps.length == 1) return maps[0];
+        ImageFloat res = new ImageFloat("", maps[0]);
+        BoundingBox.loop(new SimpleBoundingBox(res).resetOffset(), (x, y, z) -> {
+            double max = maps[0].getPixel(x, y, z);
+            for (int i = 1; i<maps.length; ++i) max = Math.max(max, maps[i].getPixel(x, y, z));
+            res.setPixel(x, y, z, max);
+        });
+        return res;
+    }
+
+    /**
+     * @return index of the map with the largest value at (x, y, z) (smallest index in case of equality)
+     */
+    public static int argMaxScale(Image[] maps, int x, int y, int z) {
+        int best = 0;
+        for (int i = 1; i<maps.length; ++i) if (maps[i].getPixel(x, y, z) > maps[best].getPixel(x, y, z)) best = i;
+        return best;
+    }
+
+    /**
+     * Local maxima in space and scale: local maxima in space of the maximum over the scales, the scale of a local maximum is given by {@link #argMaxScale(Image[], int, int, int)}.
+     * Equivalent to a neighborhood made of {@param neighborhood} at all scales: at each position, at most one scale is selected
+     * @param maps one map per scale, normalized so that values at different scales are comparable
+     * @param mask local maxima are searched within this mask
+     * @param neighborhood spatial neighborhood
+     * @return local maxima
+     */
+    public static ImageByte scaleSpaceLocalMax(Image[] maps, ImageMask mask, Neighborhood neighborhood, boolean parallel) {
+        return Filters.localExtrema(maxOverScales(maps), null, true, mask, neighborhood, parallel);
+    }
+
+    protected Neighborhood getLocalMaxNeighborhood(Image image) {
+        return Filters.getNeighborhood(maxLocalRadius.getScaleXY(), maxLocalRadius.getScaleZ(image.getScaleXY(), image.getScaleZ()), image);
+    }
+
+    // radial symmetry in scale space
+    /** gradient scale of the radial symmetry transform at radius r, in scale space: proportional to r so that the transform has the same shape at all radii */
+    public static double radialSymmetryGradientScale(double radius) {
+        return Math.max(0.5, 0.5 * radius);
+    }
+    /** smoothing of the votes at radius r: max(0.5 r, 1) pixel: proportional to r (same shape at all radii), at least 1 pixel so that the peak of the transform is not narrower than a pixel (its sampled value would depend on the sub-pixel position of the spot) */
+    public static double radialSymmetryVoteSmoothing(double radius) {
+        return Math.max(1, 0.5 * radius);
+    }
+
+    /**
+     * Size of the gaussian spot that matches a radius: the gradient magnitude (at scale g) of a gaussian spot of standard deviation σ is maximal at distance √(σ² + g²) from its center, whose pixels vote for the center at radius r = √(σ² + g²)
+     * @return σ = √(r² - g²) (0.87 r for r ≥ 1), at least 0.5
+     */
+    public static double radialSymmetryMatchedSpotScale(double radius) {
+        double g = radialSymmetryGradientScale(radius);
+        return Math.max(0.5, Math.sqrt(Math.max(0, radius * radius - g * g)));
+    }
+
+    /**
+     * Radial symmetry transform at a single radius, normalized for scale space (see {@link #radialSymmetryScaleNormalization(double, boolean, double)}): a gaussian spot of amplitude A whose size matches the radius gives ≈ A
+     * @param zRatio anisotropy: scale in Z = scale in XY x zRatio
+     */
+    public static Image radialSymmetryScaleSpace(Image image, double radius, double zRatio, boolean parallel) {
+        double g = radialSymmetryGradientScale(radius);
+        Image res = FastRadialSymmetryTransformUtil.runTransform(image, new double[]{radius}, FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, radialSymmetryVoteSmoothing(radius) / radius, 1, 0, true, parallel, g, g * zRatio);
+        double c = radialSymmetryScaleNormalization(radius, image.sizeZ()>1, zRatio);
+        return ImageOperations.affineOpMulAdd(res, res, c, 0).setName("radial symmetry: "+radius);
+    }
+
+    private static final Map<String, Double> RS_NORMALIZATION = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Scale normalization of the radial symmetry transform at a radius: inverse of the largest value of the transform over gaussian spots of amplitude 1 and any size, so that values at different radii are comparable and correspond to the amplitude of the spot (a spot gets ≈ its amplitude at the radius that fits it best).
+     * In the continuum, the largest value is reached for the spot whose gradient is steepest at distance r (see {@link #radialSymmetryMatchedSpotScale(double)}). The transform is linear in the amplitude, but no analytic normalization exists: it depends on kappa(r), and on the sampling (spots smaller than ~1 pixel are under-sampled, which shifts the best spot size at small radii). It is thus computed numerically, with the same settings (2D / 3D, anisotropy), for spot sizes from 0.5 x to 1.5 x the matched size, averaged over 2 sub-pixel positions of the spot (largest value around the center), and cached
+     * @param is3D 3D transform
+     * @param zRatio anisotropy (3D only)
+     */
+    public static double radialSymmetryScaleNormalization(double radius, boolean is3D, double zRatio) {
+        String key = radius + (is3D ? ";" + zRatio : ";2D");
+        return RS_NORMALIZATION.computeIfAbsent(key, k -> {
+            double sm = radialSymmetryMatchedSpotScale(radius);
+            double max = 0;
+            for (int i = 0; i<9; ++i) max = Math.max(max, spotRadialSymmetry(radius, Math.max(0.4, sm * (0.5 + i * 0.125)), is3D, zRatio));
+            return max > 0 ? 1 / max : 1;
+        });
+    }
+
+    /** value of the transform at radius {@param radius} at the center of a gaussian spot of amplitude 1 and standard deviation {@param s} (s x zRatio in Z) */
+    static double spotRadialSymmetry(double radius, double s, boolean is3D, double zRatio) {
+        double sz = s * zRatio;
+        double g = radialSymmetryGradientScale(radius);
+        int half = (int)Math.ceil(Math.max(5 * radius, 4 * s) + 4 * g + 4);
+        int halfZ = is3D ? Math.max(2, (int)Math.ceil(half * zRatio)) : 0;
+        int size = 2 * half + 1, sizeZ = 2 * halfZ + 1;
+        double[][] offsets = new double[][]{{0, 0}, {0.5, 0.5}};
+        double sum = 0;
+        for (double[] o : offsets) {
+            ImageFloat im = new ImageFloat("", size, size, sizeZ);
+            BoundingBox.loop(new SimpleBoundingBox(im), (x, y, z) -> {
+                double dx = x - half - o[0], dy = y - half - o[1], dz = z - halfZ;
+                double v = (dx * dx + dy * dy) / (2 * s * s) + (is3D ? dz * dz / (2 * sz * sz) : 0);
+                im.setPixel(x, y, z, Math.exp(-v));
+            });
+            Image rs = FastRadialSymmetryTransformUtil.runTransform(im, new double[]{radius}, FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, radialSymmetryVoteSmoothing(radius) / radius, 1, 0, true, false, g, g * zRatio);
+            double max = Double.NEGATIVE_INFINITY;
+            for (int z = Math.max(0, halfZ - 1); z <= Math.min(sizeZ - 1, halfZ + 1); ++z) {
+                for (int y = half - 1; y <= half + 1; ++y) {
+                    for (int x = half - 1; x <= half + 1; ++x) max = Math.max(max, rs.getPixel(x, y, z));
+                }
+            }
+            sum += max;
+        }
+        return sum / offsets.length;
+    }
+
     public static void removeCloseSpots(List<Region> regions, double minDist) {
         for (int i = 0; i<regions.size()-1; ++i) {
             for (int j=i+1; j<regions.size(); ++j) {
@@ -371,11 +508,11 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
 
     @Override
     public RegionPopulation manualSegment(Image input, SegmentedObject parent, ImageMask segmentationMask, int objectClassIdx, List<Point> seedObjects) {
-        this.pv.initPV(input, segmentationMask, smoothScale.getValue().doubleValue(), normMode.getSelectedEnum(), backgroundEstimation);
+        this.pv.initPV(input, segmentationMask, getSmoothScales(), planeByPlane, normMode.getSelectedEnum(), backgroundEstimation);
         if (pv.smooth==null || pv.radialSymmetry==null) setMaps(computeMaps(parent.getRawImage(objectClassIdx), input, parent.getMask(), false), Double.NaN);
         else logger.debug("manual seg: maps already set!");
-        Image radialSymmetryMap = pv.getRadialSymmetryMap();
-        Image smooth = pv.getSmoothedMap();
+        Image radialSymmetryMap = maxOverScales(pv.getRadialSymmetryMaps());
+        Image smooth = maxOverScales(pv.getSmoothedMaps());
         Image fitImage = getParent(parent, objectClassIdx).getPreFilteredImage(objectClassIdx);
         List<Point> allObjects = parent.getChildren(objectClassIdx)
                 .map(o->o.getRegion().getCenter().duplicate().translateRev(parent.getBounds()))
@@ -390,7 +527,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             for (Point p : seedObjects) seedMap.setPixel(p.getIntPosition(0), p.getIntPosition(1), p.getIntPosition(2), 1);
             //Core.showImage(seedMap);
             Core.showImage(radialSymmetryMap.setName("Radial Symmetry (watershedMap). "));
-            Core.showImage(smooth.setName("Smoothed Scale: "+smoothScale.getValue().doubleValue()));
+            Core.showImage(smooth.setName("Smoothed. Scales: "+Arrays.toString(getSmoothScales())));
         }
         return pop;
     }
@@ -445,26 +582,39 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         return ProcessingPipeline.PARENT_TRACK_MODE.MULTIPLE_INTERVALS;
     }
 
+    /**
+     * @return gaussian maps (one per smoothing scale), radial symmetry maps (one per radius in scale space, one otherwise), local maxima of the primary map if it is a single map ({@param localMax}), otherwise null
+     */
     protected Image[] computeMaps(Image rawSource, Image filteredSource, ImageMask parentMask, boolean localMax) {
-        double smoothScale = this.smoothScale.getValue().doubleValue();
-        Image[] maps = new Image[3];
-        Function<Image, Image> gaussF = smoothScale > 0 ? f->ImageDerivatives.gaussianSmooth(f, ImageDerivatives.getScaleArray(smoothScale, smoothScale * getAnisotropyRatio(rawSource), rawSource), parallel).setName("gaussian: "+smoothScale) : f -> TypeConverter.toFloat(f, null, true);
-        maps[0] = planeByPlane && filteredSource.sizeZ()>1 && smoothScale > 0 ? ImageOperations.applyPlaneByPlane(filteredSource, gaussF) : gaussF.apply(filteredSource); //
-        Function<Image, Image> symF = f->FastRadialSymmetryTransformUtil.runTransform(f, getRadii(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 0.5,1, 0, parallel, 1.5, 1.5 * getAnisotropyRatio(rawSource));
-        maps[1] = planeByPlane && filteredSource.sizeZ()>1 ? ImageOperations.applyPlaneByPlane(filteredSource, symF) : symF.apply(filteredSource);
+        double[] smoothScales = getSmoothScales();
+        double ratio = getAnisotropyRatio(rawSource);
+        boolean pbp = planeByPlane && filteredSource.sizeZ()>1;
+        List<Image> maps = new ArrayList<>();
+        for (double smoothScale : smoothScales) {
+            Function<Image, Image> gaussF = smoothScale > 0 ? f->ImageDerivatives.gaussianSmooth(f, ImageDerivatives.getScaleArray(smoothScale, smoothScale * ratio, rawSource), parallel).setName("gaussian: "+smoothScale) : f -> TypeConverter.toFloat(f, null, true);
+            maps.add(pbp && smoothScale > 0 ? ImageOperations.applyPlaneByPlane(filteredSource, gaussF) : gaussF.apply(filteredSource));
+        }
+        if (isScaleSpace()) {
+            for (double r : getRadii()) {
+                Function<Image, Image> symF = f -> radialSymmetryScaleSpace(f, r, ratio, parallel);
+                maps.add(pbp ? ImageOperations.applyPlaneByPlane(filteredSource, symF) : symF.apply(filteredSource));
+            }
+        } else {
+            Function<Image, Image> symF = f->FastRadialSymmetryTransformUtil.runTransform(f, getRadii(), FastRadialSymmetryTransformUtil.fluoSpotKappa, false, FastRadialSymmetryTransformUtil.GRADIENT_SIGN.POSITIVE_ONLY, 0.5,1, 0, parallel, 1.5, 1.5 * ratio);
+            maps.add(pbp ? ImageOperations.applyPlaneByPlane(filteredSource, symF) : symF.apply(filteredSource));
+        }
+        int nG = smoothScales.length;
         if (parentMask.sizeZ() == 1 && filteredSource.sizeZ() > 1) parentMask = new ImageMask2D(parentMask);
-        if (localMax) {
-            Neighborhood n = Filters.getNeighborhood(maxLocalRadius.getScaleXY(), maxLocalRadius.getScaleZ(rawSource.getScaleXY(), rawSource.getScaleZ()), filteredSource);
-            switch (localMaxMode.getSelectedEnum()) {
-                case RadialSymetry:
-                default:
-                    maps[2] = Filters.localExtrema(maps[1], null, true, parentMask, n, false);
-                    break;
-                case Gaussian:
-                    maps[2] = Filters.localExtrema(maps[0], null, true, parentMask, n, false);
+        ImageByte lm = null;
+        if (localMax) { // single primary map: local maxima are computed on the parent. Otherwise in scale space after normalization, see run
+            List<Image> primary = LOCAL_MAX_MODE.Gaussian.equals(localMaxMode.getSelectedEnum()) ? maps.subList(0, nG) : maps.subList(nG, maps.size());
+            if (primary.size() == 1) {
+                Neighborhood n = Filters.getNeighborhood(maxLocalRadius.getScaleXY(), maxLocalRadius.getScaleZ(rawSource.getScaleXY(), rawSource.getScaleZ()), filteredSource);
+                lm = Filters.localExtrema(primary.get(0), null, true, parentMask, n, false);
             }
         }
-        return maps;
+        maps.add(lm);
+        return maps.toArray(new Image[0]);
     }
 
     private double getScale(int structureIdx, List<SegmentedObject> parentTrack) {
@@ -491,11 +641,12 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
     
     protected void setMaps(Image[] maps, double scale) {
         if (maps==null) return;
-        if (maps.length!=3) throw new IllegalArgumentException("Maps should be of length 2");
-        this.pv.smooth=maps[0];
-        this.pv.radialSymmetry=maps[1];
+        int nG = getSmoothScales().length, nR = isScaleSpace() ? getRadii().length : 1;
+        if (maps.length!=nG+nR+1) throw new IllegalArgumentException("Maps should be of length "+(nG+nR+1)+": gaussian for each smoothing scale, radial symmetry (for each radius in scale space), local maxima");
+        this.pv.smooth=Arrays.copyOfRange(maps, 0, nG);
+        this.pv.radialSymmetry=Arrays.copyOfRange(maps, nG, nG+nR);
         this.pv.globalScale = scale;
-        this.pv.localMax = maps[2]==null? null : (ImageByte)maps[2];
+        this.pv.localMax = maps[nG+nR]==null? null : (ImageByte)maps[nG+nR];
     }
 
     boolean parallel = false;
@@ -513,6 +664,18 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         return radii.getArrayDouble();
     }
 
+    /**
+     * @return smoothing scales of the gaussian transform
+     */
+    public double[] getSmoothScales() {
+        return smoothScale.getArrayDouble();
+    }
+
+    /** @return true if the radial symmetry transform is computed in scale space, false if summed over the radii */
+    public boolean isScaleSpace() {
+        return RADII_COMBINATION.SCALE_SPACE.equals(radiiCombination.getSelectedEnum());
+    }
+
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
         // constant seed threshold: applied to the smoothed image, whose 0 is the background level only with normalization (logarithmic range, as ConstantValue); without normalization it is a raw intensity (arbitrary offset, e.g. camera baseline): linear range
@@ -521,9 +684,11 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         // the radial symmetry map is only scaled (never offset): its 0 always means no symmetry, the logarithmic range of ConstantValue is kept
         return java.util.stream.Stream.of(
                 seedValue,
-                bacmman.processing.optimization.OptimizationHint.of(smoothScale).range(0.5, 4).influences(intensityThreshold), // the seed threshold applies to the smoothed image
+                bacmman.processing.optimization.OptimizationHint.of(smoothScale.getMin()).range(0.5, 2).influences(intensityThreshold), // the seed threshold applies to the smoothed image; Min ≤ Max: validity of the scales
+                bacmman.processing.optimization.OptimizationHint.of(smoothScale.getMax()).range(1, 4).influences(intensityThreshold),
+                bacmman.processing.optimization.OptimizationHint.of(radiiCombination).tunable(false), // changes the scale of the radial symmetry threshold completely
                 bacmman.processing.optimization.OptimizationHint.of(normMode).tunable(false), // changes the scale of the thresholds completely
-                bacmman.processing.optimization.OptimizationHint.of(radii.getMin()).range(1, 2).influences(symmetryThreshold), // the values of the radial symmetry image depend on the radii; Min ≤ Max: validity of the radii
+                bacmman.processing.optimization.OptimizationHint.of(radii.getMin()).range(1, 2).influences(symmetryThreshold), // the values of the radial symmetry image depend on the radii (SUM; in scale space the values are normalized, but the maximum over the radii depends on the range); Min ≤ Max: validity of the radii
                 bacmman.processing.optimization.OptimizationHint.of(radii.getMax()).range(2, 3).influences(symmetryThreshold),
                 bacmman.processing.optimization.OptimizationHint.of(backgroundEstimation.getParameter().getActionableParameter()).tunable(false),
                 bacmman.processing.optimization.OptimizationHint.of(typicalSigma).range(1, 4),

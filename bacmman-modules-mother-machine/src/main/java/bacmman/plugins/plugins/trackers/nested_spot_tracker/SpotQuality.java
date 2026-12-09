@@ -194,7 +194,7 @@ public class SpotQuality {
                 g = useG ? gauss.getPixel(c.get(0), c.get(1), z) : Double.NaN;
                 l = useL ? lap.getPixel(c.get(0), c.get(1), z) : Double.NaN;
             }
-            double G = useG ? (g - ms[0]) * SpotSegmenter.gaussianNormalizationFactor(gScale, ms) : Double.NaN;
+            double G = useG ? (g - ms[0]) * SpotSegmenter.gaussianNormalizationFactor(gScale, ms, gauss) : Double.NaN;
             double L = useL ? l / ms[1] : Double.NaN;
             res[i] = SpotSegmenter.quality(G, L, f);
         }
