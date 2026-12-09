@@ -368,7 +368,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         actionPoolList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         // disable components when run action
         relatedToXPSet = new ArrayList<Component>() {{add(saveConfigMenuItem);add(copyExternalFilesMenuItem);add(exportSelectedFieldsMenuItem);add(exportXPConfigMenuItem);add(importPositionsToCurrentExperimentMenuItem);add(importConfigurationForSelectedStructuresMenuItem);add(importConfigurationForSelectedPositionsMenuItem);add(importImagesMenuItem);add(importImagesFromOmeroMenuItem);add(runSelectedActionsMenuItem);add(extractMeasurementMenuItem);add(extractMeasurementOnSelectionsMenuItem);add(openTrackMateMenuItem);add(exportCTCMenuItem);add(exportSelCTCMenuItem);add(importCTCMenuItem);add(importCTCRelinkMenuItem);}};
-        relatedToReadOnly = new ArrayList<Component>() {{add(saveConfigMenuItem);add(copyExternalFilesMenuItem); add(manualSegmentButton);add(splitObjectsButton);add(mergeObjectsButton);add(deleteObjectsButton);add(pruneTrackButton);add(linkObjectsButton);add(unlinkObjectsButton);add(resetLinksButton);add(importImagesMenuItem);add(importImagesFromOmeroMenuItem);add(runSelectedActionsMenuItem);add(importMenu);add(importPositionsToCurrentExperimentMenuItem);add(importConfigurationForSelectedPositionsMenuItem);add(importConfigurationForSelectedStructuresMenuItem);}};
+        relatedToReadOnly = new ArrayList<Component>() {{add(saveConfigMenuItem);add(copyExternalFilesMenuItem); add(manualSegmentButton);add(splitObjectsButton);add(mergeObjectsButton);add(deleteObjectsButton);add(pruneTrackButton);add(linkObjectsButton);add(unlinkObjectsButton);add(resetLinksButton);add(importImagesMenuItem);add(importImagesFromOmeroMenuItem);add(runSelectedActionsMenuItem);add(importCTCMenuItem);add(importCTCRelinkMenuItem);add(importPositionsToCurrentExperimentMenuItem);add(importConfigurationForSelectedPositionsMenuItem);add(importConfigurationForSelectedStructuresMenuItem);}}; // the Import/Export menu stays enabled (configuration library, exports...): only its items that modify the dataset are disabled
         // persistent properties
         setLogFile(PropertyUtils.get(PropertyUtils.LOG_FILE));
 
@@ -6090,6 +6090,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
      * @return the local copy to send, or null
      */
     private LocalCopies.LocalCopy promptSendUnsentChanges(LocalCopies.LocalCopy copy) {
+        if (isOpenReadOnly(copy)) return null; // the local copy is in use elsewhere (e.g. another BACMMAN instance): it is synchronized from there
         boolean unsent;
         try {
             unsent = LocalCopies.hasUnsentChanges(copy);
@@ -6198,6 +6199,13 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         return JOptionPane.showConfirmDialog(this, panel, name+": conflicts", JOptionPane.OK_CANCEL_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.OK_OPTION;
     }
 
+    /**
+     * @return true if {@param copy} is an exclusive local copy opened in read-only mode in this GUI: it is in use elsewhere (e.g. by another BACMMAN instance), synchronizations are made from there
+     */
+    private boolean isOpenReadOnly(LocalCopies.LocalCopy copy) {
+        return copy != null && !copy.isShared() && db != null && db.isConfigurationReadOnly() && openLocalCopy != null && openLocalCopy.local.equals(copy.local);
+    }
+
     private void addLocalCopyMenuItems(JPopupMenu menu, DatasetTree.DatasetTreeNode n) {
         if (n==null) return;
         LocalCopies.LocalCopy copy = n.getLocalCopyWithoutOriginal();
@@ -6207,8 +6215,10 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
         menu.addSeparator();
         if (copy!=null) {
             LocalCopies.LocalCopy c = copy;
-            boolean available = c.isOriginalAvailable();
-            String notAvailable = available ? "" : "<br/><b>Not available: the original cannot be accessed</b> ("+c.original+")";
+            boolean readOnly = isOpenReadOnly(c);
+            boolean available = c.isOriginalAvailable() && !readOnly;
+            String notAvailable = readOnly ? "<br/><b>Not available: the local copy is open in read-only mode</b> (it is in use elsewhere, e.g. by another BACMMAN instance): synchronize it from there"
+                    : (available ? "" : "<br/><b>Not available: the original cannot be accessed</b> ("+c.original+")");
             addMenuItem(menu, "Send to Original...", "Lists the changes of the local copy (all selected), and copies the selected ones to the original. "+(c.isShared() ? "The local copy is kept." : "The dataset remains in use by the local copy.")+"<br/>Files of the original that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are kept in the local copy and listed again the next time"+notAvailable, available,
                     () -> runSelectiveSync("Send to original", n, c, false));
             addMenuItem(menu, "Update from Original...", "Lists the changes of the original (e.g. files modified with Open Original; all selected), and copies the selected ones to the local copy.<br/>Files of the local copy that were modified since the last synchronization (conflicts) are highlighted. Unselected changes are listed again the next time"+notAvailable, available,
@@ -6217,7 +6227,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 if (Utils.promptBoolean("Send the changes of "+c.getName()+" to the original and delete the local copy?", this))
                     runLocalCopyTask("Return to original", n, force -> LocalCopies.returnToOriginal(c, force, this, Core::isStopRequested));
             });
-            addMenuItem(menu, "Discard Local Copy", "Deletes the local copy <b>without sending its changes</b> to the original"+(c.isShared() ? "" : ", and releases the original"), true, () -> {
+            addMenuItem(menu, "Discard Local Copy", "Deletes the local copy <b>without sending its changes</b> to the original"+(c.isShared() ? "" : ", and releases the original")+(readOnly ? notAvailable : ""), !readOnly, () -> {
                 boolean unsent = LocalCopies.hasUnsentChanges(c);
                 if (Utils.promptBoolean("Delete the local copy of "+c.getName()+(unsent ? " ? Changes that were not sent to the original will be LOST" : " ?"), this))
                     runLocalCopyTask("Discard local copy", n, force -> LocalCopies.discard(c));

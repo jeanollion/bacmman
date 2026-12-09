@@ -2177,8 +2177,9 @@ public class ConfigurationLibrary {
         boolean gistSelected = remote && remoteSelector != null && remoteSelector.getSelectedGist() != null;
         boolean oneSelectedA = repoMode && localSelector != null && localSelector.getTree().getSelectionCount() == 1;
         boolean gistSelectedA = repoMode && local && localSelector != null && localSelector.getSelectedGist() != null;
-        copyToLocal.setEnabled(local && remote);
-        copyToRemote.setEnabled(local && remote);
+        boolean readOnly = !repoMode && db != null && db.isConfigurationReadOnly(); // dataset open in read-only mode: its configuration (and in local copy vs original mode, the original) cannot be modified
+        copyToLocal.setEnabled(local && remote && !readOnly);
+        copyToRemote.setEnabled(local && remote && !(readOnly && originalMode));
         copyNewToA.setEnabled(repoMode && gistSelected && loggedInA);
         copyNewToB.setEnabled(gistSelectedA && loggedIn);
         saveToRemote.setEnabled(!repoMode && local && loggedIn);
@@ -2191,7 +2192,7 @@ public class ConfigurationLibrary {
         deleteA.setEnabled(oneSelectedA && loggedInA);
         setThumbnailA.setEnabled(gistSelectedA && loggedInA);
         if (originalMode) {
-            saveRemoteChanges.setEnabled(originalXP != null && sideB.modified);
+            saveRemoteChanges.setEnabled(originalXP != null && sideB.modified && !readOnly);
             reloadOriginal.setEnabled(localCopy != null);
         }
     }
