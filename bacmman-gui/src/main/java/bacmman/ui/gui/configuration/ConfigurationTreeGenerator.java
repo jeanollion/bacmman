@@ -125,6 +125,16 @@ public class ConfigurationTreeGenerator {
         return res;
     }
 
+    java.util.function.Function<ConfigurationTreeGenerator, bacmman.configuration.experiment.ConfigurationMapping.MappingMemory> mappingMemory;
+
+    /**
+     * @param mappingMemory for a drop from another tree (argument: generator of the source tree): last choices of the user for the mapping of object classes / channels, null: none
+     */
+    public ConfigurationTreeGenerator setMappingMemory(java.util.function.Function<ConfigurationTreeGenerator, bacmman.configuration.experiment.ConfigurationMapping.MappingMemory> mappingMemory) {
+        this.mappingMemory = mappingMemory;
+        return this;
+    }
+
     final TreeTransferHandler.CrossTreeDrop crossTreeDrop = new TreeTransferHandler.CrossTreeDrop() {
         @Override
         public boolean canImport(JTree sourceTree, TreePath[] sourcePaths, JTree destTree, TreePath dest, int childIndex) {
@@ -138,7 +148,11 @@ public class ConfigurationTreeGenerator {
             if (!canImport(sourceTree, sourcePaths, destTree, dest, childIndex)) return false;
             ConfigurationTreeGenerator source = (ConfigurationTreeGenerator) sourceTree.getClientProperty(GENERATOR_PROPERTY);
             ConfigurationDrop.Plan plan = ConfigurationDrop.plan(sourceParameters(sourcePaths), (Parameter) dest.getLastPathComponent(), childIndex);
-            List<Parameter> res = ConfigurationDrop.perform(plan, treeModel, source.getRepository(), repository);
+            List<Parameter> res = ConfigurationDrop.perform(plan, treeModel, source.getRepository(), repository, tree, mappingMemory == null ? null : mappingMemory.apply(source));
+            if (res == null) {
+                Core.userLog("Drop cancelled");
+                return false;
+            }
             if (res.isEmpty()) {
                 Core.userLog("Drop failed: the configuration could not be copied");
                 return false;

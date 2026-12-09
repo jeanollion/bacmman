@@ -1,9 +1,11 @@
 package bacmman.ui.gui.configuration;
 
 import bacmman.configuration.experiment.ConfigIDAware;
+import bacmman.configuration.experiment.ConfigurationMapping;
 import bacmman.configuration.parameters.*;
 import bacmman.github.gist.GistConfiguration;
 import bacmman.github.gist.GistRepository;
+import bacmman.ui.gui.MappingPanel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -145,10 +147,19 @@ public class ConfigurationDrop {
 
     /**
      * Performs the drop
-     * @return the inserted or modified parameters, empty list if the drop failed
+     * Object classes and channels selected by the copied parameters: the user chooses their mapping in the destination configuration (see {@link MappingPanel#forCopy(java.awt.Component, Collection, bacmman.configuration.experiment.Experiment, String)})
+     * @param ui parent of the dialogs
+     * @param mappingMemory last choices of the user for the mapping, null: none
+     * @return the inserted or modified parameters, empty list if the drop failed, null if the user cancelled it
      */
-    public static List<Parameter> perform(Plan plan, ConfigurationTreeModel model, GistRepository sourceRepository, GistRepository targetRepository) {
+    public static List<Parameter> perform(Plan plan, ConfigurationTreeModel model, GistRepository sourceRepository, GistRepository targetRepository, java.awt.Component ui, ConfigurationMapping.MappingMemory mappingMemory) {
         List<Parameter> res = new ArrayList<>();
+        ConfigurationMapping.CopyMapping mapping = ConfigurationMapping.CopyMapping.none();
+        if (plan.sources.stream().noneMatch(p -> p instanceof bacmman.configuration.experiment.Experiment)) { // object classes and channels selected by the copied parameters are converted
+            mapping = MappingPanel.forCopy(ui, plan.sources, ParameterUtils.getExperiment(plan.target), plan.sources.size() == 1 ? ConfigurationMapping.describe(plan.sources.get(0)) : plan.sources.size() + " items", mappingMemory);
+            if (mapping == null) return null;
+        }
+        ConfigurationMapping.CopyMapping copyMapping = mapping;
         if (plan.operation == OPERATION.INSERT) {
             ListParameter list = (ListParameter) plan.target;
             int idx = Math.min(plan.index, list.getChildCount());
@@ -164,6 +175,11 @@ public class ConfigurationDrop {
                     continue;
                 }
                 model.insertNodeInto(item, list, idx++);
+                try {
+                    copyMapping.apply(Collections.singletonList(s), Collections.singletonList(item));
+                } catch (RuntimeException e) {
+                    logger.error("Could not convert object classes / channels of {}", item, e);
+                }
                 res.add(item);
             }
             model.nodeStructureChanged(list);
@@ -182,6 +198,7 @@ public class ConfigurationDrop {
             }
             try {
                 target.setContentFrom(plan.sources.get(0));
+                copyMapping.apply(Collections.singletonList(plan.sources.get(0)), Collections.singletonList(target));
                 ConfigIDAware.removeLinks(target, false); // plain copy: the blocks it contains are not linked
                 convertLinks(target, sourceRepository, targetRepository);
                 if (target instanceof ConfigIDAware) {
