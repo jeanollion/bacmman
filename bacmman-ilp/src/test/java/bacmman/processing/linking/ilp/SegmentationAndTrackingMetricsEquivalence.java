@@ -55,14 +55,14 @@ public class SegmentationAndTrackingMetricsEquivalence {
                         orig.objectClass.setSelectedClassIdx(pred);
                         orig.prefix.setValue("orig_");
                         orig.mitosisFrameTolerance.setValue(0);
-                        SegmentationAndTrackingMetrics mod = new SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
+                        SegmentationAndTrackingMetrics mod = new SegmentationAndTrackingMetrics().setDivisionFrameTolerance(0);
                         Parameter[] p = mod.getParameters();
                         ((ObjectClassParameter) p[0]).setSelectedClassIdx(gt);
                         ((ObjectClassParameter) p[1]).setSelectedClassIdx(pred);
                         ((TextParameter) p[6]).setValue("new_");
                         orig.performMeasurement(parentTrack);
                         mod.performMeasurement(parentTrack);
-                        Map<String, Double> c = new SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0).compute(
+                        Map<String, Double> c = new SegmentationAndTrackingMetrics().setDivisionFrameTolerance(0).compute(
                                 SegmentedObjectUtils.splitByFrame(SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), gt)),
                                 SegmentedObjectUtils.splitByFrame(SegmentedObjectUtils.getAllChildrenAsStream(parentTrack.stream(), pred)),
                                 pred, parentTrack.get(0).getFrame());
@@ -145,7 +145,7 @@ public class SegmentationAndTrackingMetricsEquivalence {
                     orig.objectClass.setSelectedClassIdx(oc);
                     orig.prefix.setValue("orig_");
                     orig.mitosisFrameTolerance.setValue(0);
-                    SegmentationAndTrackingMetrics mod = new SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
+                    SegmentationAndTrackingMetrics mod = new SegmentationAndTrackingMetrics().setDivisionFrameTolerance(0);
                     Parameter[] p = mod.getParameters();
                     ((ObjectClassParameter) p[0]).setSelectedClassIdx(copyClass);
                     ((ObjectClassParameter) p[1]).setSelectedClassIdx(oc);
@@ -153,7 +153,7 @@ public class SegmentationAndTrackingMetricsEquivalence {
                     orig.performMeasurement(t.parentTrack);
                     mod.performMeasurement(t.parentTrack);
                     Map<Integer, List<SegmentedObject>> predicted = SegmentedObjectUtils.splitByFrame(SegmentedObjectUtils.getAllChildrenAsStream(t.parentTrack.stream(), oc));
-                    Map<String, Double> c = new SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0).compute(gt, predicted, oc, t.parentTrack.get(0).getFrame());
+                    Map<String, Double> c = new SegmentationAndTrackingMetrics().setDivisionFrameTolerance(0).compute(gt, predicted, oc, t.parentTrack.get(0).getFrame());
                     Map<String, Double> o = new TreeMap<>(), n = new TreeMap<>();
                     for (String k : KEYS) for (SegmentedObject parent : t.parentTrack) {
                         o.merge(k, value(parent, "orig_" + k), Double::sum);

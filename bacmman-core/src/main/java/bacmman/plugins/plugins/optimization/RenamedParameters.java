@@ -26,4 +26,16 @@ class RenamedParameters {
             if (p != null && !names.contains(p.getName())) p.initFromJSONEntry(e.get(name));
         }
     }
+
+    /**
+     * @return saved value of the parameter named {@param name}, null if absent (or saved by position)
+     */
+    static Object get(JSONArray json, String name) {
+        if (json == null || !JSONUtils.isJSONArrayMap(json)) return null;
+        for (Object o : json) {
+            JSONObject e = (JSONObject) o;
+            if (e.containsKey(name)) return e.get(name);
+        }
+        return null;
+    }
 }

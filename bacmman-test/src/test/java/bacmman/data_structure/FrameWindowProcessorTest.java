@@ -116,17 +116,62 @@ public class FrameWindowProcessorTest {
             if (c.getFrame() < 6) assertNotNull(c.getNext());
         }
 
-        // protected objects: their frames are not modified
+        // curated objects: their frames are processed, curated objects are kept
         Set<SegmentedObject> curated = cells.stream().filter(c -> c.getFrame() == 5).collect(Collectors.toSet());
         proc.setProtectedObjects(curated::contains);
-        assertTrue(proc.isProtected(5));
-        assertFalse(proc.isProtected(4));
-        FrameWindowProcessor.Window w = proc.compute(4, 6, pipeline);
+        assertFalse(proc.isProtected(5));
+        proc.compute(4, 6, pipeline).apply();
+        assertTrue("curated objects kept", cells(roots).containsAll(curated));
+        assertEquals(2 * FRAMES, cells(roots).size());
+        db.clearCache(true, true, true);
+    }
+
+    /** curated region: 3x3 corner of the left square of frame 5 */
+    static Region curatedRegion() {
+        Set<Voxel> vox = new HashSet<>();
+        for (int y = 5; y < 8; ++y) for (int x = 2; x < 5; ++x) vox.add(new Voxel(x, y, 0));
+        return new Region(vox, 1, true, 1, 1);
+    }
+
+    @Test
+    public void curatedObjectsAreKept() throws Exception {
+        MasterDAO<?, ?> db = dataset(new SegmentThenTrack(new SimpleThresholder(50), new ObjectOrderTracker()), 5); // third square in frame 5
+        List<SegmentedObject> roots = db.getDao(POS).getRoots();
+        ProcessingPipeline pp = db.getExperiment().getStructure(0).getProcessingPipelineParameter().instantiatePlugin();
+        new FrameWindowProcessor(db, 0, roots).compute(0, FRAMES - 1, pp).apply();
+        // curation in frame 5: left square edited (smaller), third square
+        List<SegmentedObject> f5 = cells(roots).stream().filter(c -> c.getFrame() == 5).sorted(Comparator.comparingInt(c -> c.getBounds().yMin() * 100 + c.getBounds().xMin())).collect(Collectors.toList());
+        assertEquals(3, f5.size());
+        SegmentedObject left = f5.get(0), third = f5.get(2);
+        left.setRegion(curatedRegion());
+        db.getDao(POS).store(Arrays.asList(left));
+        Set<SegmentedObject> curated = new HashSet<>(Arrays.asList(left, third));
+        // 1) same segmentation: segmented objects paired with curated objects are replaced by them
+        FrameWindowProcessor proc = new FrameWindowProcessor(db, 0, roots).setProtectedObjects(curated::contains);
+        proc.compute(3, 7, pp).apply();
+        List<SegmentedObject> cells = cells(roots);
+        assertTrue("curated objects kept", cells.containsAll(curated));
+        assertEquals("curated region unchanged", 9, left.getRegion().size(), 0);
+        assertEquals("no duplicate of curated objects", 3, cells.stream().filter(c -> c.getFrame() == 5).count());
+        assertEquals(2 * FRAMES + 1, cells.size());
+        assertNotNull("other objects linked to the curated object", left.getPrevious());
+        assertEquals(left, left.getPrevious().getNext());
+        assertNotNull(left.getNext());
+        assertEquals(left, left.getNext().getPrevious());
+        // 2) nothing segmented: curated objects are added
+        SegmentThenTrack none = new SegmentThenTrack(new SimpleThresholder(150), new ObjectOrderTracker());
+        proc.compute(3, 7, none).apply();
+        cells = cells(roots);
+        assertEquals("only curated objects in frames 3-7", 2 * (FRAMES - 5) + 2, cells.size());
+        assertTrue(cells.containsAll(curated));
+        assertEquals(9, left.getRegion().size(), 0);
+        // 3) curated objects changed during the computation: not applied
+        FrameWindowProcessor.Window w = proc.compute(3, 7, pp);
+        curated.remove(third);
         try {
             w.apply();
-            fail("frame 5 is curated");
-        } catch (IllegalStateException e) { }
-        assertTrue("curated objects kept", cells(roots).containsAll(curated));
+            fail("curated objects changed");
+        } catch (ConcurrentModificationException e) { }
         db.clearCache(true, true, true);
     }
 

@@ -63,7 +63,7 @@ public class SpotDetectionObjective implements SegmentationObjective, Hint, bacm
 
     @Override
     public ObjectiveScore evaluate(List<CuratedSample> samples) {
-        ObjectMatcher m = matcher.getMatcher();
+        ObjectMatcher m = matcher.getMatcher(samples);
         List<Double> tp = new ArrayList<>(), fp = new ArrayList<>();
         int curated = 0;
         for (CuratedSample s : samples) {

@@ -12,7 +12,7 @@ import java.util.function.Function;
  * Matches ground-truth objects with result objects of the same frame.
  * Each ground-truth object is matched to at most one result object. Depending on the mode, a result object can be matched to several ground-truth objects (under-segmentation).
  * <ul>
- *     <li>{@link MODE#OVERLAP}: a ground-truth object g is matched to the result object p with the largest overlap, if |g∩p| ≥ minOverlapProportion·|g| (and ≥ minAbsoluteOverlap). With proportion &gt; 0.5 (Cell Tracking Challenge rule), g can match at most one p. A result object can match several ground-truth objects</li>
+ *     <li>{@link MODE#OVERLAP}: a pair (g, p) is accepted if |g∩p| ≥ minOverlapProportion·|reference| ({@link OVERLAP_REFERENCE}: g, or the smaller of g and p), combined with an optional absolute criterion |g∩p| ≥ minAbsoluteOverlap ({@link ABSOLUTE_CRITERION}: required or sufficient). {@link #match}: g is matched to the result object p with the largest overlap if the pair is accepted (with proportion &gt; 0.5 of g: Cell Tracking Challenge rule). {@link #matchAll}: all accepted pairs (over- and under-segmentation)</li>
  *     <li>{@link MODE#BORDER_TO_BORDER}: distance between the closest contour points (0 if objects overlap). One-to-one assignment, closest pairs first, up to maxDistance</li>
  *     <li>{@link MODE#CENTER_TO_CENTER}: distance between centers. One-to-one assignment, closest pairs first, up to maxDistance</li>
  * </ul>
@@ -20,8 +20,16 @@ import java.util.function.Function;
  */
 public class ObjectMatcher {
     public enum MODE {OVERLAP, BORDER_TO_BORDER, CENTER_TO_CENTER}
+    /** overlap mode: the overlap proportion is relative to the ground-truth (curated) object, or to the smaller object of the pair (either object mostly inside the other) */
+    public enum OVERLAP_REFERENCE {CURATED_OBJECT, SMALLER_OBJECT}
+    /** overlap mode: absolute overlap criterion: none, required in addition to the proportion (AND), or sufficient on its own (OR) */
+    public enum ABSOLUTE_CRITERION {NONE, REQUIRED, SUFFICIENT}
     final MODE mode;
     double minOverlapProportion = 0.5, minAbsoluteOverlap = 0;
+    OVERLAP_REFERENCE reference = OVERLAP_REFERENCE.CURATED_OBJECT;
+    ABSOLUTE_CRITERION absolute = ABSOLUTE_CRITERION.REQUIRED;
+    /** if set: the minimal absolute overlap is this proportion of the median size of the ground-truth objects (see {@link #resolve}) */
+    double minAbsoluteOverlapMedianProportion = Double.NaN;
     double minResultOverlapProportion = Double.NaN; // optional (overlap mode): also matched if |g∩p| ≥ minResultOverlapProportion·|p|
     double maxDistance = Double.NaN;
     boolean calibrated = false;
@@ -65,9 +73,107 @@ public class ObjectMatcher {
      */
     public ObjectMatcher withMinResultOverlapProportion(double proportion) {
         if (!MODE.OVERLAP.equals(mode)) throw new IllegalArgumentException("Only for overlap mode");
-        ObjectMatcher m = overlap(minOverlapProportion, minAbsoluteOverlap);
+        ObjectMatcher m = copy();
         m.minResultOverlapProportion = proportion;
         return m;
+    }
+
+    /**
+     * Overlap mode: general rule
+     * @param minOverlapProportion minimal overlap, as a proportion of the size of {@param reference}
+     * @param reference object whose size is the reference of the proportion
+     * @param absolute how the absolute criterion combines with the proportion
+     * @param minAbsoluteOverlap minimal overlap in pixels (voxels), used if {@param minAbsoluteOverlapMedianProportion} is NaN
+     * @param minAbsoluteOverlapMedianProportion if not NaN: minimal absolute overlap as a proportion of the median size of the ground-truth objects
+     */
+    public static ObjectMatcher overlap(double minOverlapProportion, OVERLAP_REFERENCE reference, ABSOLUTE_CRITERION absolute, double minAbsoluteOverlap, double minAbsoluteOverlapMedianProportion) {
+        ObjectMatcher m = overlap(minOverlapProportion, minAbsoluteOverlap);
+        m.reference = reference;
+        m.absolute = absolute;
+        m.minAbsoluteOverlapMedianProportion = minAbsoluteOverlapMedianProportion;
+        return m;
+    }
+
+    ObjectMatcher copy() {
+        ObjectMatcher m = new ObjectMatcher(mode);
+        m.minOverlapProportion = minOverlapProportion;
+        m.minAbsoluteOverlap = minAbsoluteOverlap;
+        m.reference = reference;
+        m.absolute = absolute;
+        m.minAbsoluteOverlapMedianProportion = minAbsoluteOverlapMedianProportion;
+        m.minResultOverlapProportion = minResultOverlapProportion;
+        m.maxDistance = maxDistance;
+        m.calibrated = calibrated;
+        return m;
+    }
+
+    /**
+     * @return whether the absolute overlap criterion depends on the size of the ground-truth objects (see {@link #resolve})
+     */
+    public boolean dependsOnGroundTruthSize() {
+        return MODE.OVERLAP.equals(mode) && !ABSOLUTE_CRITERION.NONE.equals(absolute) && !Double.isNaN(minAbsoluteOverlapMedianProportion);
+    }
+
+    /**
+     * @param groundTruth all ground-truth objects of the evaluation
+     * @return a matcher whose minimal absolute overlap is computed from the median size of {@param groundTruth} (this matcher if it does not depend on it). Otherwise the median is computed on the ground-truth objects given to each call of {@link #match} / {@link #matchAll}
+     */
+    public ObjectMatcher resolve(Collection<Region> groundTruth) {
+        if (!dependsOnGroundTruthSize()) return this;
+        ObjectMatcher m = copy();
+        m.minAbsoluteOverlap = minAbsoluteOverlapMedianProportion * medianSize(groundTruth);
+        m.minAbsoluteOverlapMedianProportion = Double.NaN;
+        return m;
+    }
+
+    static double medianSize(Collection<Region> regions) {
+        double[] sizes = regions.stream().mapToDouble(Region::size).sorted().toArray();
+        if (sizes.length == 0) return 0;
+        int n = sizes.length;
+        return n % 2 == 1 ? sizes[n / 2] : (sizes[n / 2 - 1] + sizes[n / 2]) / 2;
+    }
+
+    /**
+     * Overlap mode: whether a ground-truth object of size {@param gSize} and a result object of size {@param pSize} that overlap by {@param overlap} match
+     */
+    public boolean accepts(double overlap, double gSize, double pSize, double minAbsoluteOverlap) {
+        if (overlap <= 0) return false;
+        double ref = OVERLAP_REFERENCE.SMALLER_OBJECT.equals(reference) ? Math.min(gSize, pSize) : gSize;
+        boolean prop = overlap >= minOverlapProportion * ref || (!Double.isNaN(minResultOverlapProportion) && overlap >= minResultOverlapProportion * pSize);
+        boolean abs = overlap >= minAbsoluteOverlap;
+        switch (absolute) {
+            case NONE:
+            default:
+                return prop;
+            case REQUIRED:
+                return prop && abs;
+            case SUFFICIENT:
+                return prop || abs;
+        }
+    }
+
+    double minAbsoluteOverlap(Collection<Region> groundTruth) {
+        return Double.isNaN(minAbsoluteOverlapMedianProportion) ? minAbsoluteOverlap : minAbsoluteOverlapMedianProportion * medianSize(groundTruth);
+    }
+
+    /**
+     * All matching pairs: in overlap mode, every pair of overlapping objects accepted by the overlap rule (a ground-truth object can match several result objects: over-segmentation, and conversely: under-segmentation); in distance modes, the one-to-one matching of {@link #match}
+     */
+    public <G, P> List<Match<G, P>> matchAll(Collection<G> groundTruth, Collection<P> result, Function<G, Region> gRegion, Function<P, Region> pRegion) {
+        if (groundTruth == null || groundTruth.isEmpty() || result == null || result.isEmpty()) return Collections.emptyList();
+        if (!MODE.OVERLAP.equals(mode)) return match(groundTruth, result, gRegion, pRegion);
+        double minAbs = minAbsoluteOverlap(groundTruth.stream().map(gRegion).collect(java.util.stream.Collectors.toList()));
+        List<Match<G, P>> res = new ArrayList<>();
+        for (G g : groundTruth) {
+            Region rg = gRegion.apply(g);
+            for (P p : result) {
+                Region rp = pRegion.apply(p);
+                if (!BoundingBox.intersect(rg.getBounds(), rp.getBounds(), 0)) continue;
+                double o = rg.getOverlapArea(rp);
+                if (accepts(o, rg.size(), rp.size(), minAbs)) res.add(new Match<>(g, p, o, Double.NaN));
+            }
+        }
+        return res;
     }
 
     public MODE getMode() {
@@ -95,9 +201,9 @@ public class ObjectMatcher {
 
     protected <G, P> List<Match<G, P>> matchOverlap(Collection<G> groundTruth, Collection<P> result, Function<G, Region> gRegion, Function<P, Region> pRegion) {
         List<Match<G, P>> res = new ArrayList<>();
+        double minAbs = minAbsoluteOverlap(groundTruth.stream().map(gRegion).collect(java.util.stream.Collectors.toList()));
         for (G g : groundTruth) {
             Region rg = gRegion.apply(g);
-            double minOverlap = Math.max(minAbsoluteOverlap, minOverlapProportion * rg.size());
             P best = null;
             double bestOverlap = 0;
             for (P p : result) {
@@ -110,7 +216,7 @@ public class ObjectMatcher {
                 }
             }
             if (best == null || bestOverlap <= 0) continue;
-            if (bestOverlap >= minOverlap || (!Double.isNaN(minResultOverlapProportion) && bestOverlap >= Math.max(minAbsoluteOverlap, minResultOverlapProportion * pRegion.apply(best).size()))) res.add(new Match<>(g, best, bestOverlap, Double.NaN));
+            if (accepts(bestOverlap, rg.size(), pRegion.apply(best).size(), minAbs)) res.add(new Match<>(g, best, bestOverlap, Double.NaN));
         }
         return res;
     }

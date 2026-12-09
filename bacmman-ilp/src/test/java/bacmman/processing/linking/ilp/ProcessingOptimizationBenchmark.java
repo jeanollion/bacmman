@@ -10,7 +10,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.TrackingObjective;
 import bacmman.plugins.plugins.linkers.ILPLinker;
-import bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective;
+import bacmman.plugins.plugins.optimization.SegmentationAndLinkErrorCountObjective;
 import bacmman.processing.optimization.CuratedTracks;
 import bacmman.processing.optimization.ParameterSpec;
 import bacmman.processing.optimization.ProcessingOptimizer;
@@ -302,7 +302,7 @@ public class ProcessingOptimizationBenchmark {
                     }
                     bacmman.plugins.plugins.optimization.AOGMObjective aogmObj = (bacmman.plugins.plugins.optimization.AOGMObjective) optL.getTrackingObjective();
                     if ("STM".equals(System.getProperty("ilp.objective"))) { // objective: unweighted number of errors of SegmentationAndTrackingMetrics (AOGM metrics kept for information)
-                        SegmentationAndTrackingMetricsObjective stmObj = new SegmentationAndTrackingMetricsObjective();
+                        SegmentationAndLinkErrorCountObjective stmObj = new SegmentationAndLinkErrorCountObjective();
                         optL.setTrackingObjective(new TrackingObjective() {
                             public ObjectiveScore evaluate(List<bacmman.processing.optimization.CuratedSample> samples) {
                                 ObjectiveScore stm = stmObj.evaluate(samples), a = aogmObj.evaluate(samples);
@@ -595,7 +595,7 @@ public class ProcessingOptimizationBenchmark {
     }
 
     /**
-     * Evaluates the pipeline on {@param tracks} with the tracking objective of the optimizer (AOGM), plus the metrics of {@link SegmentationAndTrackingMetricsObjective} (prefix STM_)
+     * Evaluates the pipeline on {@param tracks} with the tracking objective of the optimizer (AOGM), plus the metrics of {@link SegmentationAndLinkErrorCountObjective} (prefix STM_)
      */
     static ObjectiveScore evaluateWithMetrics(PluginParameter<ProcessingPipeline> pp, int oc, List<CuratedTracks.Track> tracks) {
         return evaluateWithMetrics(pp, oc, tracks, null);
@@ -1114,7 +1114,7 @@ public class ProcessingOptimizationBenchmark {
     static ObjectiveScore evaluateWithMetrics(PluginParameter<ProcessingPipeline> pp, int oc, List<CuratedTracks.Track> tracks, java.util.function.BiConsumer<List<bacmman.processing.optimization.CuratedSample>, bacmman.processing.tracking_evaluation.ObjectMatcher> inspect) {
         ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, tracks).setReferenceCandidates(referenceCandidates).setCandidateTransform(candidateTransform);
         TrackingObjective main = opt.getTrackingObjective();
-        SegmentationAndTrackingMetricsObjective stm = new SegmentationAndTrackingMetricsObjective();
+        SegmentationAndLinkErrorCountObjective stm = new SegmentationAndLinkErrorCountObjective();
         opt.setTrackingObjective(new TrackingObjective() {
             public ObjectiveScore evaluate(List<bacmman.processing.optimization.CuratedSample> samples) {
                 ObjectiveScore res = main.evaluate(samples);

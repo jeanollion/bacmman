@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class CellSegmentationProblem implements SegmentationProblem, Hint {
-    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SegmentationAccuracyObjective(), false).setHint("How the segmentation is scored (pre-configured for cells). It can be adjusted, e.g. the importance of cut cells versus merged cells");
+    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SegmentationAccuracyObjective(), false).setHint("How the segmentation is scored. Pre-configured for cells: Segmentation Accuracy Objective (weighted errors and contour precision), cells paired by overlap. Alternative: Segmentation Error Count Objective (all errors counted the same, contours ignored)");
 
     @Override
     public SegmentationObjective getObjective() {

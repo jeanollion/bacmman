@@ -23,7 +23,7 @@ import java.util.function.Supplier;
  * Background segmentation and / or tracking of the frames that follow a start frame of a parent track, by frame windows ({@link FrameWindowProcessor}), until the end of the parent track or until stopped.
  * <ul>
  *     <li>Each window is computed in memory with the current configuration, then written on the event dispatch thread (where manual edits run), unless objects of the frames it uses were edited during the computation: it is then computed again without the edited frames.</li>
- *     <li>Frames that contain curated objects, and frames edited by the user since the start, are not modified.</li>
+ *     <li>Curated objects are kept unchanged: in their frames, segmented objects paired with them (matching of the objective) are replaced by them, and the other objects are linked to them ({@link FrameWindowProcessor}). Frames edited by the user since the start, and curated parents, are not modified.</li>
  *     <li>Track post-filters are applied with a lag of one window (when the next window is written, so that tracks continue), to the last window when the end of the parent track is reached or processing is stopped, and to all processed frames at the end when a filter requires the whole parent track.</li>
  *     <li>Pre-filtered images are cached on disk ({@link PreFilterCache}, deleted when stopped) and reused across windows and configurations with the same pre-filters.</li>
  *     <li>{@link #configurationChanged()} (e.g. a new best configuration): the current window is discarded and processing restarts after the frame where the user edited objects last (or the start frame if no edit occurred).</li>
@@ -201,6 +201,8 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
                     w.apply();
                     written[0] = true;
                     if (advance) nextIdx = w.toIdx + 1;
+                } catch (java.util.ConcurrentModificationException e) {
+                    log.accept("frames " + w.fromFrame() + "-" + w.toFrame() + ": curated objects changed during the computation: computed again");
                 } catch (Exception e) {
                     error[0] = e;
                 } finally {
@@ -267,7 +269,7 @@ public class NextFramesProcessing implements SelectionTracker.StoreListener {
                 if (previous != null && !aborted) postFilter(previous[0], previous[1], previous[1], gen);
                 return;
             }
-            while (from < size && processor.isProtected(from)) ++from; // curated or edited frames are not modified
+            while (from < size && processor.isProtected(from)) ++from; // edited frames and curated parents are not modified
             if (from >= size) {
                 ProcessingPipeline p = pipeline.get();
                 FrameWindowProcessor.POST_FILTER_MODE mode = FrameWindowProcessor.postFilterMode(p);

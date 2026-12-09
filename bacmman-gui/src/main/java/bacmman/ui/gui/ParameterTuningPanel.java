@@ -328,7 +328,8 @@ public class ParameterTuningPanel {
         windowSize.setToolTipText(formatHint("Number of frames processed (and written) at once"));
         contextFrames.setToolTipText(formatHint("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>"));
         nextFrames.setToolTipText(formatHint("Segments and / or tracks, in the background and by windows of frames, the frames that follow the displayed frame of the active hyperstack, or the last selected object of the active kymograph, until the end of the parent track.<ul>"
-                + "<li>frames containing curated objects, and frames edited during the processing, are not modified</li>"
+                + "<li>curated objects are kept unchanged: a segmented object that corresponds to a curated object (<em>Matching</em> of the segmentation objective) is replaced by it, the other objects are linked to the curated objects, and links of curated objects are only added where they have none</li>"
+                + "<li>frames edited during the processing, and curated parents (all their objects curated), are not modified</li>"
                 + "<li>a window is computed again if objects of its frames are edited during its computation</li>"
                 + "<li>track post-filters are applied one window later (tracks continue in the next window)</li>"
                 + "<li>pre-filtered images are computed once (on the whole parent track if a track pre-filter requires it) and cached until stopped</li></ul>"
@@ -2280,7 +2281,7 @@ public class ParameterTuningPanel {
         bacmman.data_structure.FrameWindowProcessor.ACTION action = frameAction.getSelectedIndex() == 1 ? bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT : (frameAction.getSelectedIndex() == 2 ? bacmman.data_structure.FrameWindowProcessor.ACTION.TRACK : bacmman.data_structure.FrameWindowProcessor.ACTION.SEGMENT_AND_TRACK);
         bacmman.data_structure.FrameWindowProcessor proc;
         try {
-            proc = new bacmman.data_structure.FrameWindowProcessor(db, oc, track).setAction(action).setContextFrames((Integer) contextFrames.getValue()).setProtectedObjects(curatedObjects(db));
+            proc = new bacmman.data_structure.FrameWindowProcessor(db, oc, track).setAction(action).setContextFrames((Integer) contextFrames.getValue()).setProtectedObjects(curatedObjects(db)).setCuratedObjectMatcher(objectiveMatcher(chain(), true));
         } catch (RuntimeException e) {
             bacmman.utils.Utils.displayTemporaryMessage("Next frames: " + e.getMessage(), 5000);
             return;
@@ -2312,23 +2313,34 @@ public class ParameterTuningPanel {
      * @return matching between curated and candidate objects: that of the objectives of the optimization settings (tracking, then segmentation), or of the default objectives of the pipeline
      */
     static bacmman.processing.tracking_evaluation.ObjectMatcher reviewMatcher(ProcessingChain pc) {
+        bacmman.processing.tracking_evaluation.ObjectMatcher m = objectiveMatcher(pc, false);
+        if (m == null) throw new IllegalArgumentException("No matching between curated and candidate objects: set an objective in the optimization settings");
+        return m;
+    }
+
+    /**
+     * @param segmentationFirst whether the segmentation objective is used first (otherwise the tracking objective)
+     * @return matching between curated and result objects of the objectives of the optimization settings, or of the default objectives of the pipeline; null if none defines one
+     */
+    static bacmman.processing.tracking_evaluation.ObjectMatcher objectiveMatcher(ProcessingChain pc, boolean segmentationFirst) {
         java.util.List<Object> objectives = new ArrayList<>();
         bacmman.plugins.OptimizationProblem tp = pc.getOptimizationSettings().getProblem(pc, OptimizationHint.STAGE.TRACKING), sp = pc.getOptimizationSettings().getProblem(pc, OptimizationHint.STAGE.SEGMENTATION);
         if (tp instanceof bacmman.plugins.TrackingProblem) objectives.add(((bacmman.plugins.TrackingProblem) tp).getObjective());
-        if (sp instanceof bacmman.plugins.SegmentationProblem) objectives.add(((bacmman.plugins.SegmentationProblem) sp).getObjective());
+        if (sp instanceof bacmman.plugins.SegmentationProblem) objectives.add(segmentationFirst ? 0 : objectives.size(), ((bacmman.plugins.SegmentationProblem) sp).getObjective());
         bacmman.plugins.ProcessingPipeline p = pc.instantiatePlugin();
         java.util.List<Object> plugins = new ArrayList<>();
         if (p instanceof bacmman.plugins.ProcessingPipelineWithTracking) plugins.add(((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) p).getTracker());
         plugins.add(p);
         for (Object o : plugins) if (o instanceof bacmman.plugins.OptimizationObjectiveProvider) {
-            objectives.add(((bacmman.plugins.OptimizationObjectiveProvider) o).getTrackingObjective());
-            objectives.add(((bacmman.plugins.OptimizationObjectiveProvider) o).getSegmentationObjective());
+            Object t = ((bacmman.plugins.OptimizationObjectiveProvider) o).getTrackingObjective(), so = ((bacmman.plugins.OptimizationObjectiveProvider) o).getSegmentationObjective();
+            if (segmentationFirst) objectives.addAll(Arrays.asList(so, t));
+            else objectives.addAll(Arrays.asList(t, so));
         }
         for (Object o : objectives) {
-            if (o instanceof bacmman.plugins.plugins.optimization.AOGMObjective) return ((bacmman.plugins.plugins.optimization.AOGMObjective) o).getMatcher();
-            if (o instanceof bacmman.plugins.plugins.optimization.SpotDetectionObjective) return ((bacmman.plugins.plugins.optimization.SpotDetectionObjective) o).getMatcher();
+            bacmman.processing.tracking_evaluation.ObjectMatcher m = o instanceof bacmman.plugins.SegmentationObjective ? ((bacmman.plugins.SegmentationObjective) o).getMatcher() : (o instanceof bacmman.plugins.TrackingObjective ? ((bacmman.plugins.TrackingObjective) o).getMatcher() : null);
+            if (m != null) return m;
         }
-        throw new IllegalArgumentException("No matching between curated and candidate objects: set a spot detection or AOGM objective in the optimization settings");
+        return null;
     }
 
     /**

@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class SpotTrackingProblem implements TrackingProblem, Hint {
-    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false), false).setHint("How the tracking is scored (pre-configured for spots). It can be adjusted, e.g. the importance of missed links versus wrong links");
+    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective().setMatching(bacmman.processing.tracking_evaluation.ObjectMatcher.MODE.CENTER_TO_CENTER, 3, false), false).setHint("How the tracking is scored. Pre-configured for spots: AOGM Objective, spots paired when their centers are within 3 pixels (see its <em>Matching</em>). Alternatives:<ul><li>Link Error Count Objective: only the link errors, all counted the same</li><li>Segmentation And Link Error Count Objective: also counts missed and false spots, when the tracker chooses which spots are kept</li></ul>After changing the objective, set its <em>Matching</em> to CENTER_TO_CENTER (spots)");
 
     @Override
     public TrackingObjective getObjective() {

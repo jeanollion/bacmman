@@ -360,7 +360,7 @@ public class DiSTNet2DLinkingBenchmark {
                     log(v + " " + name + " test: " + ot.evaluateTracking(test));
                     Map<Integer, Double> fn = new TreeMap<>();
                     Map<Integer, Set<String>> lk = new HashMap<>();
-                    bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics stm = new bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics().setMitosisFrameTolerance(0);
+                    bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics stm = new bacmman.plugins.plugins.measurements.SegmentationAndTrackingMetrics().setDivisionFrameTolerance(0);
                     for (CuratedTracks.Track t : test) {
                         bacmman.processing.optimization.CuratedSample cs = t.sample(processedOC);
                         for (int f : cs.groundTruth.keySet()) {
@@ -796,8 +796,8 @@ public class DiSTNet2DLinkingBenchmark {
     }
 
     /** STM objective; with {@param edgeFilter}: objects touching the image edges over {@link #edgeContactThreshold()} of their Feret diameter excluded (ground truth and result) */
-    static bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective stmObjective(boolean edgeFilter) {
-        bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective o = new bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective();
+    static bacmman.plugins.plugins.optimization.SegmentationAndLinkErrorCountObjective stmObjective(boolean edgeFilter) {
+        bacmman.plugins.plugins.optimization.SegmentationAndLinkErrorCountObjective o = new bacmman.plugins.plugins.optimization.SegmentationAndLinkErrorCountObjective();
         List<bacmman.plugins.plugins.post_filters.FeatureFilter> filters = new ArrayList<>();
         if (edgeFilter && edgeContactThreshold() >= 0) {
             bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact ec = new bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact().setNormalization(bacmman.plugins.plugins.measurements.objectFeatures.object_feature.EdgeContact.NORMALIZATION.FERET_DIAMETER);

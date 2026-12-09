@@ -29,6 +29,8 @@ import java.util.stream.Stream;
  * </ol>
  * When the segmentation and tracking steps cannot be separated ({@link ProcessingSteps.MODE#JOINT}), the context frames are also segmented, and their objects are matched to the stored objects by overlap.
  * <p>
+ * Curated objects ({@link #setProtectedObjects}) are kept, unchanged, in the processed frames: segmented objects paired with a curated object ({@link #setCuratedObjectMatcher}) are replaced by it (before tracking, so that the tracker links the other objects to the curated objects), the pixels of curated objects are removed from the other segmented objects (objects that lose more than half of their pixels are removed), and curated objects that no segmented object is paired with are added. The links of curated objects are kept: links are only added to a curated object that has none in that direction. Track post-filters do not remove or modify curated objects. Frames that are protected as a whole ({@link #setProtectedFrames}, or curated parent) are not processed.
+ * <p>
  * Track pre-filters: with a {@link #setPreFilterCache cache}, pre-filtered images are computed once per pre-filter configuration and reused by the following windows; when a track pre-filter requires more than the frames of a window ({@link ProcessingPipeline.PARENT_TRACK_MODE} other than MULTIPLE_INTERVALS), they are computed on the whole parent track, as in a regular run.
  * <p>
  * Track post-filters ({@link #computePostFilters}) are applied separately, on frames whose tracks continue in following frames (e.g. the previous window once the next one is written): they see the frames after the processed frames, and only the processed frames are modified. Filters that require the whole parent track can only be applied once all frames are processed ({@link #postFilterMode}).
@@ -65,6 +67,7 @@ public class FrameWindowProcessor {
     int contextFrames = 1;
     Predicate<SegmentedObject> protectedObject = o -> false;
     IntPredicate protectedFrame = f -> false;
+    bacmman.processing.tracking_evaluation.ObjectMatcher curatedMatcher = bacmman.processing.tracking_evaluation.ObjectMatcher.overlap(0.5, bacmman.processing.tracking_evaluation.ObjectMatcher.OVERLAP_REFERENCE.SMALLER_OBJECT, bacmman.processing.tracking_evaluation.ObjectMatcher.ABSOLUTE_CRITERION.NONE, 0, Double.NaN);
     PreFilterCache preFilterCache;
 
     /**
@@ -103,7 +106,7 @@ public class FrameWindowProcessor {
     }
 
     /**
-     * @param protectedObject objects that must not be modified (e.g. curated objects): frames that contain such objects are not processed (see {@link #isProtected})
+     * @param protectedObject objects that must not be modified (e.g. curated objects): they are kept in the processed frames (see the class description); a protected parent is not processed (see {@link #isProtected})
      */
     public FrameWindowProcessor setProtectedObjects(Predicate<SegmentedObject> protectedObject) {
         this.protectedObject = protectedObject == null ? o -> false : protectedObject;
@@ -115,6 +118,14 @@ public class FrameWindowProcessor {
      */
     public FrameWindowProcessor setProtectedFrames(IntPredicate protectedFrame) {
         this.protectedFrame = protectedFrame == null ? f -> false : protectedFrame;
+        return this;
+    }
+
+    /**
+     * @param matcher pairing of segmented objects with curated objects: a segmented object paired with a curated object is replaced by it (default: overlap of at least half of the smaller object). Typically the matching of the optimization objective
+     */
+    public FrameWindowProcessor setCuratedObjectMatcher(bacmman.processing.tracking_evaluation.ObjectMatcher matcher) {
+        if (matcher != null) this.curatedMatcher = matcher;
         return this;
     }
 
@@ -143,13 +154,68 @@ public class FrameWindowProcessor {
     }
 
     /**
-     * @return whether the parent at {@param idx} is in a protected frame, or contains protected objects (or is protected)
+     * @return whether the parent at {@param idx} is not processed: protected frame, or protected (curated) parent. Curated objects of a parent do not prevent its processing: they are kept
      */
     public boolean isProtected(int idx) {
         SegmentedObject p = parentTrack.get(idx);
-        if (protectedFrame.test(p.getFrame()) || protectedObject.test(p)) return true;
-        Stream<SegmentedObject> children = p.getChildren(objectClassIdx);
-        return children != null && children.anyMatch(protectedObject);
+        return protectedFrame.test(p.getFrame()) || protectedObject.test(p);
+    }
+
+    /**
+     * @return curated (protected) objects of the parent at {@param idx}
+     */
+    public List<SegmentedObject> getCuratedObjects(int idx) {
+        Stream<SegmentedObject> children = parentTrack.get(idx).getChildren(objectClassIdx);
+        return children == null ? new ArrayList<>() : children.filter(protectedObject).collect(Collectors.toList());
+    }
+
+    /**
+     * Replaces, in the duplicated parent {@param dupParent} (segmented), the segmented objects paired with the curated objects {@param curated} (stored objects) by duplicates of the curated objects, removes the pixels of the curated objects from the other segmented objects (objects that lose more than half of their pixels are removed) and adds the curated objects that are not paired. Links of replaced objects are kept.
+     * @param dupMapReal receives duplicated object → curated object
+     */
+    void insertCurated(SegmentedObject dupParent, List<SegmentedObject> curated, Map<SegmentedObject, SegmentedObject> dupMapReal) {
+        if (curated.isEmpty()) return;
+        Stream<SegmentedObject> sc = dupParent.getChildren(objectClassIdx);
+        List<SegmentedObject> seg = sc == null ? new ArrayList<>() : sc.collect(Collectors.toList());
+        List<bacmman.processing.tracking_evaluation.ObjectMatcher.Match<SegmentedObject, SegmentedObject>> matches = new ArrayList<>(curatedMatcher.match(curated, seg, SegmentedObject::getRegion, SegmentedObject::getRegion));
+        matches.sort(Comparator.comparingDouble((bacmman.processing.tracking_evaluation.ObjectMatcher.Match<SegmentedObject, SegmentedObject> m) -> Double.isNaN(m.overlap) ? 0 : -m.overlap).thenComparingDouble(m -> Double.isNaN(m.distance) ? 0 : m.distance));
+        Map<SegmentedObject, SegmentedObject> curatedToDup = new HashMap<>();
+        Set<SegmentedObject> used = new HashSet<>();
+        for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<SegmentedObject, SegmentedObject> m : matches) { // one segmented object per curated object
+            if (curatedToDup.containsKey(m.groundTruth) || used.contains(m.result)) continue;
+            curatedToDup.put(m.groundTruth, m.result);
+            used.add(m.result);
+        }
+        List<SegmentedObject> children = new ArrayList<>(seg.size() + curated.size());
+        for (SegmentedObject s : seg) {
+            if (used.contains(s)) continue;
+            Region r = s.getRegion();
+            double size = r.size();
+            Region rem = null;
+            for (SegmentedObject c : curated) {
+                if (!bacmman.image.BoundingBox.intersect(r.getBounds(), c.getBounds(), 0) || r.getOverlapArea(c.getRegion(), null, null) <= 0) continue;
+                if (rem == null) rem = r.duplicate();
+                rem.remove(c.getRegion());
+            }
+            if (rem == null) children.add(s);
+            else if (rem.size() > size / 2) {
+                s.setRegion(rem);
+                children.add(s);
+            } else { // mostly inside curated objects: removed (links to it are removed)
+                if (s.getPrevious() != null && s.getPrevious().getNext() == s) s.getPrevious().setNext(null);
+                if (s.getNext() != null && s.getNext().getPrevious() == s) s.getNext().setPrevious(null);
+            }
+        }
+        for (SegmentedObject c : curated) {
+            SegmentedObject d = curatedToDup.get(c);
+            if (d != null) d.setRegion(c.getRegion().duplicate());
+            else d = new SegmentedObject(dupParent.getFrame(), objectClassIdx, 0, c.getRegion().duplicate(), dupParent);
+            dupMapReal.put(d, c);
+            children.add(d);
+        }
+        children.sort(SPATIAL_ORDER);
+        dupParent.setChildren(children, objectClassIdx);
+        dupParent.relabelChildren(objectClassIdx);
     }
 
     /**
@@ -283,12 +349,16 @@ public class FrameWindowProcessor {
         }
         if (!joint) d.mapSources(ctxIdx, fromIdx - 1, w.dupMapReal);
         if (!action.segment()) d.mapSources(fromIdx, toIdx, w.dupMapReal); // track only: objects of the window are the stored objects
+        List<List<SegmentedObject>> curated = new ArrayList<>();
+        for (int i = fromIdx; i <= toIdx; ++i) curated.add(getCuratedObjects(i));
+        for (List<SegmentedObject> c : curated) w.curated.addAll(c);
         try {
             if (action.segment()) {
                 List<SegmentedObject> seg = joint && action.track() ? d.dup : dupWindow;
                 List<SegmentedObject> segReal = joint && action.track() ? d.real : d.real(fromIdx, toIdx);
                 setPreFilteredImages(pipeline, segReal, seg);
                 ProcessingSteps.segment(pipeline, objectClassIdx, seg, true);
+                for (int i = 0; i < dupWindow.size(); ++i) insertCurated(dupWindow.get(i), curated.get(i), w.dupMapReal); // before tracking: other objects are linked to the curated objects
             }
             if (joint && action.track()) { // context frames (and the protected frame after the window) were segmented again: match their objects to stored objects
                 for (SegmentedObject dp : dupContext) {
@@ -327,6 +397,7 @@ public class FrameWindowProcessor {
         int ctxIdx = Math.max(0, fromIdx - contextFrames);
         Duplicate d = new Duplicate(ctxIdx, lastIdx, true);
         Window w = new Window(fromIdx, toIdx, ctxIdx, lastIdx);
+        for (int i = fromIdx; i <= toIdx; ++i) w.curated.addAll(getCuratedObjects(i));
         w.replace = true;
         w.keepUnchanged = true;
         w.links = true;
@@ -340,6 +411,18 @@ public class FrameWindowProcessor {
         w.setResult(d.dup(fromIdx, toIdx), toIdx < lastIdx ? d.dup(toIdx + 1, lastIdx) : null);
         w.sources = sources;
         return w;
+    }
+
+    /** order of the objects of a parent after curated objects are inserted: top to bottom, then left to right (order of most segmenters) */
+    static final Comparator<SegmentedObject> SPATIAL_ORDER = Comparator.comparingDouble((SegmentedObject o) -> o.getRegion().getGeomCenter(false).get(1)).thenComparingDouble(o -> o.getRegion().getGeomCenter(false).get(0));
+
+    /** @return whether an object of the next frames has {@param o} as previous object */
+    boolean hasNextLinks(SegmentedObject o) {
+        if (o.getNext() != null) return true;
+        SegmentedObject nextParent = o.getParent().getNext();
+        if (nextParent == null) return false;
+        Stream<SegmentedObject> c = nextParent.getChildren(objectClassIdx);
+        return c != null && c.anyMatch(n -> o.equals(n.getPrevious()));
     }
 
     static SegmentedObject bestMatch(SegmentedObject d, List<SegmentedObject> candidates) {
@@ -379,6 +462,8 @@ public class FrameWindowProcessor {
         Map<SegmentedObject, SegmentedObject> sources = Collections.emptyMap();
         /** whether objects are replaced (segmentation / post-filters), links are set, unchanged objects are kept */
         boolean replace, links, keepUnchanged;
+        /** curated (stored) objects of the window: kept unchanged */
+        final Set<SegmentedObject> curated = new HashSet<>();
 
         Window(int fromIdx, int toIdx, int firstIdx, int lastIdx) {
             this.fromIdx = fromIdx;
@@ -421,12 +506,17 @@ public class FrameWindowProcessor {
 
         /**
          * Replaces the stored objects of the window by the result (segmentation, post-filters), sets the links (tracking) and stores the objects
+         * Curated objects are kept unchanged (see the class description).
          * @return stored objects (created or modified)
-         * @throws IllegalStateException if the window contains protected objects (nothing is modified)
+         * @throws IllegalStateException if the window contains protected frames or parents (nothing is modified)
+         * @throws ConcurrentModificationException if the curated objects of the window changed since the computation (nothing is modified): compute it again
          */
         public Set<SegmentedObject> apply() {
             List<SegmentedObject> parents = parentTrack.subList(fromIdx, toIdx + 1);
-            for (int i = 0; i < parents.size(); ++i) if (isProtected(fromIdx + i)) throw new IllegalStateException("Frame " + parents.get(i).getFrame() + " contains curated or edited objects");
+            for (int i = 0; i < parents.size(); ++i) if (isProtected(fromIdx + i)) throw new IllegalStateException("Frame " + parents.get(i).getFrame() + " is protected (curated parent or edited frame)");
+            Set<SegmentedObject> curatedNow = new HashSet<>();
+            for (int i = fromIdx; i <= toIdx; ++i) curatedNow.addAll(getCuratedObjects(i));
+            if (!curatedNow.equals(curated)) throw new ConcurrentModificationException("Curated objects of frames " + fromFrame() + "-" + toFrame() + " changed during the computation");
             Set<SegmentedObject> toStore = new HashSet<>();
             SegmentedObjectFactory factory = new SegmentedObjectFactory(objectClassIdx);
             TrackLinkEditor editor = new TrackLinkEditor(objectClassIdx, toStore, false);
@@ -436,24 +526,25 @@ public class FrameWindowProcessor {
                     Stream<SegmentedObject> c = p.getChildren(objectClassIdx);
                     return c == null ? Stream.empty() : c;
                 }).collect(Collectors.toList());
-                Set<SegmentedObject> kept = new HashSet<>();
+                Set<SegmentedObject> kept = new HashSet<>(curated);
                 if (keepUnchanged) for (List<SegmentedObject> dc : dupChildren) for (SegmentedObject d : dc) {
                     SegmentedObject s = sources.get(d);
-                    if (s != null && sameRegion(s, d)) {
+                    if (s != null && (curated.contains(s) || sameRegion(s, d))) { // curated objects: kept even if a post-filter modified them
                         kept.add(s);
                         dupMapReal.put(d, s);
                     } else dupMapReal.remove(d);
                 }
                 List<SegmentedObject> toDelete = old.stream().filter(o -> !kept.contains(o)).collect(Collectors.toList());
                 if (!toDelete.isEmpty()) SegmentedObjectEditor.deleteObjects(db, toDelete, SegmentedObjectEditor.NERVE_MERGE(), factory, editor, false);
-                for (SegmentedObject o : kept) editor.resetTrackLinks(o, true, true, false);
+                for (SegmentedObject o : kept) if (!curated.contains(o)) editor.resetTrackLinks(o, true, true, false); // curated objects keep their links
                 for (int i = 0; i < parents.size(); ++i) {
                     SegmentedObject rp = parents.get(i);
                     List<SegmentedObject> dc = dupChildren.get(i);
                     List<SegmentedObject> children = new ArrayList<>(dc.size());
                     for (int j = 0; j < dc.size(); ++j) {
                         SegmentedObject d = dc.get(j);
-                        SegmentedObject o = keepUnchanged ? dupMapReal.get(d) : null;
+                        SegmentedObject o = dupMapReal.get(d);
+                        if (o != null && !keepUnchanged && !curated.contains(o)) o = null;
                         if (o == null) {
                             o = new SegmentedObject(rp.getFrame(), objectClassIdx, j, d.getRegion().duplicate(), rp);
                             for (String k : d.getAttributeKeys()) {
@@ -464,8 +555,9 @@ public class FrameWindowProcessor {
                         }
                         children.add(o);
                     }
+                    for (SegmentedObject c : curated) if (c.getParent() == rp && !children.contains(c)) children.add(c); // e.g. removed by a track post-filter: kept
                     factory.setChildren(rp, children);
-                    if (keepUnchanged) factory.relabelChildren(rp, toStore);
+                    factory.relabelChildren(rp, toStore);
                     windowObjects.addAll(children);
                 }
             } else {
@@ -473,7 +565,7 @@ public class FrameWindowProcessor {
                     SegmentedObject o = dupMapReal.get(d);
                     if (o != null) windowObjects.add(o);
                 }
-                if (links) for (SegmentedObject o : windowObjects) editor.resetTrackLinks(o, true, true, false);
+                if (links) for (SegmentedObject o : windowObjects) if (!curated.contains(o)) editor.resetTrackLinks(o, true, true, false); // curated objects keep their links
             }
             toStore.addAll(windowObjects);
             if (links) {
@@ -483,7 +575,8 @@ public class FrameWindowProcessor {
                     if (o == null || dp == null) continue;
                     SegmentedObject op = dupMapReal.get(dp);
                     if (op == null) continue;
-                    if (op.getFrame() < firstFrame && keepsLinks(op) && op.getNext() != null) continue; // a curated or edited object keeps its links (links are only added)
+                    if (keepsLinks(op) && hasNextLinks(op)) continue; // a curated or edited object keeps its links (links are only added)
+                    if (keepsLinks(o) && o.getPrevious() != null) continue;
                     editor.setTrackLinks(op, o, true, dp.getNext() == d, false, false);
                     toStore.add(op);
                 }

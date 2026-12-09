@@ -4,7 +4,7 @@ import bacmman.core.Core;
 import bacmman.data_structure.MasterDAOFactory;
 import bacmman.data_structure.Selection;
 import bacmman.data_structure.dao.MasterDAO;
-import bacmman.plugins.plugins.optimization.SegmentationAndTrackingMetricsObjective;
+import bacmman.plugins.plugins.optimization.SegmentationAndLinkErrorCountObjective;
 import bacmman.processing.optimization.CuratedTracks;
 import bacmman.processing.optimization.ObjectiveScore;
 import org.junit.Assume;
@@ -17,7 +17,7 @@ import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.log
 import static org.junit.Assert.assertEquals;
 
 /**
- * Sanity check of {@link SegmentationAndTrackingMetricsObjective} on curated data: configured pipeline on a few curated tracks, link errors compared with those of AOGM
+ * Sanity check of {@link SegmentationAndLinkErrorCountObjective} on curated data: configured pipeline on a few curated tracks, link errors compared with those of AOGM
  */
 public class SegmentationAndTrackingMetricsCheck {
     @Test

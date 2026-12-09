@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class CellTrackingProblem implements TrackingProblem, Hint {
-    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective(), false).setHint("How the tracking is scored (pre-configured for cells). It can be adjusted, e.g. the importance of missed links versus wrong links");
+    final PluginParameter<TrackingObjective> objective = new PluginParameter<>("Objective", TrackingObjective.class, new AOGMObjective(), false).setHint("How the tracking is scored. Pre-configured for cells: AOGM Objective, cells paired by overlap (see its <em>Matching</em>). Alternatives:<ul><li>Link Error Count Objective: only the link errors, all counted the same</li><li>Segmentation And Link Error Count Objective: also counts missed, false, cut and merged cells, when the tracker modifies the segmentation</li></ul>");
 
     @Override
     public TrackingObjective getObjective() {

@@ -19,13 +19,13 @@ import java.util.*;
  * Tracking criterion: AOGM (acyclic oriented graph matching, as in the Cell Tracking Challenge TRA measure), i.e. the weighted number of operations to transform the tracked graph into the curated graph
  */
 public class AOGMObjective implements TrackingObjective, Hint {
-    final ObjectMatcherParameter matcher = new ObjectMatcherParameter(ObjectMatcher.MODE.OVERLAP, 3);
-    final BoundedNumberParameter wNS = new BoundedNumberParameter("Split Object Weight", 3, 5, 0, null).setHint("Importance of one object of the result that covers several curated objects (e.g. two spots or cells detected as one).<br><br>Technical: weight of the NS operation (split of a result object)");
-    final BoundedNumberParameter wFN = new BoundedNumberParameter("Missed Object Weight", 3, 10, 0, null).setHint("Importance of curated objects that are missing in the result. High by default: a missing object also breaks its track.<br><br>Technical: weight of the FN operation (object addition)");
-    final BoundedNumberParameter wFP = new BoundedNumberParameter("False Object Weight", 3, 1, 0, null).setHint("Importance of objects of the result that are not curated (false objects).<br><br>Technical: weight of the FP operation (object deletion)");
-    final BoundedNumberParameter wED = new BoundedNumberParameter("Wrong Link Weight", 3, 1, 0, null).setHint("Importance of wrong links: two objects linked in the result but not in the curated tracks.<br><br>Technical: weight of the ED operation (edge deletion)");
-    final BoundedNumberParameter wEA = new BoundedNumberParameter("Missed Link Weight", 3, 1.5, 0, null).setHint("Importance of missing links: curated links that the result does not have.<br><br>Technical: weight of the EA operation (edge addition)");
-    final BoundedNumberParameter wEC = new BoundedNumberParameter("Link Type Weight", 3, 1, 0, null).setHint("Importance of links of the wrong type, e.g. a division linked as a simple continuation.<br><br>Technical: weight of the EC operation (change of the semantics of an edge: continuation, division, merge)");
+    final ObjectMatcherParameter matcher = new ObjectMatcherParameter(ObjectMatcher.MODE.OVERLAP, 3).setOverlap(0.5, ObjectMatcher.OVERLAP_REFERENCE.CURATED_OBJECT);
+    final BoundedNumberParameter wNS = new BoundedNumberParameter("Split Object Weight", 3, 5, 0, null).setHint("Cost of one result object that covers several curated objects (e.g. two cells detected as one), compared to the other errors (with the default weights, a merge costs as much as 5 false objects). Only with OVERLAP <em>Matching</em>: with CENTER_TO_CENTER or BORDER_TO_BORDER, objects are paired one to one, so two spots detected as one count as one missed spot instead.<br><br>Technical: weight of the NS operation (split of a result object), applied to each extra curated object");
+    final BoundedNumberParameter wFN = new BoundedNumberParameter("Missed Object Weight", 3, 10, 0, null).setHint("Cost of a curated object that is missing in the result. High by default (10 false objects): a missing object also breaks its track. Lower it (e.g. 2) if the tracker is allowed to drop doubtful objects, so that false objects are removed more readily; raise it if every object must be kept.<br><br>Technical: weight of the FN operation (object addition)");
+    final BoundedNumberParameter wFP = new BoundedNumberParameter("False Object Weight", 3, 1, 0, null).setHint("Cost of a result object that is not curated (false object). 2: false objects count twice as much, the tracker is pushed to remove doubtful objects; 0: false objects are ignored (not recommended when the tracker selects the objects).<br><br>Technical: weight of the FP operation (object deletion)");
+    final BoundedNumberParameter wED = new BoundedNumberParameter("Wrong Link Weight", 3, 1, 0, null).setHint("Cost of a wrong link: two objects linked in the result but not in the curated tracks (e.g. a jump to a neighboring object). Raise it if wrong links are worse than broken tracks for your analysis (e.g. lineages).<br><br>Technical: weight of the ED operation (edge deletion)");
+    final BoundedNumberParameter wEA = new BoundedNumberParameter("Missed Link Weight", 3, 1.5, 0, null).setHint("Cost of a missing link: a curated link that the result does not have (a broken track). Raise it if long uninterrupted tracks matter more than avoiding wrong links.<br><br>Technical: weight of the EA operation (edge addition)");
+    final BoundedNumberParameter wEC = new BoundedNumberParameter("Link Type Weight", 3, 1, 0, null).setHint("Cost of a link of the wrong type, e.g. a division linked as a simple continuation. Only relevant for objects that divide or merge.<br><br>Technical: weight of the EC operation (change of the semantics of an edge: continuation, division, merge)");
 
     public enum REFERENCE {CURATED, DETECTED}
     final EnumChoiceParameter<REFERENCE> reference = new EnumChoiceParameter<>("Reference", REFERENCE.values(), REFERENCE.CURATED).setHint("What the result is compared to:<ul><li>CURATED: all curated objects and links: errors of detection and of tracking both count</li><li>DETECTED: only the curated objects that the detection found, with links bridged across the undetected ones. Use it to judge the tracking alone, without penalizing it for objects the detection missed</li></ul><br><br>Technical: DETECTED evaluates the tracking step (object selection and linking) independently of the segmentation: the reference objects are the curated objects matched by a candidate object given to the tracking step; linking across a missed object is correct, not linking across it is an error. It is only possible when the candidate objects are known (e.g. tracking stage of the parameter optimization), otherwise CURATED is used. When candidate objects are known, the selection of objects by the tracker is also measured (metrics Sel*: proportion of true candidates kept, of false candidates removed, of candidates rightly selected) and the AOGM relative to the detected reference is reported (metrics prefixed by T_)");
@@ -55,7 +55,7 @@ public class AOGMObjective implements TrackingObjective, Hint {
     }
 
     public AOGMObjective setOverlapMatching(double minOverlapProportion) {
-        matcher.setOverlap(minOverlapProportion);
+        matcher.setOverlap(minOverlapProportion, ObjectMatcher.OVERLAP_REFERENCE.CURATED_OBJECT);
         return this;
     }
 
@@ -92,7 +92,7 @@ public class AOGMObjective implements TrackingObjective, Hint {
 
     @Override
     public ObjectiveScore evaluate(List<CuratedSample> samples) {
-        ObjectMatcher m = matcher.getMatcher();
+        ObjectMatcher m = matcher.getMatcher(samples);
         TrackGraphComparison comp = new TrackGraphComparison(m).setWeights(getWeights());
         boolean candidates = !samples.isEmpty() && samples.stream().allMatch(s -> s.getCandidates() != null);
         Accumulator cur = new Accumulator(), det = candidates ? new Accumulator() : null;
@@ -151,6 +151,6 @@ public class AOGMObjective implements TrackingObjective, Hint {
 
     @Override
     public String getHintText() {
-        return "Scores tracking by counting the corrections needed to turn the result into the curated tracks: objects to add or remove, links to add or remove, links of the wrong type (lower is better). Each kind of correction has a weight: increase a weight to make that kind of error count more.<br><br>Technical: AOGM (acyclic oriented graph matching): weighted number of operations to transform the result graph into the curated graph. The default weights are those of the TRA measure of the Cell Tracking Challenge";
+        return "Scores tracking by counting the corrections needed to turn the result into the curated tracks: objects to add or remove, links to add or remove, links of the wrong type (lower is better, 0 is perfect). Each kind of correction has a weight: increase a weight to make that kind of error count more. Objects are paired with curated objects by the <em>Matching</em> rule. To score only the links, set <em>Reference</em> to DETECTED, or use the Link Error Count Objective.<br><br>Technical: AOGM (acyclic oriented graph matching): weighted number of operations to transform the result graph into the curated graph. The default weights are those of the TRA measure of the Cell Tracking Challenge";
     }
 }

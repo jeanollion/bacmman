@@ -5,7 +5,7 @@ import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.*;
 
 public class SpotDetectionProblem implements SegmentationProblem, Hint {
-    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SpotDetectionObjective(), false).setHint("How the detection is scored (pre-configured for spots). It can be adjusted, e.g. the importance of missed spots versus false spots");
+    final PluginParameter<SegmentationObjective> objective = new PluginParameter<>("Objective", SegmentationObjective.class, new SpotDetectionObjective(), false).setHint("How the detection is scored. Pre-configured for spots: Spot Detection Objective, spots paired when their centers are within 1 pixel (see its <em>Matching</em>). Alternative: Segmentation Error Count Objective (missed and false spots, all counted the same; set its <em>Matching</em> to CENTER_TO_CENTER)");
 
     @Override
     public SegmentationObjective getObjective() {

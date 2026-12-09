@@ -23,4 +23,11 @@ public interface SegmentationObjective extends Plugin {
     default double scoreResolution(int curatedObjects) {
         return 1. / Math.max(1, curatedObjects);
     }
+
+    /**
+     * @return how result objects are paired with curated objects by this criterion (also used to keep curated objects when frames are processed, see {@link bacmman.data_structure.FrameWindowProcessor}), null if not defined
+     */
+    default bacmman.processing.tracking_evaluation.ObjectMatcher getMatcher() {
+        return null;
+    }
 }

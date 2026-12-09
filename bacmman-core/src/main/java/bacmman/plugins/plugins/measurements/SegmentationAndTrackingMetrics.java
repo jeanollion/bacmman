@@ -30,14 +30,14 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import static java.util.stream.Collectors.toSet;
 
-public class SegmentationAndTrackingMetrics implements MultiThreaded, Measurement.TrackMeasurement {
+public class SegmentationAndTrackingMetrics implements MultiThreaded, Measurement.TrackMeasurement, bacmman.plugins.PluginWithLegacyInitialization {
     public final static Logger logger = LoggerFactory.getLogger(SegmentationAndTrackingMetrics.class);
     ObjectClassParameter groundTruth = new ObjectClassParameter("Ground truth", -1, false, false).setHint("Reference object class");
     ObjectClassParameter objectClass = new ObjectClassParameter("Object class", -1, false, false).setHint("Object class to compare to the ground truth");
     TextParameter prefix = new TextParameter("Prefix", "", false).setHint("Prefix to add to measurement keys");
     SimplePluginParameterList<PostFilterFeature> removeObjects = new SimplePluginParameterList<>("Filter Objects", "Filter", PostFilterFeature.class, new FeatureFilter(), false).setHint("Filters that select objects that should be included (e.g. object not in contact with edges");
     BooleanParameter objectWise = new BooleanParameter("Per Object", false).setHint("If true, errors will be set in each segmented object's measurement");
-    ArrayNumberParameter mitosisFrameTolerance = new ArrayNumberParameter("Mitosis Frame Tolerance", -1, new BoundedNumberParameter("Frame Number", 0, 0, 0, null)).setHint("During assessment of track matching, this parameter (i) adds a tolerance to mitosis detection: for two division events to be considered matching (one in the ground truth and one in the object class to be compared), they are allowed to be separated by no more than i frames");
+    ArrayNumberParameter divisionFrameTolerance = new ArrayNumberParameter("Division Frame Tolerance", -1, new BoundedNumberParameter("Frame Number", 0, 0, 0, null)).setHint("Used for the complete track counts (CompleteTrackCount_i): a curated track is complete if it is matched in every frame with correct links. A division found up to i frames earlier or later than in the ground truth is still considered correct (one count per value i). Not relevant for objects that do not divide");
     enum MATCHING_MODE {OVERLAP_ABSOLUTE, OVERLAP_PROPORTION, OVERLAP_PROPORTION_OR_ABSOLUTE, OVERLAP_PROPORTION_AND_ABSOLUTE}
     EnumChoiceParameter<MATCHING_MODE> matchingMode = new EnumChoiceParameter<>("Matching mode", MATCHING_MODE.values(), MATCHING_MODE.OVERLAP_PROPORTION);
 
@@ -53,7 +53,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
             .setActionParameters(MATCHING_MODE.OVERLAP_PROPORTION_AND_ABSOLUTE, useCellSizeProportionCond, minOverlapProp);
 
     BooleanParameter trackingMetrics = new BooleanParameter("Tracking Metrics", true);
-    ConditionalParameter<Boolean> trackingMetricsCond = new ConditionalParameter<>(trackingMetrics).setActionParameters(true, mitosisFrameTolerance);
+    ConditionalParameter<Boolean> trackingMetricsCond = new ConditionalParameter<>(trackingMetrics).setActionParameters(true, divisionFrameTolerance);
 
     @Override
     public String getHintText() {
@@ -98,7 +98,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
             if (tracking) res.add(new MeasurementKeyObject(prefix + "FalseNegativeLink", groundTruth.getSelectedClassIdx()));
         }
         if (tracking) {
-            int[] tol = mitosisFrameTolerance.getArrayInt();
+            int[] tol = divisionFrameTolerance.getArrayInt();
             if (tol.length > 0) {
                 for (int i : tol) {
                     res.add(new MeasurementKeyObject(prefix + "CompleteTrackCount_" + i, parentClass));
@@ -237,7 +237,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
             parent.getMeasurements().setValue(prefix + "UnderSegmentationIntra", underIntra);
         });
         if (tracking) {
-            int[] tol = mitosisFrameTolerance.getArrayInt();
+            int[] tol = divisionFrameTolerance.getArrayInt();
             SegmentedObject parentTH = parentTrack.get(0);
             BiPredicate<List<SegmentedObject>, Integer> trackMatch = (gtTrack, i) -> trackMatch(graph, gtTrack, i, parentTH.getFrame());
             if (tol.length > 0) {
@@ -265,13 +265,25 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
      * @param prediction predicted objects by frame (links stored in the objects)
      * @param objectClassIdx object class of the predicted objects
      * @param firstFrame first frame of the track (for division tolerance at the start)
-     * @return GtCount, PredictionCount, FalsePositive, FalseNegative, OverSegmentation, UnderSegmentationInter, UnderSegmentationIntra, Intersection, Union, (if tracking metrics are enabled) GtLinkCount, FalsePositiveLink, FalseNegativeLink, TrackCount and CompleteTrackCount_i for each mitosis frame tolerance i
+     * @return GtCount, PredictionCount, FalsePositive, FalseNegative, OverSegmentation, UnderSegmentationInter, UnderSegmentationIntra, Intersection, Union, (if tracking metrics are enabled) GtLinkCount, FalsePositiveLink, FalseNegativeLink, TrackCount and CompleteTrackCount_i for each division frame tolerance i
      */
     public Map<String, Double> compute(Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, int objectClassIdx, int firstFrame) {
+        return compute(groundTruth, prediction, objectClassIdx, firstFrame, null);
+    }
+
+    /**
+     * As {@link #compute(Map, Map, int, int)}, objects being paired by {@param objectMatcher} ({@link bacmman.processing.tracking_evaluation.ObjectMatcher#matchAll}) instead of the matching parameters of this instance (if not null)
+     */
+    public Map<String, Double> compute(Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, int objectClassIdx, int firstFrame, bacmman.processing.tracking_evaluation.ObjectMatcher objectMatcher) {
         int gtClass = groundTruth.values().stream().flatMap(Collection::stream).mapToInt(SegmentedObject::getStructureIdx).findAny().orElse(objectClassIdx);
         this.groundTruth.setSelectedClassIdx(gtClass);
         this.objectClass.setSelectedClassIdx(objectClassIdx);
         Map<Integer, Set<SegmentedObject>> excludedGT = excludedObjects(groundTruth, gtClass), excludedPred = excludedObjects(prediction, objectClassIdx);
+        ObjectGraph graph = objectMatcher != null ? new ObjectGraph(objectMatcher, groundTruth, prediction, excludedGT, excludedPred) : new ObjectGraph(matcher(groundTruth, excludedGT), groundTruth, prediction, excludedGT, excludedPred, false);
+        return compute(graph, groundTruth, prediction, excludedGT, excludedPred, firstFrame);
+    }
+
+    OverlapMatcher<SegmentedObject> matcher(Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, Set<SegmentedObject>> excludedGT) {
         OverlapMatcher<SegmentedObject> matcher = new OverlapMatcher<>(OverlapMatcher.segmentedObjectOverlap());
         double absoluteOverlap = useCellSizeProportion.getSelected() ? sizeProportion.getDoubleValue() * ArrayUtil.median(groundTruth.values().stream().flatMap(Collection::stream).filter(o -> !excludedGT.get(o.getFrame()).contains(o)).mapToDouble(o -> o.getRegion().size()).toArray()) : minOverlap.getDoubleValue();
         switch (matchingMode.getSelectedEnum()) {
@@ -288,7 +300,10 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                 OverlapMatcher.filterLowOverlapAbsoluteAndProportionSegmentedObject(matcher, minOverlapProp.getDoubleValue(), absoluteOverlap, true);
                 break;
         }
-        ObjectGraph graph = new ObjectGraph(matcher, groundTruth, prediction, excludedGT, excludedPred, false);
+        return matcher;
+    }
+
+    Map<String, Double> compute(ObjectGraph graph, Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, Map<Integer, Set<SegmentedObject>> excludedGT, Map<Integer, Set<SegmentedObject>> excludedPred, int firstFrame) {
         boolean tracking = trackingMetrics.getSelected();
         Map<String, Double> res = new LinkedHashMap<>();
         for (String k : new String[]{"GtCount", "PredictionCount", "FalsePositive", "FalseNegative", "OverSegmentation", "UnderSegmentationInter", "UnderSegmentationIntra", "Intersection", "Union"}) res.put(k, 0.);
@@ -335,7 +350,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                 res.merge("GtLinkCount", (double) fp_fn_total[2], Double::sum);
             }
         }
-        int[] tol = mitosisFrameTolerance.getArrayInt();
+        int[] tol = divisionFrameTolerance.getArrayInt();
         if (tracking && tol.length > 0) {
             Collection<List<SegmentedObject>> gtTracks = groundTruth.values().stream().flatMap(Collection::stream).sorted(Comparator.comparingInt(SegmentedObject::getFrame))
                     .collect(Collectors.groupingBy(SegmentedObject::getTrackHead, LinkedHashMap::new, Collectors.toList())).values()
@@ -392,8 +407,8 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         return this;
     }
 
-    public SegmentationAndTrackingMetrics setMitosisFrameTolerance(int... tolerance) {
-        mitosisFrameTolerance.setValue(tolerance);
+    public SegmentationAndTrackingMetrics setDivisionFrameTolerance(int... tolerance) {
+        divisionFrameTolerance.setValue(tolerance);
         return this;
     }
 
@@ -429,7 +444,7 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
     }
 
     /**
-     * @return whether ground truth track {@param gtTrack} is entirely matched by the prediction, links included (mitosis frame tolerance {@param i})
+     * @return whether ground truth track {@param gtTrack} is entirely matched by the prediction, links included (division frame tolerance {@param i})
      */
     static boolean trackMatch(ObjectGraph graph, List<SegmentedObject> gtTrack, int i, int firstFrame) {
         List<SegmentedObject> prevMatch = null;
@@ -487,6 +502,26 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
                 List<OverlapMatcher.Overlap<SegmentedObject>> oList = overlaps.collect(Collectors.toList());
                 oList.forEach(storeOverlap);
             } else overlaps.forEach(storeOverlap);
+        }
+        /**
+         * Pairs of objects of each frame given by {@link bacmman.processing.tracking_evaluation.ObjectMatcher#matchAll}
+         */
+        public ObjectGraph(bacmman.processing.tracking_evaluation.ObjectMatcher matcher, Map<Integer, List<SegmentedObject>> groundTruth, Map<Integer, List<SegmentedObject>> prediction, Map<Integer, Set<SegmentedObject>> groundTruthExcluded, Map<Integer, Set<SegmentedObject>> predictionExcluded) {
+            this.groundTruth = groundTruth;
+            this.prediction = prediction;
+            this.groundTruthExcluded = groundTruthExcluded;
+            this.predictionExcluded = predictionExcluded;
+            graphG2P = new SimpleWeightedGraph<>(DefaultWeightedEdge.class);
+            groundTruth.values().stream().flatMap(Collection::stream).forEach(graphG2P::addVertex);
+            prediction.values().stream().flatMap(Collection::stream).forEach(graphG2P::addVertex);
+            for (int f : groundTruth.keySet()) {
+                List<SegmentedObject> G = groundTruth.get(f), P = prediction.get(f);
+                if (G == null || P == null) continue;
+                for (bacmman.processing.tracking_evaluation.ObjectMatcher.Match<SegmentedObject, SegmentedObject> m : matcher.matchAll(G, P, SegmentedObject::getRegion, SegmentedObject::getRegion)) {
+                    double o = Double.isNaN(m.overlap) ? m.groundTruth.getRegion().getOverlapArea(m.result.getRegion(), null, null) : m.overlap;
+                    addEdge(m.groundTruth, m.result, o);
+                }
+            }
         }
         protected ObjectGraph(ObjectGraph other, int minFrameIncl, int maxFrameIncl) {
             this.groundTruth = IntStream.rangeClosed(minFrameIncl, maxFrameIncl).filter(f -> other.groundTruth.get(f)!=null).boxed().collect(Collectors.toMap(i->i, i->new ArrayList<>(other.groundTruth.get(i))));
@@ -997,5 +1032,55 @@ public class SegmentationAndTrackingMetrics implements MultiThreaded, Measuremen
         } catch (InstantiationException | IllegalAccessException | NoSuchMethodException | InvocationTargetException e) {
             throw new RuntimeException("Could not create track link editor", e);
         }
+    }
+
+    /** configurations saved before "Mitosis Frame Tolerance" was renamed */
+    @Override
+    public void legacyInit(org.json.simple.JSONArray parameters) {
+        Object former = legacyValue(parameters, "Tracking Metrics");
+        if (former instanceof org.json.simple.JSONObject) { // conditional parameter: action parameters saved under "params"
+            Object params = ((org.json.simple.JSONObject) former).get("params");
+            Object tol = params instanceof org.json.simple.JSONArray ? legacyValue((org.json.simple.JSONArray) params, "Mitosis Frame Tolerance") : null;
+            if (tol != null && legacyValue((org.json.simple.JSONArray) params, divisionFrameTolerance.getName()) == null) divisionFrameTolerance.initFromJSONEntry(tol);
+        }
+    }
+
+    static Object legacyValue(org.json.simple.JSONArray json, String name) {
+        if (json == null || !bacmman.utils.JSONUtils.isJSONArrayMap(json)) return null;
+        for (Object o : json) {
+            org.json.simple.JSONObject e = (org.json.simple.JSONObject) o;
+            if (e.containsKey(name)) return e.get(name);
+        }
+        return null;
+    }
+
+    /** filters selecting the evaluated objects */
+    public SimplePluginParameterList<PostFilterFeature> getObjectFilterParameter() {
+        return removeObjects;
+    }
+
+    /**
+     * Sets the overlap rule of {@param target} equivalent to the matching parameters of this instance
+     */
+    public void exportMatching(bacmman.processing.optimization.ObjectMatcherParameter target) {
+        MATCHING_MODE m = matchingMode.getSelectedEnum();
+        boolean prop = !MATCHING_MODE.OVERLAP_ABSOLUTE.equals(m);
+        bacmman.processing.tracking_evaluation.ObjectMatcher.ABSOLUTE_CRITERION abs;
+        switch (m) {
+            case OVERLAP_PROPORTION: abs = bacmman.processing.tracking_evaluation.ObjectMatcher.ABSOLUTE_CRITERION.NONE; break;
+            case OVERLAP_PROPORTION_OR_ABSOLUTE: abs = bacmman.processing.tracking_evaluation.ObjectMatcher.ABSOLUTE_CRITERION.SUFFICIENT; break;
+            default: abs = bacmman.processing.tracking_evaluation.ObjectMatcher.ABSOLUTE_CRITERION.REQUIRED;
+        }
+        boolean median = useCellSizeProportion.getSelected();
+        target.setFromLegacy(prop, minOverlapProp.getDoubleValue(), abs, median, median ? sizeProportion.getDoubleValue() : minOverlap.getDoubleValue());
+    }
+
+    /** sets the matching parameters from saved values (JSON entry of the matching mode parameter) */
+    public void initMatching(Object jsonEntry) {
+        matchingModeCond.initFromJSONEntry(jsonEntry);
+    }
+
+    public ConditionalParameter<Boolean> getTrackingMetricsParameter() {
+        return trackingMetricsCond;
     }
 }
