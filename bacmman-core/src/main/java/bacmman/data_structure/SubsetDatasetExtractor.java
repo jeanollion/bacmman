@@ -1,5 +1,6 @@
 package bacmman.data_structure;
 
+import bacmman.configuration.experiment.ConfigurationMapping;
 import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Position;
 import bacmman.configuration.parameters.ContainerParameter;
@@ -9,6 +10,7 @@ import bacmman.data_structure.dao.LocalTIFImageDAO;
 import bacmman.data_structure.dao.MasterDAO;
 import bacmman.data_structure.dao.ObjectDAO;
 import bacmman.image.Image;
+import bacmman.utils.IndexMapping;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,34 +72,29 @@ public class SubsetDatasetExtractor {
     }
 
     /**
+     * Mapping of the object classes of {@param target} needed by the processing chain of an object class ({@link #requiredObjectClasses(Experiment, int)}) to the object classes of {@param source}: by default the source class of the same name. Each needed class must have a distinct source class, and the hierarchy must be preserved ({@link #validate(Experiment, Experiment, Map)})
+     * @param targetClasses keys of the mapping
+     */
+    public static IndexMapping classMapping(Experiment target, Experiment source, Collection<Integer> targetClasses) {
+        return new IndexMapping(ConfigurationMapping.OBJECT_CLASSES, ConfigurationMapping.objectClassNames(target), targetClasses, ConfigurationMapping.objectClassNames(source))
+                .matchByName(null).setArrow("←").setAllowNone(false).setInjective(true)
+                .setValidator(m -> ConfigurationMapping.hierarchyErrors(target, source, m));
+    }
+
+    /**
      * Default mapping: source class of the same name, or null
      */
     public static Map<Integer, Integer> mappingByName(Experiment target, Experiment source, Collection<Integer> targetClasses) {
-        Map<Integer, Integer> res = new LinkedHashMap<>();
-        for (int t : targetClasses) {
-            int s = source.getStructureIdx(target.getStructure(t).getName());
-            res.put(t, s >= 0 ? s : null);
-        }
-        return res;
+        return classMapping(target, source, targetClasses).getMapping();
     }
 
     /**
      * @return errors of a mapping (missing classes, hierarchy that does not match), empty if valid
      */
     public static List<String> validate(Experiment target, Experiment source, Map<Integer, Integer> mapping) {
-        List<String> errors = new ArrayList<>();
-        mapping.forEach((t, s) -> {
-            String tn = target.getStructure(t).getName();
-            if (s == null || s < 0) {
-                errors.add("no source object class for " + tn);
-                return;
-            }
-            int tp = target.experimentStructure.getParentObjectClassIdx(t), sp = source.experimentStructure.getParentObjectClassIdx(s);
-            Integer expected = tp < 0 ? Integer.valueOf(-1) : mapping.get(tp);
-            if (expected == null || expected != sp) errors.add(tn + " ← " + source.getStructure(s).getName() + ": its parent (" + (sp < 0 ? "root" : source.getStructure(sp).getName()) + ") must be the class mapped to " + (tp < 0 ? "root" : target.getStructure(tp).getName()));
-        });
-        if (new HashSet<>(mapping.values()).size() != mapping.size()) errors.add("a source object class is mapped to several target classes");
-        return errors;
+        IndexMapping c = classMapping(target, source, mapping.keySet());
+        mapping.forEach(c::set);
+        return c.errors();
     }
 
     /**

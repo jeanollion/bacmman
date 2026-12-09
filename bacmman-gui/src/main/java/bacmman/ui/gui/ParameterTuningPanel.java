@@ -328,7 +328,7 @@ public class ParameterTuningPanel {
         windowSize.setToolTipText(formatHint("Number of frames processed (and written) at once"));
         contextFrames.setToolTipText(formatHint("<html>Number of frames before each window that are tracked with it: the objects of the window are linked to the objects of the previous frame (which are not modified).<br>0: windows are not linked to previous frames</html>"));
         nextFrames.setToolTipText(formatHint("Segments and / or tracks, in the background and by windows of frames, the frames that follow the displayed frame of the active hyperstack, or the last selected object of the active kymograph, until the end of the parent track.<ul>"
-                + "<li>curated objects are kept unchanged: a segmented object that corresponds to a curated object (<em>Matching</em> of the segmentation objective) is replaced by it, the other objects are linked to the curated objects, and links of curated objects are only added where they have none</li>"
+                + "<li>curated objects are kept unchanged: a segmented object that is mapped to a curated object (<em>Matching</em> of the segmentation objective) is replaced by it, the other objects are linked to the curated objects, and links of curated objects are only added where they have none</li>"
                 + "<li>frames edited during the processing, and curated parents (all their objects curated), are not modified</li>"
                 + "<li>a window is computed again if objects of its frames are edited during its computation</li>"
                 + "<li>track post-filters are applied one window later (tracks continue in the next window)</li>"
@@ -1384,10 +1384,13 @@ public class ParameterTuningPanel {
         Experiment target = db.getExperiment(), source = other.getExperiment();
         // dialog: curated data (selection or positions), object class mapping (needed classes only), name, use, role. OK only when all needed classes are mapped
         List<Integer> required = bacmman.data_structure.SubsetDatasetExtractor.requiredObjectClasses(target, oc);
-        Map<Integer, Integer> defaults = bacmman.data_structure.SubsetDatasetExtractor.mappingByName(target, source, required);
-        String[] sourceClasses = new String[source.getStructureCount() + 1];
-        sourceClasses[0] = "(choose)";
-        for (int i = 0; i < source.getStructureCount(); ++i) sourceClasses[i + 1] = source.getStructure(i).getName();
+        bacmman.utils.IndexMapping classMapping = bacmman.data_structure.SubsetDatasetExtractor.classMapping(target, source, required); // default: same name
+        for (int t : required) {
+            String why = t == oc ? "curated objects" : (t == target.experimentStructure.getParentObjectClassIdx(oc) ? "parent class" : (t == target.experimentStructure.getSegmentationParentObjectClassIdx(oc) ? "segmentation parent" : "referenced by the segmenter / tracker, or ancestor"));
+            classMapping.setLabel(t, target.getStructure(t).getName() + " (" + why + ")");
+            classMapping.setHint(t, "Object class of " + other.getDBName() + " that is mapped to " + target.getStructure(t).getName() + " (" + why + ")");
+        }
+        bacmman.ui.gui.MappingPanel classPanel = new bacmman.ui.gui.MappingPanel(Collections.singletonList(classMapping));
         JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(mainPanel), "Extract curated data of " + other.getDBName(), Dialog.ModalityType.APPLICATION_MODAL);
         JPanel p = new JPanel(new GridBagLayout());
         GridBagConstraints g = new GridBagConstraints();
@@ -1409,33 +1412,23 @@ public class ParameterTuningPanel {
         bySel.setEnabled(!otherSels.isEmpty());
         g.gridx = 0; p.add(bySel, g); g.gridx = 1; p.add(selection, g); g.gridy++;
         g.gridx = 0; p.add(byPos, g); g.gridx = 1; p.add(new JScrollPane(posList), g); g.gridy++;
-        g.gridx = 0; g.gridwidth = 2; p.add(new JLabel("<html><b>Object classes</b> needed by the processing chain of " + target.getStructure(oc).getName() + "</html>"), g); g.gridwidth = 1; g.gridy++;
-        Map<Integer, JComboBox<String>> combos = new LinkedHashMap<>();
+        g.gridx = 0; g.gridwidth = 2; p.add(new JLabel("<html>Object classes needed by the processing chain of " + target.getStructure(oc).getName() + "</html>"), g); g.gridy++;
+        p.add(classPanel, g); g.gridwidth = 1; g.gridy++;
         JButton ok = new JButton("Extract"), cancelB = new JButton("Cancel");
         JLabel status = new JLabel(" ");
         status.setForeground(Color.red.darker());
         Map<Integer, Integer> mapping = new LinkedHashMap<>();
         Runnable validate = () -> {
             mapping.clear();
-            combos.forEach((t, c) -> mapping.put(t, c.getSelectedIndex() <= 0 ? null : c.getSelectedIndex() - 1));
-            boolean all = mapping.values().stream().allMatch(Objects::nonNull);
-            List<String> errors = all ? bacmman.data_structure.SubsetDatasetExtractor.validate(target, source, mapping) : Collections.singletonList("map all the object classes");
+            mapping.putAll(classMapping.getMapping());
+            List<String> errors = classPanel.errors();
             boolean data = bySel.isSelected() ? selection.getSelectedIndex() >= 0 : !posList.getSelectedValuesList().isEmpty();
             if (errors.isEmpty() && !data) errors = Collections.singletonList("choose a selection or positions");
             status.setText(errors.isEmpty() ? " " : "<html>" + String.join("<br>", errors) + "</html>");
             ok.setEnabled(errors.isEmpty());
             dialog.pack();
         };
-        for (int t : required) {
-            JComboBox<String> c = new JComboBox<>(sourceClasses);
-            Integer d = defaults.get(t);
-            c.setSelectedIndex(d == null ? 0 : d + 1);
-            String why = t == oc ? "curated objects" : (t == target.experimentStructure.getParentObjectClassIdx(oc) ? "parent class" : (t == target.experimentStructure.getSegmentationParentObjectClassIdx(oc) ? "segmentation parent" : "referenced by the segmenter / tracker, or ancestor"));
-            c.setToolTipText(formatHint("Object class of " + other.getDBName() + " that corresponds to " + target.getStructure(t).getName() + " (" + why + ")"));
-            c.addActionListener(e -> validate.run());
-            combos.put(t, c);
-            g.gridx = 0; p.add(new JLabel(target.getStructure(t).getName() + " (" + why + ") ←"), g); g.gridx = 1; p.add(c, g); g.gridy++;
-        }
+        classPanel.addChangeListener(validate);
         JTextField name = new JTextField(OptimizationLibrarySafe.name(other.getDBName()));
         name.setToolTipText(formatHint("Name of the extracted training set (sub-folder of Optimization/training_sets of this dataset)"));
         JComboBox<String> use = new JComboBox<>(Arrays.stream(useOptions()).map(Enum::name).toArray(String[]::new));
