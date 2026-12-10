@@ -77,6 +77,7 @@ public class DLObjectClassifier implements Measurement.TrackMeasurement, Hint, M
         //dlResizeAndScale.setScaleLogger(Core::userLog);
         Map<SegmentedObject, List<SegmentedObject>> parentMapChildren = parentTrack.stream().collect(Collectors.toMap(i->i, i->i.getChildren(objects.getSelectedClassIdx()).collect(Collectors.toList())));
         parentMapChildren.entrySet().removeIf(e -> e.getValue().isEmpty()); // do not predict when no objects
+        if (parentMapChildren.isEmpty()) return; // no objects in the whole parent track: nothing to predict
         SegmentedObject[] parentArray = parentMapChildren.keySet().toArray(new SegmentedObject[0]);
         // prepare inputs: EDM/CDM + channels
         Map<SegmentedObject, Region> regions = new HashMapGetCreate.HashMapGetCreateRedirected<>(SegmentedObject::getRegion);
