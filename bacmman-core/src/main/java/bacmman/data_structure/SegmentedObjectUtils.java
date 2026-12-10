@@ -167,6 +167,7 @@ public class SegmentedObjectUtils {
             setAllChildren(roots, structureIdx);
             return getAllChildrenAsStream(roots.stream(), structureIdx);
         } catch (Exception e) {
+            logger.error("Error getting objects of class " + structureIdx + " of position " + dao.getPositionName(), e);
             return Stream.empty();
         }
     }

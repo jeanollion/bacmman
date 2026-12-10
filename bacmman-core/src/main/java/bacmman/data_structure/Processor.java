@@ -38,6 +38,7 @@ import bacmman.measurement.MeasurementKey;
 import bacmman.plugins.*;
 import bacmman.plugins.plugins.processing_pipeline.SegmentOnly;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.*;
@@ -224,7 +225,12 @@ public class Processor {
      * If pre-processed images have a different size, stored objects do not correspond to them and must be deleted (or images pre-processed again)
      */
     protected static void checkRootTrackSize(Position position, List<SegmentedObject> roots) throws IOException {
-        BlankMask mask = position.getMask();
+        BlankMask mask;
+        try {
+            mask = position.getMask();
+        } catch (FileNotFoundException e) { // no pre-processed images (e.g. datasets with objects and track images only): nothing to check
+            return;
+        }
         if (mask==null) return;
         List<SegmentedObject> wrongSize = roots.stream().filter(r -> r.getBounds().sizeX()!=mask.sizeX() || r.getBounds().sizeY()!=mask.sizeY()).collect(Collectors.toList());
         if (!wrongSize.isEmpty()) {
