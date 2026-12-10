@@ -22,11 +22,12 @@ import java.util.List;
 /**
  * Trainer of the spot classifier DNN (python module spot_class, docker image "spotclass"): predicts a calibrated probability that a spot candidate is a true spot, and optionally a vector of the spot (used by the link probability model of DistanceTracker). Inference: {@link DLSpotModel}.
  * <br>Dataset: candidates of the curated parent tracks (segmentation of the spot object class with the processing pipeline of the dataset, as the processing optimization), labelled by matching with the curated spots, and links of the curated spots (see {@link bacmman.processing.spot_dnn.SpotCandidateExporter}).
- * <br>Training modes: SPOT (crops only, label: matched to a curated spot) and SPOT_AND_PAIRS (also pairs of candidates linked / not linked in the curation, balanced batches, auxiliary loss on the vectors).
+ * <br>Training modes: SPOT (crops only, label: matched to a curated spot), SPOT_AND_PAIRS (also pairs of candidates linked / not linked in the curation, balanced batches, auxiliary loss on the vectors) and RANKING (also ranking of the linked spot among the other curated spots nearby, by vector distance).
+ * <br>Note: on curated mother machine data (2026-12), vectors trained in any mode did not add linking information beyond distance and intensity, so the vector is off by default.
  */
 public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, DLTrainer.TestPredict, Hint {
     public enum SPLIT_MODE {ALTERNATE_TRACKS, SELECTION_NAME}
-    public enum MODE {SPOT, SPOT_AND_PAIRS}
+    public enum MODE {SPOT, SPOT_AND_PAIRS, RANKING}
     public enum PAIR_LOSS {PAIR_LOGISTIC, CONTRASTIVE}
     public enum CALIBRATION {PLATT, TEMPERATURE, NONE}
     public enum NORM {BATCH_NORM, NONE}
@@ -47,15 +48,15 @@ public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, D
     PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(), false).setHint("Projection of the spot position into the neighbouring frames (at inference with DistanceTracker, the projection of the tracker can be used instead: set the same growth mode)");
     BooleanParameter availability = new BooleanParameter("Availability Channels", false).setHint("One constant channel per neighbouring frame (1 if the spot could be projected, 0 otherwise)");
     ConditionalParameter<Boolean> temporalCond = new ConditionalParameter<>(temporal).setActionParameters(true, projection, availability);
-    BooleanParameter exportLinks = new BooleanParameter("Export Links", true).setHint("Exports the links of the curated spots (PreviousLinks), required by the SPOT_AND_PAIRS mode");
+    BooleanParameter exportLinks = new BooleanParameter("Export Links", true).setHint("Exports the links of the curated spots (PreviousLinks), required by the SPOT_AND_PAIRS and RANKING modes");
     GroupParameter extractionParameters = new GroupParameter("Extraction Parameters", spotClass, selections, splitMode, matcher.getParameter(), minQualityOverride, source, otherChannels, compartment, background.getParameter(), cropSize, margin, temporalCond, exportLinks);
 
     // model and training
-    EnumChoiceParameter<MODE> mode = new EnumChoiceParameter<>("Mode", MODE.values(), MODE.SPOT).setHint("SPOT: crops of the candidates, label: matched to a curated spot. SPOT_AND_PAIRS: also pairs of candidates linked / not linked in the curation (balanced), with an auxiliary loss on the vectors so that the vectors of linked spots are similar");
+    EnumChoiceParameter<MODE> mode = new EnumChoiceParameter<>("Mode", MODE.values(), MODE.SPOT).setHint("SPOT: crops of the candidates, label: matched to a curated spot. SPOT_AND_PAIRS: also pairs of candidates linked / not linked in the curation (balanced), with an auxiliary loss on the vectors so that the vectors of linked spots are similar. RANKING: for each curated link, the linked spot must be closer in vector space to the spot of the previous frame than the other curated spots nearby (softmax cross-entropy), with the spot loss on the candidates; useful only where curated spots are often close to each other");
     BoundedNumberParameter nInputs = new BoundedNumberParameter("Input Channels", 0, 1, 1, null).setHint("Number of input channels: (1 + additional channels) x (3 if temporal channels, else 1) + (2 if availability channels). Must be consistent with the extraction");
     ArrayNumberParameter filters = new ArrayNumberParameter("Filters", 2, new BoundedNumberParameter("Filters", 0, 32, 4, 1024)).setValue(32, 64, 128).setHint("Number of filters of the 3 levels of the encoder (two downsamplings)");
     BoundedNumberParameter denseUnits = new BoundedNumberParameter("Dense Units", 0, 128, 8, 2048).setHint("Units of the dense layer after the encoder");
-    BoundedNumberParameter vectorDim = new BoundedNumberParameter("Vector Dimension", 0, 0, 0, 256).setHint("Dimension of the similarity vector of the spot returned as second output, e.g. for the link model (0: no vector output, default). Required by the SPOT_AND_PAIRS mode");
+    BoundedNumberParameter vectorDim = new BoundedNumberParameter("Vector Dimension", 0, 0, 0, 256).setHint("Dimension of the similarity vector of the spot returned as second output, e.g. for the link model (0: no vector output, default). Required by the SPOT_AND_PAIRS and RANKING modes");
     BoundedNumberParameter nHead = new BoundedNumberParameter("Head Layers", 0, 0, 0, 8).setHint("Number of dense layers before the logit (with a vector: between the vector layer and the logit; 0: the logit is linear in the vector)");
     BoundedNumberParameter headUnits = new BoundedNumberParameter("Head Units", 0, 32, 4, 1024);
     BooleanParameter circularMask = new BooleanParameter("Circular Mask", true).setHint("The input is multiplied by a disk of diameter the crop size (circular context)");
@@ -64,11 +65,15 @@ public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, D
     PythonGroupParameter architecture = new PythonGroupParameter("Architecture", "model_architecture", nInputs, filters, denseUnits, vectorDim, nHead, headUnits, circularMask, normalization, activation);
 
     EnumChoiceParameter<PAIR_LOSS> pairLoss = new EnumChoiceParameter<>("Pair Loss", PAIR_LOSS.values(), PAIR_LOSS.PAIR_LOGISTIC).setHint("SPOT_AND_PAIRS mode. PAIR_LOGISTIC: P(link) = sigmoid(w0 - w1 x |va - vb|²), binary cross-entropy on the pair label (same form as the link model). CONTRASTIVE: contrastive loss with margin on L2-normalized vectors");
-    BoundedNumberParameter pairWeight = new BoundedNumberParameter("Pair Loss Weight", 3, 1, 0, null);
+    BoundedNumberParameter pairWeight = new BoundedNumberParameter("Pair Loss Weight", 3, 1, 0, null).setHint("SPOT_AND_PAIRS and RANKING modes: weight of the vector loss relative to the spot loss");
     BoundedNumberParameter contrastiveMargin = new BoundedNumberParameter("Contrastive Margin", 3, 1, 0, null).setHint("CONTRASTIVE only");
-    BoundedNumberParameter maxGap = new BoundedNumberParameter("Max Gap", 0, 3, 0, null).setHint("Maximal number of missing frames between the two spots of a pair");
+    BoundedNumberParameter maxGap = new BoundedNumberParameter("Max Gap", 0, 3, 0, null).setHint("SPOT_AND_PAIRS and RANKING modes: maximal number of missing frames between the two spots of a pair / link");
     BoundedNumberParameter negativeRadius = new BoundedNumberParameter("Negative Radius", 2, 15, 0, null).setHint("Non-linked pairs: maximal distance (pixels) between the two candidates");
     ArrayNumberParameter negativeProportions = new ArrayNumberParameter("Negative Proportions", 2, new BoundedNumberParameter("Proportion", 3, 1, 0, null)).setValue(0.5, 0.3, 0.2).setHint("Proportions of the non-linked pairs: true-true (two curated spots of different tracks), true-false, false-false");
+    BoundedNumberParameter rankRadius = new BoundedNumberParameter("Rank Radius", 2, 12, 0, null).setHint("RANKING mode: competitors of a link are the other curated spots within this distance (pixels) of the spot of the previous frame, plus <em>Rank Radius Per Gap</em> per missing frame");
+    BoundedNumberParameter rankRadiusPerGap = new BoundedNumberParameter("Rank Radius Per Gap", 2, 6, 0, null).setHint("RANKING mode: added to <em>Rank Radius</em> for each missing frame of the link");
+    BoundedNumberParameter rankMaxCompetitors = new BoundedNumberParameter("Rank Max Competitors", 0, 4, 1, null).setHint("RANKING mode: maximal number of competitors per link (drawn at random at each batch when there are more)");
+    BoundedNumberParameter rankGroupBatchSize = new BoundedNumberParameter("Rank Group Batch Size", 0, 64, 1, null).setHint("RANKING mode: number of links (with their competitors) per batch, in addition to the candidate batch");
     EnumChoiceParameter<CALIBRATION> calibration = new EnumChoiceParameter<>("Calibration", CALIBRATION.values(), CALIBRATION.PLATT).setHint("Calibration of the logit on the validation candidates, included in the exported model: PLATT: a x logit + b; TEMPERATURE: logit / T");
     BoundedNumberParameter validationFraction = new BoundedNumberParameter("Validation Fraction", 3, 0.15, 0, 0.9).setHint("Fraction of the training tracks used for validation (early stopping and calibration)");
     BooleanParameter rotate = new BooleanParameter("Rotate", true).setHint("Random rotations (any angle, then central crop) and flips");
@@ -76,7 +81,7 @@ public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, D
     BoundedNumberParameter normJitter = new BoundedNumberParameter("Normalization Jitter", 3, 0.1, 0, null).setHint("Random relative perturbation of the background normalization: I' = I x (1 + e1) + e2, e1, e2 uniform in [-v, v]");
     BoundedNumberParameter noise = new BoundedNumberParameter("Noise", 3, 0.05, 0, null).setHint("Standard deviation of additive gaussian noise (normalized units)");
     BooleanParameter balancePositives = new BooleanParameter("Balance Classes", false).setHint("SPOT mode: over-samples positives so that batches are balanced (the calibration corrects the prior)");
-    PythonGroupParameter spotParameters = new PythonGroupParameter("Spot Class Parameters", "spot_parameters", mode, pairLoss, pairWeight, contrastiveMargin, maxGap, negativeRadius, negativeProportions, calibration, validationFraction, balancePositives, rotate, shift, normJitter, noise);
+    PythonGroupParameter spotParameters = new PythonGroupParameter("Spot Class Parameters", "spot_parameters", mode, pairLoss, pairWeight, contrastiveMargin, maxGap, negativeRadius, negativeProportions, rankRadius, rankRadiusPerGap, rankMaxCompetitors, rankGroupBatchSize, calibration, validationFraction, balancePositives, rotate, shift, normJitter, noise);
 
     BooleanParameter mixedPrecision = TrainingConfigurationParameter.getMixedPrecisionParameter(false);
     EnumChoiceParameter<TrainingConfigurationParameter.EXPORT_PRECISION> exportPrecision = TrainingConfigurationParameter.getExportPrecisionParameter();
