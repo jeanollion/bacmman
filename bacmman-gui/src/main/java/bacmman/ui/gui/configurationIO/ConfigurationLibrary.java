@@ -6,6 +6,7 @@ import bacmman.configuration.experiment.Experiment;
 import bacmman.configuration.experiment.Position;
 import bacmman.configuration.experiment.Structure;
 import bacmman.configuration.parameters.ContainerParameter;
+import bacmman.configuration.parameters.ListParameter;
 import bacmman.configuration.parameters.Parameter;
 import bacmman.configuration.parameters.ParameterUtils;
 import bacmman.core.RepositoryGateway;
@@ -1083,7 +1084,7 @@ public class ConfigurationLibrary {
         if (!repoMode || currentMode == null) return;
         if (gistsA == null) fetchGistsA();
         if (localSelector == null) {
-            localSelector = new ConfigurationGistTreeGenerator(gistsA, currentMode, (g, oc) -> onSelect(sideA, g, oc));
+            localSelector = new ConfigurationGistTreeGenerator(gistsA, currentMode, (g, oc) -> onSelect(sideA, g, oc)).setContextMenu((n, menu) -> addLibraryItemMenu(sideA, menu));
             localGistSelectorJSP.setViewportView(localSelector.getTree());
             updateLocalConfigTree(null, -1);
         } else {
@@ -2100,7 +2101,7 @@ public class ConfigurationLibrary {
         if (gists == null) fetchGists();
         //if (remoteSelector != null) remoteSelector.flush();
         if (remoteSelector == null) {
-            remoteSelector = new ConfigurationGistTreeGenerator(gists, currentMode, (g, oc) -> onSelect(sideB, g, oc));
+            remoteSelector = new ConfigurationGistTreeGenerator(gists, currentMode, (g, oc) -> onSelect(sideB, g, oc)).setContextMenu((n, menu) -> addLibraryItemMenu(sideB, menu));
             if (remoteSelectorJSP != null) remoteSelectorJSP.setViewportView(remoteSelector.getTree());
             updateRemoteConfigTree(null, -1);
         } else {
@@ -2225,9 +2226,24 @@ public class ConfigurationLibrary {
         }
     }
 
-    // last choices of the user for the mapping of object classes / channels of copies between the two displayed configurations (index 0: copies to the left, 1: to the right). Forgotten when one of the displayed configurations changes
-    final ConfigurationMapping.MappingMemory[] mappingMemories = new ConfigurationMapping.MappingMemory[2];
-    ContainerParameter mappingMemoryLeft, mappingMemoryRight;
+    // last choices of the user for the mapping of object classes / channels of copies between two configurations (index 0: copies to the left, 1: to the right), for each pair of displayed configurations (kept while the library is open)
+    final java.util.Map<List<Object>, ConfigurationMapping.MappingMemory[]> mappingMemories = new java.util.HashMap<>();
+
+    /**
+     * @return identifies the configuration displayed on {@param side}: library item, or dataset / original configuration
+     */
+    Object displayedKey(Side side) {
+        ConfigurationTreeGenerator g = side.a ? localConfig : remoteConfig;
+        if (g == null) return null;
+        if (side.displayed != null) return "item:" + side.displayed.getID();
+        return g.getExperiment() != null ? new IdentityKey(g.getExperiment()) : new IdentityKey(g.getRoot());
+    }
+    static class IdentityKey {
+        final Object o;
+        IdentityKey(Object o) {this.o = o;}
+        @Override public boolean equals(Object other) {return other instanceof IdentityKey && ((IdentityKey) other).o == o;}
+        @Override public int hashCode() {return System.identityHashCode(o);}
+    }
 
     /**
      * @param toLeft direction of the copy
@@ -2235,16 +2251,125 @@ public class ConfigurationLibrary {
      */
     ConfigurationMapping.MappingMemory mappingMemory(boolean toLeft) {
         if (localConfig == null || remoteConfig == null) return null;
-        if (localConfig.getRoot() != mappingMemoryLeft || remoteConfig.getRoot() != mappingMemoryRight) { // another configuration is displayed: choices are forgotten
-            mappingMemoryLeft = localConfig.getRoot();
-            mappingMemoryRight = remoteConfig.getRoot();
-            mappingMemories[0] = new ConfigurationMapping.MappingMemory();
-            mappingMemories[1] = new ConfigurationMapping.MappingMemory();
+        Object a = displayedKey(sideA), b = displayedKey(sideB);
+        if (a == null || b == null) return null;
+        ConfigurationMapping.MappingMemory[] m = mappingMemories.computeIfAbsent(Arrays.asList(a, b), k -> new ConfigurationMapping.MappingMemory[]{new ConfigurationMapping.MappingMemory(), new ConfigurationMapping.MappingMemory()});
+        return m[toLeft ? 0 : 1];
+    }
+
+    /**
+     * Matches of object classes / channels between the two displayed configurations, given by the user in the last copies (see {@link #mappingMemory(boolean)}): used to compare the lists of object classes and channels
+     * @return index in {@param x} → index in {@param y} (-1: no equivalent), null if {@param x} and {@param y} are not corresponding lists of object classes or channels of the displayed configurations
+     */
+    java.util.Map<Integer, Integer> forcedMatches(ListParameter<?, ?> x, ListParameter<?, ?> y) {
+        if (localConfig == null || remoteConfig == null) return null;
+        Experiment lx = localConfig.getExperiment(), rx = remoteConfig.getExperiment(); // whole configurations, or configurations of the displayed blocks
+        if (lx == null || rx == null || lx == rx) return null;
+        boolean xLeft;
+        if (ParameterUtils.getExperiment(x) == lx && ParameterUtils.getExperiment(y) == rx) xLeft = true;
+        else if (ParameterUtils.getExperiment(x) == rx && ParameterUtils.getExperiment(y) == lx) xLeft = false;
+        else return null;
+        ListParameter<?, ?> left = xLeft ? x : y, right = xLeft ? y : x;
+        String title;
+        int offL = 0, offR = 0; // channel indices: channels then duplicated channels
+        if (left == lx.getStructures() && right == rx.getStructures()) title = ConfigurationMapping.OBJECT_CLASSES;
+        else if (left == lx.getChannelImages() && right == rx.getChannelImages()) title = ConfigurationMapping.CHANNELS;
+        else if (left == lx.getChannelImagesDuplicated() && right == rx.getChannelImagesDuplicated()) {
+            title = ConfigurationMapping.CHANNELS;
+            offL = lx.getChannelImages().getChildCount();
+            offR = rx.getChannelImages().getChildCount();
+        } else return null;
+        int nL = left.getChildCount(), nR = right.getChildCount();
+        java.util.Map<Integer, Integer> lr = new java.util.HashMap<>();
+        java.util.Set<Integer> takenR = new java.util.HashSet<>();
+        ConfigurationMapping.MappingMemory toRight = mappingMemory(false), toLeft = mappingMemory(true);
+        if (toRight != null) { // copies from left to right: left index → right index
+            for (java.util.Map.Entry<Integer, Integer> e : toRight.getChoices(title).entrySet()) {
+                int l = e.getKey() - offL;
+                if (l < 0 || l >= nL || lr.containsKey(l)) continue;
+                if (e.getValue() == null) {
+                    lr.put(l, -1);
+                    continue;
+                }
+                int r = e.getValue() - offR;
+                if (r < 0 || r >= nR || takenR.contains(r)) continue;
+                lr.put(l, r);
+                takenR.add(r);
+            }
         }
-        return mappingMemories[toLeft ? 0 : 1];
+        if (toLeft != null) { // copies from right to left: right index → left index
+            for (java.util.Map.Entry<Integer, Integer> e : toLeft.getChoices(title).entrySet()) {
+                int r = e.getKey() - offR;
+                if (r < 0 || r >= nR || takenR.contains(r) || e.getValue() == null) continue;
+                int l = e.getValue() - offL;
+                if (l < 0 || l >= nL || lr.containsKey(l)) continue;
+                lr.put(l, r);
+                takenR.add(r);
+            }
+        }
+        if (xLeft) return lr;
+        java.util.Map<Integer, Integer> rl = new java.util.HashMap<>();
+        lr.forEach((l, r) -> { if (r >= 0) rl.put(r, l); });
+        return rl;
+    }
+
+    /**
+     * Right-click menu of an item of the library (displayed on {@param side})
+     */
+    void addLibraryItemMenu(Side side, javax.swing.JPopupMenu menu) {
+        javax.swing.JMenuItem matching = new javax.swing.JMenuItem("Object Class / Channel Matching...");
+        matching.setToolTipText(bacmman.plugins.Hint.formatHint("Choose which object class / channel of the other configuration corresponds to each object class / channel of this item. The choices are used to compare the two configurations (corresponding items are compared with each other, instead of items at the same position) and are proposed when copying from one configuration to the other.<br />By default: same name, or same index without names", true));
+        ConfigurationTreeGenerator self = side.a ? localConfig : remoteConfig, other = side.a ? remoteConfig : localConfig;
+        matching.setEnabled(self != null && other != null && self.getExperiment() != null && other.getExperiment() != null && self.getExperiment() != other.getExperiment());
+        matching.addActionListener(ae -> editMatching(side));
+        menu.add(matching);
+    }
+
+    /**
+     * Dialog to choose the object classes / channels of the configuration displayed on the other side that correspond to those of the configuration displayed on {@param side}. Choices are stored in the mapping memories of copies (both directions)
+     */
+    void editMatching(Side side) {
+        ConfigurationTreeGenerator self = side.a ? localConfig : remoteConfig, other = side.a ? remoteConfig : localConfig;
+        if (self == null || other == null) return;
+        Experiment source = self.getExperiment(), target = other.getExperiment();
+        if (source == null || target == null) return;
+        ConfigurationMapping.MappingMemory out = mappingMemory(!side.a), in = mappingMemory(side.a); // copies from this side / to this side
+        if (out == null || in == null) return;
+        List<bacmman.utils.IndexMapping> mappings = new ArrayList<>(2);
+        int nOC = source.getStructureCount(), nC = source.getChannelImageCount(true);
+        if (nOC > 0) mappings.add(ConfigurationMapping.objectClasses(source, target, java.util.stream.IntStream.range(0, nOC).boxed().collect(Collectors.toList())));
+        if (nC > 0) mappings.add(ConfigurationMapping.channels(source, target, java.util.stream.IntStream.range(0, nC).boxed().collect(Collectors.toList())));
+        if (mappings.isEmpty()) return;
+        // current choices: those of copies from this side, then the inverse of those of copies to this side
+        for (bacmman.utils.IndexMapping m : mappings) {
+            for (java.util.Map.Entry<Integer, Integer> e : in.getChoices(m.title).entrySet()) {
+                Integer s = e.getValue();
+                if (s != null && m.getRows().contains(s) && e.getKey() < m.getCandidates().size()) m.set(s, e.getKey());
+            }
+        }
+        out.restore(new ConfigurationMapping.CopyMapping(mappings));
+        String thisName = side.displayed != null ? side.displayed.name() : "the dataset";
+        String message = "Choose the object class / channel of the other configuration that corresponds to each object class / channel of " + thisName + " (by default: same name).<br>"
+                + "Corresponding items are compared with each other in the library, and the choices are proposed when copying from one configuration to the other.";
+        if (!MappingPanel.showDialog(mainPanel, "Matching of object classes and channels", message, mappings, "OK")) return;
+        for (bacmman.utils.IndexMapping m : mappings) {
+            for (java.util.Map.Entry<Integer, Integer> e : m.getMapping().entrySet()) {
+                int s = e.getKey();
+                Integer t = e.getValue();
+                out.setChoice(m.title, s, t);
+                in.removeTarget(m.title, s);
+                if (t != null) in.setChoice(m.title, t, s);
+            }
+        }
+        updateCompareParameters();
+        if (localConfig != null) localConfig.getTree().repaint();
+        if (remoteConfig != null) remoteConfig.getTree().repaint();
+        if (bacmmanLogger != null) bacmmanLogger.setMessage("Matching of object classes / channels set");
     }
 
     private void updateCompareParameters() {
+        if (localConfig != null) localConfig.setForcedMatches(this::forcedMatches);
+        if (remoteConfig != null) remoteConfig.setForcedMatches(this::forcedMatches);
         if (localConfig != null) localConfig.setMappingMemory(source -> remoteConfig != null && source == remoteConfig ? mappingMemory(true) : null);
         if (remoteConfig != null) remoteConfig.setMappingMemory(source -> localConfig != null && source == localConfig ? mappingMemory(false) : null);
         if (localConfig == null || remoteConfig == null || !localConfig.getRoot().getClass().equals(remoteConfig.getRoot().getClass())) {

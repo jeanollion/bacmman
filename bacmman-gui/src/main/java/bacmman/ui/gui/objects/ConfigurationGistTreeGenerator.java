@@ -78,6 +78,14 @@ public class ConfigurationGistTreeGenerator {
         updateTree(gists, type, true);
     }
 
+    BiConsumer<GistTreeNode, javax.swing.JPopupMenu> contextMenu;
+    /**
+     * @param contextMenu fills the right-click menu of an item (the item is selected before)
+     */
+    public ConfigurationGistTreeGenerator setContextMenu(BiConsumer<GistTreeNode, javax.swing.JPopupMenu> contextMenu) {
+        this.contextMenu = contextMenu;
+        return this;
+    }
     public JTree getTree() {
         if (tree==null) generateTree();
         return tree;
@@ -243,6 +251,19 @@ public class ConfigurationGistTreeGenerator {
         ToolTipManager.sharedInstance().registerComponent(tree); // add tool tips to the tree
         setNullToolTipDelays(tree);
         tree.addTreeSelectionListener(e -> displaySelectedConfiguration());
+        tree.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                if (!javax.swing.SwingUtilities.isRightMouseButton(e) || contextMenu == null) return;
+                TreePath path = tree.getPathForLocation(e.getX(), e.getY());
+                if (path == null || !(path.getLastPathComponent() instanceof GistTreeNode)) return;
+                if (!path.equals(tree.getSelectionPath())) tree.setSelectionPath(path); // the item is displayed
+                if (!path.equals(tree.getSelectionPath())) return; // selection refused (e.g. unsaved modifications kept)
+                javax.swing.JPopupMenu menu = new javax.swing.JPopupMenu();
+                contextMenu.accept((GistTreeNode) path.getLastPathComponent(), menu);
+                if (menu.getComponentCount() > 0) menu.show(tree, e.getX(), e.getY());
+            }
+        });
         tree.setShowsRootHandles(true);
         tree.setRootVisible(false);
         tree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);

@@ -105,4 +105,14 @@ public abstract class ObjectClassOrChannelParameter<T extends ObjectClassOrChann
         return (T)this;
     }
     
+
+    /**
+     * When the configurations of two datasets are compared, the selections are compared through the correspondence of their object classes / channels, if any (see {@link IndexCorrespondence})
+     */
+    @Override
+    public boolean sameContent(Parameter other) {
+        Boolean same = IndexCorrespondence.sameSelection(this, other);
+        if (same != null) return same;
+        return super.sameContent(other);
+    }
 }

@@ -328,6 +328,13 @@ public class ConfigurationTreeGenerator {
     // alignment of the lists of this configuration with the lists of the compared configuration: invalidated when one of the configurations is modified
     private final ListAlignment.Cache alignmentCache = new ListAlignment.Cache();
     private Object[] alignmentCacheState;
+    /**
+     * @param forcedMatches matches imposed between items of lists of this configuration and of the compared configuration (e.g. mapping of object classes / channels given by the user), see {@link ListAlignment.Cache#setForcedMatches(java.util.function.BiFunction)}
+     */
+    public void setForcedMatches(BiFunction<ListParameter<?, ?>, ListParameter<?, ?>, java.util.Map<Integer, Integer>> forcedMatches) {
+        alignmentCache.setForcedMatches(forcedMatches);
+        if (tree != null) tree.repaint();
+    }
     protected ListAlignment.Cache getAlignmentCache() {
         Object otherModel = compareTree == null ? null : compareTree.getModel();
         Object[] state = new Object[]{rootParameter, treeModel == null ? -1L : treeModel.getModificationCount(), otherModel == null ? null : ((javax.swing.tree.TreeModel)otherModel).getRoot(), otherModel instanceof ConfigurationTreeModel ? ((ConfigurationTreeModel)otherModel).getModificationCount() : -1L};
@@ -336,6 +343,61 @@ public class ConfigurationTreeGenerator {
             alignmentCacheState = state;
         }
         return alignmentCache;
+    }
+
+    /**
+     * @return correspondence of the object classes / channels of this configuration and of the compared configuration (alignment of the lists, and matches given by the user), null if none or identity
+     */
+    protected IndexCorrespondence getIndexCorrespondence() {
+        if (compareTree == null) return null;
+        Object otherRoot = compareTree.getModel().getRoot();
+        if (!(otherRoot instanceof Parameter)) return null;
+        Experiment xp = experiment != null ? experiment : ParameterUtils.getExperiment(rootParameter);
+        return IndexCorrespondence.fromAlignment(xp, ParameterUtils.getExperiment((Parameter) otherRoot), getAlignmentCache());
+    }
+
+    /**
+     * Comparison of {@param p} with its equivalent in the compared configuration (or with the pre-processing template)
+     */
+    protected TransparentTreeCellRenderer.COMPARISON compareWithOtherConfiguration(Parameter p) {
+        Predicate<Parameter> isPositionListPredicate = pp->pp instanceof ListParameter && pp.getName().equals("Pre-Processing for all Positions");
+        boolean isPosition = rootParameter instanceof Experiment && (ParameterUtils.testInParents(isPositionListPredicate, p, true));
+        ListAlignment.Cache cache = getAlignmentCache();
+        BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> compare = (root, otherRoot) -> { // equivalent of p in otherRoot is looked for, items of lists are matched so that an inserted / deleted item does not make the following items different
+            ListAlignment.Correspondence c = ListAlignment.getCorrespondingParameter(root, otherRoot, p, cache);
+            if (c.counterpart == null) return c.absentFromList ? TransparentTreeCellRenderer.COMPARISON.ABSENT : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
+            return p.sameContent(c.counterpart) ? TransparentTreeCellRenderer.COMPARISON.SAME : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
+        };
+        BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> pipelineDiffers = (pp, template) -> {
+            boolean differ;
+            if (pp instanceof Position) differ = !((Position)p).getPreProcessingChain().getTransformations().sameContent(template);
+            else if (pp instanceof PreProcessingChain) differ = !((PreProcessingChain)p).getTransformations().sameContent(template);
+            else if (isPositionListPredicate.test(pp)) differ = ((ListParameter)pp).getActivatedChildren().stream().anyMatch(ppp->!((Position)ppp).getPreProcessingChain().getTransformations().sameContent(template));
+            else { // element of preprocessing pipeline: look for equivalent in template
+                PreProcessingChain ppchain = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
+                if (ppchain==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+                if (ParameterUtils.getPath(ppchain.getTransformations(), p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+                return compare.apply(ppchain.getTransformations(), template);
+            }
+            return differ ? TransparentTreeCellRenderer.COMPARISON.DIFFERENT : TransparentTreeCellRenderer.COMPARISON.SAME;
+        };
+        if (compareTree==null) {
+            if (isPosition) { // compare position to local template
+                Parameter template = ((Experiment)rootParameter).getPreProcessingTemplate().getTransformations();
+                return pipelineDiffers.apply(p, template);
+            }
+            return TransparentTreeCellRenderer.COMPARISON.SAME;
+        }
+        Parameter localRoot = rootParameter;
+        Parameter remoteRoot = (ContainerParameter)compareTree.getModel().getRoot();
+        if (useTemplateForPreProcessingChains && isPosition && remoteRoot instanceof Experiment) { // compare local pre-processing chain to remote pre-processing chain
+            remoteRoot = ((Experiment)remoteRoot).getPreProcessingTemplate().getTransformations();
+            localRoot = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
+            if (localRoot!=null) localRoot = ((PreProcessingChain)localRoot).getTransformations();
+            else return pipelineDiffers.apply(p, remoteRoot); // parameter is before pre-processing pipeline
+        }
+        if (ParameterUtils.getPath(localRoot, p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+        return compare.apply(localRoot, remoteRoot);
     }
 
     private void generateTree() {
@@ -371,46 +433,7 @@ public class ConfigurationTreeGenerator {
         tree.setShowsRootHandles(showRootHandle);
         tree.setRootVisible(rootVisible); //!(rootParameter instanceof Experiment) &&
         tree.getSelectionModel().setSelectionMode(TreeSelectionModel.CONTIGUOUS_TREE_SELECTION);
-        DefaultTreeCellRenderer renderer = TransparentTreeCellRenderer.comparing(()->expertMode, p -> { // compare tree
-            Predicate<Parameter> isPositionListPredicate = pp->pp instanceof ListParameter && pp.getName().equals("Pre-Processing for all Positions");
-            boolean isPosition = rootParameter instanceof Experiment && (ParameterUtils.testInParents(isPositionListPredicate, p, true));
-            ListAlignment.Cache cache = getAlignmentCache();
-            BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> compare = (root, otherRoot) -> { // equivalent of p in otherRoot is looked for, items of lists are matched so that an inserted / deleted item does not make the following items different
-                ListAlignment.Correspondence c = ListAlignment.getCorrespondingParameter(root, otherRoot, p, cache);
-                if (c.counterpart == null) return c.absentFromList ? TransparentTreeCellRenderer.COMPARISON.ABSENT : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
-                return p.sameContent(c.counterpart) ? TransparentTreeCellRenderer.COMPARISON.SAME : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
-            };
-            BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> pipelineDiffers = (pp, template) -> {
-                boolean differ;
-                if (pp instanceof Position) differ = !((Position)p).getPreProcessingChain().getTransformations().sameContent(template);
-                else if (pp instanceof PreProcessingChain) differ = !((PreProcessingChain)p).getTransformations().sameContent(template);
-                else if (isPositionListPredicate.test(pp)) differ = ((ListParameter)pp).getActivatedChildren().stream().anyMatch(ppp->!((Position)ppp).getPreProcessingChain().getTransformations().sameContent(template));
-                else { // element of preprocessing pipeline: look for equivalent in template
-                    PreProcessingChain ppchain = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
-                    if (ppchain==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
-                    if (ParameterUtils.getPath(ppchain.getTransformations(), p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
-                    return compare.apply(ppchain.getTransformations(), template);
-                }
-                return differ ? TransparentTreeCellRenderer.COMPARISON.DIFFERENT : TransparentTreeCellRenderer.COMPARISON.SAME;
-            };
-            if (compareTree==null) {
-                if (isPosition) { // compare position to local template
-                    Parameter template = ((Experiment)rootParameter).getPreProcessingTemplate().getTransformations();
-                    return pipelineDiffers.apply(p, template);
-                }
-                return TransparentTreeCellRenderer.COMPARISON.SAME;
-            }
-            Parameter localRoot = rootParameter;
-            Parameter remoteRoot = (ContainerParameter)compareTree.getModel().getRoot();
-            if (useTemplateForPreProcessingChains && isPosition && remoteRoot instanceof Experiment) { // compare local pre-processing chain to remote pre-processing chain
-                remoteRoot = ((Experiment)remoteRoot).getPreProcessingTemplate().getTransformations();
-                localRoot = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
-                if (localRoot!=null) localRoot = ((PreProcessingChain)localRoot).getTransformations();
-                else return pipelineDiffers.apply(p, remoteRoot); // parameter is before pre-processing pipeline
-            }
-            if (ParameterUtils.getPath(localRoot, p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
-            return compare.apply(localRoot, remoteRoot);
-        });
+        DefaultTreeCellRenderer renderer = TransparentTreeCellRenderer.comparing(()->expertMode, p -> IndexCorrespondence.compare(getIndexCorrespondence(), () -> compareWithOtherConfiguration(p))); // object classes / channels selected by parameters are compared through the correspondence of the object classes / channels of both configurations
         Icon icon = null;
         renderer.setLeafIcon(icon);
         renderer.setClosedIcon(icon);

@@ -58,6 +58,42 @@ public class ListAlignment {
     }
 
     /**
+     * @param forced matches imposed (e.g. given by the user): index in {@param a} → index in {@param b}, -1: no equivalent. null or empty: none. Other items are matched with {@link #match(List, List, boolean)}
+     */
+    public static int[][] match(List<? extends Parameter> a, List<? extends Parameter> b, boolean ordered, Map<Integer, Integer> forced) {
+        if (forced == null || forced.isEmpty()) return match(a, b, ordered);
+        int n = a.size(), m = b.size();
+        int[] aToB = new int[n], bToA = new int[m];
+        java.util.Arrays.fill(aToB, -1);
+        java.util.Arrays.fill(bToA, -1);
+        boolean[] fixedA = new boolean[n];
+        for (Map.Entry<Integer, Integer> e : forced.entrySet()) {
+            int i = e.getKey(), j = e.getValue() == null ? -1 : e.getValue();
+            if (i < 0 || i >= n || fixedA[i]) continue;
+            if (j >= 0 && (j >= m || bToA[j] >= 0)) continue;
+            fixedA[i] = true;
+            if (j >= 0) {
+                aToB[i] = j;
+                bToA[j] = i;
+            }
+        }
+        List<Integer> freeA = new java.util.ArrayList<>(), freeB = new java.util.ArrayList<>();
+        for (int i = 0; i < n; ++i) if (!fixedA[i]) freeA.add(i);
+        for (int j = 0; j < m; ++j) if (bToA[j] < 0) freeB.add(j);
+        List<Parameter> subA = new java.util.ArrayList<>(), subB = new java.util.ArrayList<>();
+        for (int i : freeA) subA.add(a.get(i));
+        for (int j : freeB) subB.add(b.get(j));
+        int[] sub = match(subA, subB, ordered)[0];
+        for (int k = 0; k < sub.length; ++k) {
+            if (sub[k] < 0) continue;
+            int i = freeA.get(k), j = freeB.get(sub[k]);
+            aToB[i] = j;
+            bToA[j] = i;
+        }
+        return new int[][]{aToB, bToA};
+    }
+
+    /**
      * Items can be matched in any order: identical items are matched first, then items of the same kind, then items of the same class. Among candidates of the same similarity, the closest index is chosen.
      * @return two arrays: index in {@param b} of the item matched with each item of {@param a} (-1 if none), and index in {@param a} of the item matched with each item of {@param b}
      */
@@ -126,13 +162,24 @@ public class ListAlignment {
      */
     public static class Cache {
         final Map<Parameter, Map<Parameter, int[]>> alignments = new IdentityHashMap<>();
+        java.util.function.BiFunction<ListParameter<?, ?>, ListParameter<?, ?>, Map<Integer, Integer>> forcedMatches;
+
+        /**
+         * @param forcedMatches matches imposed between the items of two lists (see {@link #match(List, List, boolean, Map)}), e.g. mapping of object classes / channels given by the user. Must return consistent results when arguments are swapped. null: none
+         */
+        public synchronized void setForcedMatches(java.util.function.BiFunction<ListParameter<?, ?>, ListParameter<?, ?>, Map<Integer, Integer>> forcedMatches) {
+            this.forcedMatches = forcedMatches;
+            alignments.clear();
+        }
 
         public synchronized int[] get(ListParameter<?, ?> a, ListParameter<?, ?> b) {
             Map<Parameter, int[]> m = alignments.get(a);
             if (m != null && m.containsKey(b)) return m.get(b);
             boolean swap = System.identityHashCode(a) > System.identityHashCode(b);
             boolean ordered = ordered(a, b);
-            int[][] al = swap ? match(b.getChildren(), a.getChildren(), ordered) : match(a.getChildren(), b.getChildren(), ordered);
+            ListParameter<?, ?> first = swap ? b : a, second = swap ? a : b;
+            Map<Integer, Integer> forced = forcedMatches == null ? null : forcedMatches.apply(first, second);
+            int[][] al = match(first.getChildren(), second.getChildren(), ordered, forced);
             int[] aToB = swap ? al[1] : al[0], bToA = swap ? al[0] : al[1];
             alignments.computeIfAbsent(a, k -> new IdentityHashMap<>()).put(b, aToB);
             alignments.computeIfAbsent(b, k -> new IdentityHashMap<>()).put(a, bToA);

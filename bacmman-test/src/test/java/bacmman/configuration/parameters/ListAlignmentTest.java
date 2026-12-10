@@ -82,6 +82,74 @@ public class ListAlignmentTest {
     }
 
     @Test
+    public void forcedMatches() {
+        SimpleListParameter<TextParameter> a = list("a", "b", "c"), b = list("x", "y", "c");
+        java.util.Map<Integer, Integer> forced = new java.util.HashMap<>();
+        forced.put(0, 1); // given by the user: crosses the order
+        forced.put(1, 0);
+        assertArrayEquals(new int[]{1, 0, 2}, ListAlignment.match(a.getChildren(), b.getChildren(), true, forced)[0]);
+        forced.clear();
+        forced.put(0, -1); // a has no equivalent: b is aligned with the remaining items
+        assertArrayEquals(new int[]{-1, 0, 2}, ListAlignment.match(a.getChildren(), b.getChildren(), true, forced)[0]);
+        // cache: same result whatever the order of the arguments
+        java.util.Map<Integer, Integer> ab = new java.util.HashMap<>(), ba = new java.util.HashMap<>();
+        ab.put(0, 1); ab.put(1, 0);
+        ba.put(1, 0); ba.put(0, 1);
+        ListAlignment.Cache cache = new ListAlignment.Cache();
+        cache.setForcedMatches((x, y) -> x == a ? ab : ba);
+        assertArrayEquals(new int[]{1, 0, 2}, cache.get(a, b));
+        assertArrayEquals(new int[]{1, 0, 2}, cache.get(b, a));
+        ListAlignment.Correspondence c = ListAlignment.getCorrespondingParameter(a, b, a.getChildAt(0), cache);
+        assertSame(b.getChildAt(1), c.counterpart);
+    }
+
+    @Test
+    public void mappingMemoryChoices() {
+        bacmman.configuration.experiment.ConfigurationMapping.MappingMemory m = new bacmman.configuration.experiment.ConfigurationMapping.MappingMemory();
+        String t = bacmman.configuration.experiment.ConfigurationMapping.OBJECT_CLASSES;
+        m.setChoice(t, 0, 2);
+        m.setChoice(t, 1, null);
+        assertEquals(Integer.valueOf(2), m.getChoices(t).get(0));
+        assertTrue(m.getChoices(t).containsKey(1));
+        assertNull(m.getChoices(t).get(1));
+        m.removeTarget(t, 2);
+        assertFalse(m.getChoices(t).containsKey(0));
+        m.removeChoice(t, 1);
+        assertTrue(m.getChoices(t).isEmpty());
+    }
+
+    @Test
+    public void objectClassSelectionsComparedThroughCorrespondence() {
+        bacmman.configuration.experiment.Experiment a = new bacmman.configuration.experiment.Experiment("A", new Structure("a", -1, 0), new Structure("b", -1, 0), new Structure("c", -1, 0));
+        bacmman.configuration.experiment.Experiment b = new bacmman.configuration.experiment.Experiment("B", new Structure("a", -1, 0), new Structure("c", -1, 0));
+        a.addMeasurement(new bacmman.plugins.plugins.measurements.ObjectInclusionCount(0, 2, 50)); // counts c in a
+        b.addMeasurement(new bacmman.plugins.plugins.measurements.ObjectInclusionCount(0, 1, 50)); // counts c in a
+        Parameter ma = a.getMeasurements().getChildAt(0), mb = b.getMeasurements().getChildAt(0);
+        assertFalse(ma.sameContent(mb)); // indices differ
+        ListAlignment.Cache cache = new ListAlignment.Cache();
+        IndexCorrespondence c = IndexCorrespondence.fromAlignment(a, b, cache);
+        assertNotNull(c);
+        assertArrayEquals(new int[]{0, -1, 1}, c.objectClassesAtoB);
+        assertTrue(IndexCorrespondence.compare(c, () -> ma.sameContent(mb)));
+        assertTrue(IndexCorrespondence.compare(c, () -> mb.sameContent(ma))); // both directions
+        assertFalse(ma.sameContent(mb)); // no correspondence outside of the comparison
+        // a measurement selecting b (no equivalent in B) differs
+        a.addMeasurement(new bacmman.plugins.plugins.measurements.ObjectInclusionCount(0, 1, 50));
+        b.addMeasurement(new bacmman.plugins.plugins.measurements.ObjectInclusionCount(0, 1, 50));
+        Parameter ma2 = a.getMeasurements().getChildAt(1), mb2 = b.getMeasurements().getChildAt(1);
+        assertTrue(ma2.sameContent(mb2));
+        assertFalse(IndexCorrespondence.compare(c, () -> ma2.sameContent(mb2)));
+        // forced matches (given by the user) are used
+        java.util.Map<Integer, Integer> forced = new java.util.HashMap<>();
+        forced.put(1, 1); // b of A corresponds to c of B
+        ListAlignment.Cache forcedCache = new ListAlignment.Cache();
+        forcedCache.setForcedMatches((x, y) -> x == a.getStructures() ? forced : (y == a.getStructures() ? java.util.Collections.singletonMap(1, 1) : null));
+        IndexCorrespondence cf = IndexCorrespondence.fromAlignment(a, b, forcedCache);
+        assertEquals(1, cf.objectClassesAtoB[1]);
+        assertTrue(IndexCorrespondence.compare(cf, () -> ma2.sameContent(mb2)));
+    }
+
+    @Test
     public void namesCompared() {
         assertFalse(new Structure("A").sameContent(new Structure("B")));
         assertTrue(new Structure("A").sameContent(new Structure("A")));

@@ -180,6 +180,39 @@ public class ConfigurationMapping {
         public boolean isEmpty() {
             return choices.isEmpty() && removeUnmapped == null;
         }
+
+        /**
+         * Remembers that {@param source} corresponds to {@param target} (null: no equivalent)
+         * @param title {@link #OBJECT_CLASSES} or {@link #CHANNELS}
+         */
+        public void setChoice(String title, int source, Integer target) {
+            choices.computeIfAbsent(title, t -> new HashMap<>()).put(source, target);
+        }
+
+        /**
+         * Forgets the choice for {@param source}
+         */
+        public void removeChoice(String title, int source) {
+            Map<Integer, Integer> c = choices.get(title);
+            if (c != null) c.remove(source);
+        }
+
+        /**
+         * Forgets the choices whose target is {@param target}
+         */
+        public void removeTarget(String title, int target) {
+            Map<Integer, Integer> c = choices.get(title);
+            if (c != null) c.values().removeIf(v -> v != null && v == target);
+        }
+
+        /**
+         * @param title {@link #OBJECT_CLASSES} or {@link #CHANNELS}
+         * @return remembered choices: index in the copied configuration → index in the destination (null: not mapped)
+         */
+        public Map<Integer, Integer> getChoices(String title) {
+            Map<Integer, Integer> c = choices.get(title);
+            return c == null ? Collections.emptyMap() : Collections.unmodifiableMap(c);
+        }
     }
 
     /**
