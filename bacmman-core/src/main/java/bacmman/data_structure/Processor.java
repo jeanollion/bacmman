@@ -275,8 +275,13 @@ public class Processor {
         }
         List<SegmentedObject> modified = new ArrayList<>();
         if (missingFrames.length>0) {
-            BlankMask mask = position.getMask();
-            if (mask==null) throw new IOException("no pre-processed image found");
+            BlankMask mask;
+            try {
+                mask = position.getMask();
+            } catch (IOException e) {
+                if (roots.isEmpty()) throw e;
+                mask = new BlankMask(roots.get(0).getMask());
+            }
             SegmentedObjectAccessor accessor = dao.getMasterDAO().getAccess();
             for (int f : missingFrames) {
                 SegmentedObject r = accessor.createRoot(f, mask, dao);
