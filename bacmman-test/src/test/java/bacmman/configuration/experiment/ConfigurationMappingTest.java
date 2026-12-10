@@ -148,6 +148,23 @@ public class ConfigurationMappingTest {
     }
 
     @Test
+    public void listenersDoNotModifyCopy() { // ContainerObject: the key name is set to the name of the container class when it is selected
+        Experiment source = xp(new String[]{"Cells", "Spots"}, new int[]{-1, 0});
+        PluginParameter<Measurement> pp = source.getMeasurements().createChildInstance();
+        source.getMeasurements().insert(pp);
+        pp.setPlugin(new bacmman.plugins.plugins.measurements.ContainerObject());
+        ((ObjectClassParameter) pp.getParameters().get(0)).setSelectedClassIdx(1);
+        ((ObjectClassParameter) pp.getParameters().get(1)).setSelectedClassIdx(0);
+        ((bacmman.configuration.parameters.TextParameter) pp.getParameters().get(2)).setValue("MyKey");
+        Experiment target = xp(new String[]{"Root", "Cells", "Spots"}, new int[]{-1, 0, 1});
+        assertTrue(GistConfiguration.copyRemoteToLocal(target, 0, GistConfiguration.TYPE.MEASUREMENTS, source.getMeasurements(), "id", -1, null, null, false, GistConfiguration.LINK_MODE.NONE));
+        PluginParameter<Measurement> copy = target.getMeasurements().getChildAt(0);
+        assertEquals(2, ((ObjectClassParameter) copy.getParameters().get(0)).getSelectedClassIdx());
+        assertEquals(1, ((ObjectClassParameter) copy.getParameters().get(1)).getSelectedClassIdx());
+        assertEquals("MyKey", ((bacmman.configuration.parameters.TextParameter) copy.getParameters().get(2)).getValue());
+    }
+
+    @Test
     public void hierarchy() {
         Experiment target = xp(new String[]{"Cells", "Spots"}, new int[]{-1, 0});
         Experiment source = xp(new String[]{"Spots", "Cells"}, new int[]{-1, 0});
