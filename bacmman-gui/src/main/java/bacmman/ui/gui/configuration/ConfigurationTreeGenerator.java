@@ -325,6 +325,19 @@ public class ConfigurationTreeGenerator {
         else return null;
     }
 
+    // alignment of the lists of this configuration with the lists of the compared configuration: invalidated when one of the configurations is modified
+    private final ListAlignment.Cache alignmentCache = new ListAlignment.Cache();
+    private Object[] alignmentCacheState;
+    protected ListAlignment.Cache getAlignmentCache() {
+        Object otherModel = compareTree == null ? null : compareTree.getModel();
+        Object[] state = new Object[]{rootParameter, treeModel == null ? -1L : treeModel.getModificationCount(), otherModel == null ? null : ((javax.swing.tree.TreeModel)otherModel).getRoot(), otherModel instanceof ConfigurationTreeModel ? ((ConfigurationTreeModel)otherModel).getModificationCount() : -1L};
+        if (alignmentCacheState == null || alignmentCacheState[0] != state[0] || !alignmentCacheState[1].equals(state[1]) || alignmentCacheState[2] != state[2] || !alignmentCacheState[3].equals(state[3])) {
+            alignmentCache.clear();
+            alignmentCacheState = state;
+        }
+        return alignmentCache;
+    }
+
     private void generateTree() {
         treeModel = new ConfigurationTreeModel(rootParameter, this::xpChanged, p->{
             // called when update a tree node that is a plugin parameter
@@ -334,6 +347,11 @@ public class ConfigurationTreeGenerator {
         treeModel.setCompareTree(compareTree);
         treeModel.setExpertMode(expertMode);
         tree = new JTree(treeModel) {
+            @Override
+            public void updateUI() { // called after modifications of the configuration that are not notified to the model (e.g. copy)
+                if (ConfigurationTreeGenerator.this.treeModel != null) ConfigurationTreeGenerator.this.treeModel.contentModified();
+                super.updateUI();
+            }
             @Override
             public String getToolTipText(MouseEvent evt) {
                 if (getRowForLocation(evt.getX(), evt.getY()) == -1) return null;
@@ -353,30 +371,34 @@ public class ConfigurationTreeGenerator {
         tree.setShowsRootHandles(showRootHandle);
         tree.setRootVisible(rootVisible); //!(rootParameter instanceof Experiment) &&
         tree.getSelectionModel().setSelectionMode(TreeSelectionModel.CONTIGUOUS_TREE_SELECTION);
-        DefaultTreeCellRenderer renderer = new TransparentTreeCellRenderer(()->expertMode, p -> { // compare tree
+        DefaultTreeCellRenderer renderer = TransparentTreeCellRenderer.comparing(()->expertMode, p -> { // compare tree
             Predicate<Parameter> isPositionListPredicate = pp->pp instanceof ListParameter && pp.getName().equals("Pre-Processing for all Positions");
             boolean isPosition = rootParameter instanceof Experiment && (ParameterUtils.testInParents(isPositionListPredicate, p, true));
-
-            BiPredicate<Parameter, Parameter> pipelineDiffers = (pp, template) -> {
-                if (pp instanceof Position) return !((Position)p).getPreProcessingChain().getTransformations().sameContent(template);
-                else if (pp instanceof PreProcessingChain) return !((PreProcessingChain)p).getTransformations().sameContent(template);
-                else if (isPositionListPredicate.test(pp)) return ((ListParameter)pp).getActivatedChildren().stream().anyMatch(ppp->!((Position)ppp).getPreProcessingChain().getTransformations().sameContent(template));
+            ListAlignment.Cache cache = getAlignmentCache();
+            BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> compare = (root, otherRoot) -> { // equivalent of p in otherRoot is looked for, items of lists are matched so that an inserted / deleted item does not make the following items different
+                ListAlignment.Correspondence c = ListAlignment.getCorrespondingParameter(root, otherRoot, p, cache);
+                if (c.counterpart == null) return c.absentFromList ? TransparentTreeCellRenderer.COMPARISON.ABSENT : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
+                return p.sameContent(c.counterpart) ? TransparentTreeCellRenderer.COMPARISON.SAME : TransparentTreeCellRenderer.COMPARISON.DIFFERENT;
+            };
+            BiFunction<Parameter, Parameter, TransparentTreeCellRenderer.COMPARISON> pipelineDiffers = (pp, template) -> {
+                boolean differ;
+                if (pp instanceof Position) differ = !((Position)p).getPreProcessingChain().getTransformations().sameContent(template);
+                else if (pp instanceof PreProcessingChain) differ = !((PreProcessingChain)p).getTransformations().sameContent(template);
+                else if (isPositionListPredicate.test(pp)) differ = ((ListParameter)pp).getActivatedChildren().stream().anyMatch(ppp->!((Position)ppp).getPreProcessingChain().getTransformations().sameContent(template));
                 else { // element of preprocessing pipeline: look for equivalent in template
                     PreProcessingChain ppchain = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
-                    if (ppchain==null) return false;
-                    List<Integer> path = ParameterUtils.getPath(ppchain.getTransformations(), p);
-                    if (path==null) return false;
-                    Parameter compare = ParameterUtils.getParameterByPath(template, path);
-                    if (compare==null) return true;
-                    return !p.sameContent(compare);
+                    if (ppchain==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+                    if (ParameterUtils.getPath(ppchain.getTransformations(), p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+                    return compare.apply(ppchain.getTransformations(), template);
                 }
+                return differ ? TransparentTreeCellRenderer.COMPARISON.DIFFERENT : TransparentTreeCellRenderer.COMPARISON.SAME;
             };
             if (compareTree==null) {
                 if (isPosition) { // compare position to local template
                     Parameter template = ((Experiment)rootParameter).getPreProcessingTemplate().getTransformations();
-                    return pipelineDiffers.test(p, template);
+                    return pipelineDiffers.apply(p, template);
                 }
-                return false;
+                return TransparentTreeCellRenderer.COMPARISON.SAME;
             }
             Parameter localRoot = rootParameter;
             Parameter remoteRoot = (ContainerParameter)compareTree.getModel().getRoot();
@@ -384,13 +406,10 @@ public class ConfigurationTreeGenerator {
                 remoteRoot = ((Experiment)remoteRoot).getPreProcessingTemplate().getTransformations();
                 localRoot = ParameterUtils.getFirstParameterFromParents(PreProcessingChain.class, p, false);
                 if (localRoot!=null) localRoot = ((PreProcessingChain)localRoot).getTransformations();
-                else return pipelineDiffers.test(p, remoteRoot); // parameter is before pre-processing pipeline
+                else return pipelineDiffers.apply(p, remoteRoot); // parameter is before pre-processing pipeline
             }
-            List<Integer> path = ParameterUtils.getPath(localRoot, p); // path from root parameter to p
-            if (path==null) return false;
-            Parameter pp = ParameterUtils.getParameterByPath(remoteRoot, path);// get equivalent parameter going through that path and compare it if existing
-            if (pp==null) return true;
-            else return !p.sameContent(pp);
+            if (ParameterUtils.getPath(localRoot, p)==null) return TransparentTreeCellRenderer.COMPARISON.SAME;
+            return compare.apply(localRoot, remoteRoot);
         });
         Icon icon = null;
         renderer.setLeafIcon(icon);

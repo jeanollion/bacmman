@@ -37,6 +37,11 @@ import org.json.simple.JSONObject;
  * @author Jean Ollion
  */
 public class ChannelImage extends ContainerParameterImpl<ChannelImage> {
+    @Override
+    public boolean sameContent(bacmman.configuration.parameters.Parameter other) { // the name of a channel is part of its content
+        if (other instanceof ChannelImage && !java.util.Objects.equals(getName(), other.getName())) return false;
+        return super.sameContent(other);
+    }
 
     Predicate<TextParameter> kwValid = (p) -> {
         Experiment xp = ParameterUtils.getExperiment(this);

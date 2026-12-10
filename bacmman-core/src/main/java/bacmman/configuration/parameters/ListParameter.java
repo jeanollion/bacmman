@@ -42,6 +42,12 @@ public interface ListParameter<T extends Parameter, L extends ListParameter<T, L
     List<T> getActivatedChildren();
     T getChildByName(String name);
     boolean allowMoveChildren();
+    /**
+     * @return false if the order of the items has no meaning (e.g. measurements): when two configurations are compared, an item can then be matched with an item located anywhere in the other list. True by default (e.g. object classes and channels are referenced by their index, transformations are applied in order): items are aligned in order, without swap (an inserted / deleted item does not make the following items look different)
+     */
+    default boolean orderMatters() {
+        return true;
+    }
     boolean allowModifications();
     boolean isEmpty();
 }

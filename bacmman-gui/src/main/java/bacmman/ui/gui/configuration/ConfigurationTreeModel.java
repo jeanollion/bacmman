@@ -112,6 +112,17 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             }
         }
     }
+    // incremented at each modification of the configuration: invalidates the comparison with another configuration
+    private long modificationCount;
+    public long getModificationCount() {
+        return modificationCount;
+    }
+    /**
+     * To be called when the configuration is modified without notification of this model (e.g. content set by the program, followed by an update of the tree)
+     */
+    public void contentModified() {
+        ++modificationCount;
+    }
     protected void setCompareTree(JTree otherTree) {
         this.compareTree = otherTree;
     }
@@ -141,6 +152,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
     public void insertNodeInto(MutableTreeNode newChild, MutableTreeNode parent, int index) {
         super.insertNodeInto(newChild, parent, index);
         newChild.setParent(parent);
+        contentModified();
         checkLinkedBlocks(parent);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
@@ -171,6 +183,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             removedArray[0] = node;
             nodesWereRemoved(parent, childIndex, removedArray);
         }
+        contentModified();
         checkLinkedBlocks(removedFrom);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
@@ -183,6 +196,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             super.removeNodeFromParent(p);
             super.insertNodeInto(p, list, idx-1);
         }
+        contentModified();
         checkLinkedBlocks(list);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
@@ -195,6 +209,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
             super.removeNodeFromParent(p);
             super.insertNodeInto(p, list, idx+1);
         }
+        contentModified();
         checkLinkedBlocks(list);
         if (tree!=null) tree.updateUI();
         if (compareTree!=null) compareTree.updateUI();
@@ -240,6 +255,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
      */
     @Override
     public void nodeChanged(TreeNode node) {
+        contentModified();
         checkLinkedBlocks(node);
         if (isExpertMode()) super.nodeChanged(node);
         else {
@@ -266,6 +282,7 @@ public class ConfigurationTreeModel extends DefaultTreeModel {
 
     @Override
     public void nodeStructureChanged(TreeNode node) {
+        contentModified();
         checkLinkedBlocks(node);
         Utils.SaveExpandState exp = new Utils.SaveExpandState(tree, node);
         super.nodeStructureChanged(node);

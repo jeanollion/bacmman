@@ -40,10 +40,24 @@ import javax.swing.tree.DefaultTreeCellRenderer;
 public class TransparentTreeCellRenderer extends DefaultTreeCellRenderer {
     static final Logger logger = LoggerFactory.getLogger(TransparentTreeCellRenderer.class);
     final BooleanSupplier isExpertMode;
-    final Predicate<Parameter> isDifferent;
+    /**
+     * result of the comparison of a parameter with its equivalent in another configuration
+     */
+    public enum COMPARISON {SAME, DIFFERENT, ABSENT}
+    public static final Color DIFFERENT_COLOR = Color.BLUE, ABSENT_COLOR = new Color(0, 128, 0);
+    final java.util.function.Function<Parameter, COMPARISON> compare;
     public TransparentTreeCellRenderer(BooleanSupplier isExpertMode, Predicate<Parameter> isDifferent) {
+        this(isExpertMode, (java.util.function.Function<Parameter, COMPARISON>) p -> isDifferent.test(p) ? COMPARISON.DIFFERENT : COMPARISON.SAME);
+    }
+    /**
+     * @param compare comparison with another configuration: DIFFERENT parameters are displayed in blue, ABSENT ones (items of lists that have no equivalent in the other configuration) in green
+     */
+    public static TransparentTreeCellRenderer comparing(BooleanSupplier isExpertMode, java.util.function.Function<Parameter, COMPARISON> compare) {
+        return new TransparentTreeCellRenderer(isExpertMode, compare);
+    }
+    private TransparentTreeCellRenderer(BooleanSupplier isExpertMode, java.util.function.Function<Parameter, COMPARISON> compare) {
         this.isExpertMode=isExpertMode;
-        this.isDifferent = isDifferent;
+        this.compare = compare;
         setLeafIcon(null);
         setClosedIcon(null);
         setOpenIcon(null);
@@ -69,7 +83,11 @@ public class TransparentTreeCellRenderer extends DefaultTreeCellRenderer {
         if (value instanceof Parameter) {
             boolean isValid = ((Parameter)value).isValid();
             if (!isValid) ret.setForeground(Color.RED);
-            else if (isDifferent.test(((Parameter)value))) ret.setForeground(Color.BLUE);
+            else {
+                COMPARISON c = compare.apply((Parameter)value);
+                if (COMPARISON.DIFFERENT.equals(c)) ret.setForeground(DIFFERENT_COLOR);
+                else if (COMPARISON.ABSENT.equals(c)) ret.setForeground(ABSENT_COLOR);
+            }
             boolean bold = isExpertMode.getAsBoolean() && ((Parameter) value).isEmphasized();
             Map attributes = ret.getFont().getAttributes();
             if (value instanceof Deactivable && !((Deactivable)value).isActivated()) attributes.put(TextAttribute.STRIKETHROUGH, TextAttribute.STRIKETHROUGH_ON);

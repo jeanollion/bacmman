@@ -61,6 +61,7 @@ public abstract class ListParameterImpl<T extends Parameter, L extends ListParam
     protected BiFunction<L, Integer, String> newInstanceNameFunction;
     protected Utils.TriConsumer<L, Integer, T> newInstanceConfiguration;
     boolean allowMoveChildren = true;
+    boolean orderMatters = true;
     boolean allowModifications=true;
     protected final ValidationFunctions<L> additionalValidation = new ValidationFunctions<>();
     protected final ValidationFunctions<T> childrenValidation = new ValidationFunctions<>();
@@ -72,6 +73,7 @@ public abstract class ListParameterImpl<T extends Parameter, L extends ListParam
         if (source.isEmphasized!=null) dest.setEmphasized(source.isEmphasized);
         dest.setAllowDeactivable(source.allowDeactivate);
         dest.setAllowMoveChildren(source.allowMoveChildren);
+        dest.setOrderMatters(source.orderMatters);
         dest.setAllowModifications(source.allowModifications);
         dest.setUnmutableIndex(source.unMutableIndex);
         dest.setMaxChildCount(source.maxChildCount);
@@ -113,6 +115,18 @@ public abstract class ListParameterImpl<T extends Parameter, L extends ListParam
     public L setAllowMoveChildren(boolean allow) {
         this.allowMoveChildren=allow;
         return (L)this;
+    }
+
+    /**
+     * @param orderMatters see {@link ListParameter#orderMatters()}
+     */
+    public L setOrderMatters(boolean orderMatters) {
+        this.orderMatters = orderMatters;
+        return (L)this;
+    }
+    @Override
+    public boolean orderMatters() {
+        return orderMatters;
     }
 
     public L setAllowModifications(boolean allow) {

@@ -32,6 +32,11 @@ import static bacmman.configuration.experiment.Experiment.IMPORT_METHOD.ONE_FILE
  * @author Jean Ollion
  */
 public class ChannelImageDuplicated extends ContainerParameterImpl<ChannelImageDuplicated> {
+    @Override
+    public boolean sameContent(bacmman.configuration.parameters.Parameter other) { // the name of a channel is part of its content
+        if (other instanceof ChannelImageDuplicated && !java.util.Objects.equals(getName(), other.getName())) return false;
+        return super.sameContent(other);
+    }
     ChannelImageParameter sourceChannel = new ChannelImageParameter("Source Channel").setIncludeDuplicatedChannels(false);
     EnumChoiceParameter<ChannelImage.CHANNEL_COLOR> color = new EnumChoiceParameter<>("Color", ChannelImage.CHANNEL_COLOR.values(), null).setAllowNoSelection(true).setHint("Display color");
 

@@ -20,6 +20,7 @@ public class MeasurementList extends SimpleListParameter<PluginParameter<Measure
     BooleanParameter autoUpdate = ConfigIDAware.getAutoUpdateParameter();
     public MeasurementList(String name) {
         super(name, new PluginParameter<>("", Measurement.class, false));
+        setOrderMatters(false); // when compared with another configuration, a measurement can be matched with a measurement located anywhere in the other list
         addValidationFunctionToChildren(ppm -> {
             if (!ppm.isActivated()) return true;
             if (!ppm.isOnePluginSet()) return false;
