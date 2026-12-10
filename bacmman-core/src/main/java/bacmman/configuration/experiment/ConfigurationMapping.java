@@ -327,8 +327,30 @@ public class ConfigurationMapping {
             else if (!d.isMultipleSelection()) first.add(() -> d.setSelectedIndex(mapped.length == 0 ? -1 : mapped[0]));
             else first.add(() -> d.setSelectedIndices(mapped));
         }
+        // listeners may modify other parameters when a selection changes (e.g. a measurement name set to the name of the selected object class): the copy keeps the values of the source
+        Map<Parameter, Object> others = new IdentityHashMap<>();
+        for (Parameter d : dests) otherParameters(d, others);
         first.forEach(Runnable::run);
         last.forEach(Runnable::run);
+        others.forEach((p, json) -> {
+            if (!Objects.equals(json, p.toJSONEntry())) {
+                try {
+                    p.initFromJSONEntry(json);
+                } catch (RuntimeException e) {
+                    logger.warn("Could not restore {} after the mapping of object classes / channels", p, e);
+                }
+            }
+        });
+    }
+
+    /**
+     * @param res parameters contained in {@param p} that do not select object classes or channels → their JSON value
+     */
+    static void otherParameters(Parameter p, Map<Parameter, Object> res) {
+        if (p instanceof ObjectClassOrChannelParameter) return;
+        if (p instanceof ContainerParameter) {
+            for (Object c : ((ContainerParameter<?, ?>) p).getChildren()) otherParameters((Parameter) c, res);
+        } else res.put(p, p.toJSONEntry());
     }
 
     static void pairs(Parameter s, Parameter d, List<Parameter[]> res) {
