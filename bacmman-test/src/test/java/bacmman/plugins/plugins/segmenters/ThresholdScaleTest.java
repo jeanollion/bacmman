@@ -33,18 +33,17 @@ public class ThresholdScaleTest {
 
     @Test
     public void spotSegmenterRS() {
-        SpotSegmenterRS seg = new SpotSegmenterRS();
-        for (Parameter p : seg.getParameters()) if (p.getName().equals("Seed Threshold") || p.getName().equals("Radial Symmetry Threshold")) ((PluginParameter) p).setPlugin(new ConstantValue(2));
-        assertEquals("normalized: logarithmic", 0.5, position(seg, "PER_CELL", "Seed Threshold", "Value"), 1e-6);
-        assertEquals("not normalized: linear", 0.2, position(seg, "NO_NORMALIZATION", "Seed Threshold", "Value"), 1e-6);
-        assertEquals("radial symmetry (never offset): logarithmic", 0.5, position(seg, "NO_NORMALIZATION", "Radial Symmetry Threshold", "Value"), 1e-6);
+        SpotSegmenter seg = new SpotSegmenter().setSecondMap(SpotSegmenter.SECOND_MAP.RADIAL_SYMMETRY).setRadialSymmetryThld(2).setGaussianThld(2);
+        assertEquals("normalized: logarithmic", 0.5, position(seg, "CENTER_SCALE", "Seed Threshold"), 1e-6);
+        assertEquals("not normalized: linear", 0.2, position(seg, "NONE", "Seed Threshold"), 1e-6);
+        assertEquals("radial symmetry (never offset): logarithmic", 0.5, position(seg, "NONE", "Radial Symmetry Threshold"), 1e-6);
     }
 
     @Test
     public void spotSegmenter() {
         SpotSegmenter seg = new SpotSegmenter();
-        assertEquals("normalized: logarithmic", 0.5, position(seg, "PER_CELL_CENTER_SCALE", "Seed Threshold"), 1e-6);
-        assertEquals("not normalized: linear", 0.2, position(seg, "NO_NORM", "Seed Threshold"), 1e-6);
-        assertEquals("laplacian (offset-free): logarithmic", 0.5, position(seg, "NO_NORM", "Seed Laplacian Threshold"), 1e-6);
+        assertEquals("normalized: logarithmic", 0.5, position(seg, "CENTER_SCALE", "Seed Threshold"), 1e-6);
+        assertEquals("not normalized: linear", 0.2, position(seg, "NONE", "Seed Threshold"), 1e-6);
+        assertEquals("laplacian (offset-free): logarithmic", 0.5, position(seg, "NONE", "Seed Laplacian Threshold"), 1e-6);
     }
 }

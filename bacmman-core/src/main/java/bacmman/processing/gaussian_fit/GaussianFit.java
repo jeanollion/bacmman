@@ -148,40 +148,28 @@ public class GaussianFit {
      * @return clusters as sets of points
      */
     public static List<Set<Point>> getClusters(List<Point>peaks, double minDist) {
-        Map<Point, Set<Point>> pointToCluster = new HashMap<>();
+        // union-find: two points closer than minDist are in the same cluster (transitively)
+        int n = peaks.size();
+        int[] parent = IntStream.range(0, n).toArray();
+        java.util.function.IntUnaryOperator find = i -> {
+            int r = i;
+            while (parent[r] != r) r = parent[r];
+            while (parent[i] != r) { int next = parent[i]; parent[i] = r; i = next; } // path compression
+            return r;
+        };
         double d2 = minDist * minDist;
-        for (int i = 0; i<peaks.size()-1; ++i) {
+        for (int i = 0; i<n-1; ++i) {
             Point pi = peaks.get(i);
-            if (pi == null) logger.error("get cluster point i={} is null", i);
-            //Set<Point> currentCluster = getCluster.apply(peaks.get(i));
-            Set<Point> currentCluster = pointToCluster.get(peaks.get(i));
-            for (int j = i+1; j<peaks.size(); ++j ) {
-                Point pj = peaks.get(j);
-                if (pj == null) logger.error("get cluster point j={} is null", j);
-                if (pi.distSq(pj)<=d2) {
-                    Set<Point> otherCluster = pointToCluster.get(pj);
-                    //Set<Point> otherCluster = getCluster.apply(peaks.get(j));
-                    if (currentCluster==null && otherCluster==null) { // creation of a cluster
-                        currentCluster = new HashSet<>();
-                        currentCluster.add(pi);
-                        currentCluster.add(pj);
-                        pointToCluster.put(pi, currentCluster);
-                        pointToCluster.put(pj, currentCluster);
-                    } else if (currentCluster!=null && otherCluster==null) {
-                        currentCluster.add(pj); // other point is not in a cluster, simply add it to current cluster
-                        pointToCluster.put(pj, currentCluster);
-                    } else if (currentCluster==null) { // other point is in a cluster but not current point
-                        currentCluster = otherCluster;
-                        currentCluster.add(pi);
-                        pointToCluster.put(pi, currentCluster);
-                    } else if (currentCluster!=otherCluster) { // fusion of 2 clusters
-                        currentCluster.addAll(otherCluster);
-                        pointToCluster.put(pj, currentCluster);
-                    }
+            for (int j = i+1; j<n; ++j ) {
+                if (pi.distSq(peaks.get(j))<=d2) {
+                    int ri = find.applyAsInt(i), rj = find.applyAsInt(j);
+                    if (ri != rj) parent[rj] = ri;
                 }
             }
         }
-        return new ArrayList<>(new HashSet<>(pointToCluster.values()));
+        Map<Integer, Set<Point>> clusters = new LinkedHashMap<>();
+        for (int i = 0; i<n; ++i) clusters.computeIfAbsent(find.applyAsInt(i), k -> new LinkedHashSet<>()).add(peaks.get(i));
+        return clusters.values().stream().filter(c -> c.size()>1).collect(Collectors.toList());
     }
 
     /**
@@ -217,7 +205,12 @@ public class GaussianFit {
             }
             //throw new RuntimeException("Error while fitting gaussian: "+fitter.getErrorMessage());
         }
-        fitFunction.copyParametersToBucket((double[])fitter.getResult().get(estimator.center), fitFunction.getParameterBucket());
+        double[] clusterResult = (double[])fitter.getResult().get(estimator.center);
+        if (clusterResult == null) { // the joint fit failed: peaks are fitted independently
+            logger.debug("joint fit of cluster failed: {} peaks fitted independently", peaks.size());
+            return runPeaks(img, closePeaks, config, preInitParameters, false);
+        }
+        fitFunction.copyParametersToBucket(clusterResult, fitFunction.getParameterBucket());
         Map<L, double[]> results = IntStream.range(0, peaks.size()).boxed().collect(Collectors.toMap(peaks::get, i->{ // add background parameter to each peak
             double[] params = fitFunction.getParameterBucket()[i];
             return appendParameters(params, fitFunction.getParameterBucket()[peaks.size()]);

@@ -387,6 +387,58 @@ public class MultiScaleWatershedTransform { // TODO USE COORDSET
         }
         
     }
+    /**
+     * Propagation relative to the peak of each spot: a voxel is added while its value is above <em>fraction</em> x the peak value of the seed of the spot (value of the watershed map of the scale of the spot), and above <em>floor</em> (e.g. background level). Contours do not depend on the intensity of the spot (e.g. 0.5: half maximum).
+     * Safeguard on size: optionally, voxels farther (in XY) than maxRadius[scale index] from the center of the seed are not added
+     * <br>Findings (2026-12, spot segmentation on curated data, see SpotSegmenter): contours closer to curated spots than a fixed threshold (IoU 0.74–0.78 vs at most 0.70), one fraction (0.4–0.5) suits all datasets, detection unchanged or better
+     */
+    public static class RelativePropagation implements PropagationCriterion {
+        final double fraction, floor;
+        final double[] maxRadius;
+        MultiScaleWatershedTransform instance;
+        double[] peak;
+        double[][] center;
+        /**
+         * @param fraction fraction of the peak value
+         * @param floor values must also be above this value (decreasing propagation) / below its opposite (increasing propagation)
+         * @param maxRadius maximal distance to the center of the seed for each scale (null: no limit)
+         */
+        public RelativePropagation(double fraction, double floor, double[] maxRadius) {
+            this.fraction = fraction;
+            this.floor = floor;
+            this.maxRadius = maxRadius;
+        }
+        @Override public void setUp(MultiScaleWatershedTransform instance) {
+            this.instance = instance;
+            peak = new double[instance.spots.length];
+            center = new double[instance.spots.length][];
+            for (Spot s : instance.spots) {
+                if (s == null) continue;
+                double p = instance.decreasingPropagation ? Double.NEGATIVE_INFINITY : Double.POSITIVE_INFINITY, cx = 0, cy = 0;
+                for (Voxel v : s.voxels) {
+                    double val = instance.watershedMaps[s.scale].getPixel(v.x, v.y, v.z);
+                    p = instance.decreasingPropagation ? Math.max(p, val) : Math.min(p, val);
+                    cx += v.x; cy += v.y;
+                }
+                peak[s.label] = p;
+                center[s.label] = new double[]{cx / s.voxels.size(), cy / s.voxels.size()};
+            }
+        }
+        @Override public boolean continuePropagation(Voxel currentVox, Voxel nextVox) {
+            int label = instance.segmentedMap.getPixelInt(currentVox.x, currentVox.y, currentVox.z);
+            if (label <= 0 || label >= peak.length) return false;
+            double t = fraction * peak[label];
+            boolean ok = instance.decreasingPropagation ? nextVox.value > Math.max(t, floor) : nextVox.value < Math.min(t, -floor);
+            if (!ok) return false;
+            if (maxRadius != null && center[label] != null) {
+                Spot s = instance.spots[label];
+                double r = maxRadius[s == null ? 0 : Math.min(s.scale, maxRadius.length - 1)];
+                double dx = nextVox.x - center[label][0], dy = nextVox.y - center[label][1];
+                if (dx * dx + dy * dy > r * r) return false;
+            }
+            return true;
+        }
+    }
     public static class MultiplePropagationCriteria implements PropagationCriterion {
         PropagationCriterion[] criteria;
         public MultiplePropagationCriteria(PropagationCriterion... criteria) {

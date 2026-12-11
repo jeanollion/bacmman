@@ -4,8 +4,7 @@ import bacmman.configuration.experiment.ProcessingChain;
 import bacmman.configuration.parameters.Parameter;
 import bacmman.configuration.parameters.PluginParameter;
 import bacmman.plugins.plugins.processing_pipeline.SegmentOnly;
-import bacmman.plugins.plugins.segmenters.SpotSegmenterRS;
-import bacmman.plugins.plugins.thresholders.ConstantValue;
+import bacmman.plugins.plugins.segmenters.SpotSegmenter;
 import org.junit.Test;
 
 import java.util.*;
@@ -14,7 +13,7 @@ import java.util.stream.Collectors;
 import static org.junit.Assert.*;
 
 /**
- * Tunable parameters of SpotSegmenterRS with constant thresholds: the thresholds are tunable (hint of ConstantValue), and only main parameters (emphasized, as in the simple mode of the configuration) are selected by default
+ * Tunable parameters of SpotSegmenter (radial symmetry): the thresholds are tunable, and only main parameters (emphasized, as in the simple mode of the configuration) are selected by default
  */
 public class MainParametersTest {
     static {
@@ -22,11 +21,7 @@ public class MainParametersTest {
     }
 
     static ProcessingChain chain() {
-        SpotSegmenterRS seg = new SpotSegmenterRS();
-        for (Parameter p : seg.getParameters()) {
-            if (p.getName().equals("Radial Symmetry Threshold")) ((PluginParameter) p).setPlugin(new ConstantValue(2.5));
-            if (p.getName().equals("Seed Threshold")) ((PluginParameter) p).setPlugin(new ConstantValue(1.6));
-        }
+        SpotSegmenter seg = new SpotSegmenter().setSecondMap(SpotSegmenter.SECOND_MAP.RADIAL_SYMMETRY).setRadialSymmetryThld(2.5).setGaussianThld(1.6);
         ProcessingChain pc = new ProcessingChain("Processing Chain");
         pc.setPlugin(new SegmentOnly(seg));
         return pc;
@@ -38,8 +33,8 @@ public class MainParametersTest {
         List<OptimizationSettings.Resolved> rows = pc.getOptimizationSettings().resolve(pc);
         for (OptimizationSettings.Resolved r : rows) System.out.println((r.spec.isOptimized() ? "SEL " : "    ") + (OptimizationHints.isEmphasized(pc, r.spec.get(pc)) ? "MAIN " : "     ") + String.join(" > ", r.spec.getPath()) + " " + r.spec.toJSONEntry());
         Map<String, OptimizationSettings.Resolved> byPath = rows.stream().collect(Collectors.toMap(r -> String.join(" > ", r.spec.getPath()), r -> r));
-        OptimizationSettings.Resolved sym = byPath.keySet().stream().filter(p -> p.contains("Radial Symmetry Threshold") && p.endsWith("Value")).map(byPath::get).findAny().orElse(null);
-        OptimizationSettings.Resolved seed = byPath.keySet().stream().filter(p -> p.contains("Seed Threshold") && p.endsWith("Value")).map(byPath::get).findAny().orElse(null);
+        OptimizationSettings.Resolved sym = byPath.keySet().stream().filter(p -> p.endsWith("Radial Symmetry Threshold")).map(byPath::get).findAny().orElse(null);
+        OptimizationSettings.Resolved seed = byPath.keySet().stream().filter(p -> p.endsWith("> Seed Threshold")).map(byPath::get).findAny().orElse(null);
         assertNotNull("radial symmetry threshold tunable", sym);
         assertNotNull("seed threshold tunable", seed);
         for (OptimizationSettings.Resolved r : Arrays.asList(sym, seed)) {

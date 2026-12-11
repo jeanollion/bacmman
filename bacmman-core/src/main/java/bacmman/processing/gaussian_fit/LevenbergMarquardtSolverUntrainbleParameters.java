@@ -157,18 +157,28 @@ public class LevenbergMarquardtSolverUntrainbleParameters implements FunctionFit
                     JtJ[r][c] = 0.;
                 }
             }
+            int[] nonZero = new int[nparmFit];
             for( int i = 0; i < npts; i++ ) {
                 double[] xi = x[i];
+                double residual = y[i]-f.val(xi,a); // once per point (it does not depend on the parameter index)
+                int nNonZero = 0;
                 for( int r = 0; r < nparmFit; r++ ) {
                     gradValues[r] = f.grad(xi, a, fitToOriginal[r]);
-                    g[r] += (y[i]-f.val(xi,a)) * gradValues[r] ;
+                    if (gradValues[r] != 0) {
+                        g[r] += residual * gradValues[r];
+                        nonZero[nNonZero++] = r;
+                    }
                 } //r
-                for( int r = 0; r < nparmFit; r++ ) {
-                    for (int c = 0; c < nparmFit; c++) {
-                        JtJ[r][c] += gradValues[r] * gradValues[c];
+                for( int ri = 0; ri < nNonZero; ri++ ) { // JtJ is symmetric: upper triangle, only non-zero gradients (e.g. functions of a cluster far from the point)
+                    int r = nonZero[ri];
+                    double gr = gradValues[r];
+                    for (int ci = ri; ci < nNonZero; ci++) {
+                        int c = nonZero[ci];
+                        JtJ[r][c] += gr * gradValues[c];
                     } // c
                 } //r
             } //npts
+            for( int r = 0; r < nparmFit; r++ ) for (int c = 0; c < r; c++) JtJ[r][c] = JtJ[c][r];
 
             // boost diagonal towards gradient descent
             for( int r = 0; r < nparmFit; r++ )
@@ -180,28 +190,17 @@ public class LevenbergMarquardtSolverUntrainbleParameters implements FunctionFit
             } catch (RuntimeException re) {
                 // Matrix is singular
                 lambda *= 10.;
+                if (iter >= maxiter) break; // the iteration limit also applies here
                 continue;
             }
 
+            System.arraycopy(a, 0, na, 0, nparm); // the step starts from the current (accepted) parameters: a rejected step must not be accumulated
             for (int i = 0; i<nparmFit; ++i) na[fitToOriginal[i]] += d[i];
             /*logger.debug("step: param: {}", a);
             logger.debug("step: grad : {}", toOriginal.apply(g));
             logger.debug("step: delta: {}", toOriginal.apply(d));
             logger.debug("step: new p: {}", na);
             */
-            double e1 = chiSquared(x, na, y, f);
-
-            // termination test (slightly different than NR)
-            if (Math.abs(e1-e0) > termepsilon) {
-                term = 0;
-            }
-            else {
-                term++;
-                if (term == 4) {
-                    done = true;
-                }
-            }
-            if (iter >= maxiter) done = true;
             boolean valid = true;
             if (!isValid(inita, na, f)) {
                 double[] params = Arrays.copyOf(a, nparm);
@@ -216,6 +215,19 @@ public class LevenbergMarquardtSolverUntrainbleParameters implements FunctionFit
                 System.arraycopy(params, 0, na, 0, nparm);
                 valid = change>0;
             }
+            double e1 = chiSquared(x, na, y, f); // after the correction of invalid parameters: error of the parameters that may be accepted
+
+            // termination test (slightly different than NR)
+            if (Math.abs(e1-e0) > termepsilon) {
+                term = 0;
+            }
+            else {
+                term++;
+                if (term == 4) {
+                    done = true;
+                }
+            }
+            if (iter >= maxiter) done = true;
             // in the C++ version, found that changing this to e1 >= e0
             // was not a good idea.  See comment there.
             //

@@ -16,7 +16,9 @@
  * You should have received a copy of the GNU General Public License
  * along with BACMMAN.  If not, see <http://www.gnu.org/licenses/>.
  */
-package bacmman.plugins.plugins.segmenters;
+package bacmman.legacy_segmenters;
+
+import bacmman.plugins.plugins.segmenters.*;
 
 import bacmman.core.ProgressCallback;
 import bacmman.core.ProgressContext;
@@ -50,9 +52,10 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.OptimizationProblemProvider {
+/** Copy of SpotSegmenter / SpotSegmenterRS before they were unified (commit 0e2321a1): reference for the equivalence of legacy configurations (test fixture, not a registered plugin unless PluginFactory.findPlugins("bacmman.legacy_segmenters") is called) */
+public class LegacySpotSegmenterRS implements Segmenter, TrackConfigurable<LegacySpotSegmenterRS>, ManualSegmenter, ObjectSplitter, TestableProcessingPlugin, Hint, HintSimple, MultiThreaded, bacmman.plugins.Optimizable, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.OptimizationProblemProvider {
     public static boolean debug = false;
-    public final static Logger logger = LoggerFactory.getLogger(SpotSegmenterRS.class);
+    public final static Logger logger = LoggerFactory.getLogger(LegacySpotSegmenterRS.class);
     // scales
     // smoothing scales (configurations saved with a single value are converted, see ArrayNumberRangeParameter). Renamed from "Smooth globalScale": loaded by position, keep it at the same index of the parameter list
     ArrayNumberRangeParameter smoothScale = new ArrayNumberRangeParameter("Smooth Scale", 2, 1.5, 1.5, 0.5, 0, 5).setHint("Amount of smoothing of the intensity (in pixels), from <em>Min</em> to <em>Max</em> by <em>Step</em>. Smoothing removes noise but blurs small spots: use about the radius of the spots. With several values, each spot uses the smoothing that fits its size best.<br />Configuration hint: determines the <em>Gaussian</em> image displayed in test mode<br /><br />Technical: scales σ of the gaussian transform (0: no smoothing). Each gaussian is normalized by the noise level remaining after smoothing (multiplied by σ<sup>D/2</sup>, D = 2 or 3 the number of smoothed dimensions), so that values at different scales are comparable: a gaussian spot gets its largest value at σ = spot σ. The <em>Gaussian</em> image is the maximum over the scales; when the <em>Local Max Image</em> is the Gaussian, seeds are local maxima in space and scale. Configurations saved with a single value are converted.<br />Change on 2026-12-09: the factor was max(1, σ) whatever the dimension; values (and the suitable <em>Seed Threshold</em>) change for scales lower than 1 (e.g. x 0.5 at σ = 0.5, x 0.28 without smoothing) and in 3D for scales other than 1 (x √σ)");
@@ -114,7 +117,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
         return toolTipSimple + toolTipDispImage+ "</ul>";
     }
 
-    public SpotSegmenterRS() {}
+    public LegacySpotSegmenterRS() {}
 
 
     /**
@@ -170,7 +173,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             if (!smoothScaled) {
                 for (int i = 0; i<smooth.length; ++i) {
                     if (!smooth[i].sameDimensions(input)) smooth[i] = smooth[i].cropWithOffset(input.getBoundingBox()); // map was computed on parent that differs from segmentation parent
-                    double s = SpotSegmenter.gaussianScaleNormalization(smoothScales[i], smooth[i].sizeZ()>1 && !smoothPlaneByPlane ? 3 : 2); // scale-space normalization
+                    double s = LegacySpotSegmenter.gaussianScaleNormalization(smoothScales[i], smooth[i].sizeZ()>1 && !smoothPlaneByPlane ? 3 : 2); // scale-space normalization
                     ImageOperations.affineOperation2WithOffset(smooth[i], smooth[i], s/ms[1], -ms[0]);
                 }
                 smoothScaled=true;
@@ -560,7 +563,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
      * @return 
      */
     @Override
-    public TrackConfigurer<SpotSegmenterRS> run(int structureIdx, List<SegmentedObject> parentTrack) {
+    public TrackConfigurer<LegacySpotSegmenterRS> run(int structureIdx, List<SegmentedObject> parentTrack) {
         if (parentTrack.isEmpty()) return (p, s) -> {};
         Function<SegmentedObject, ImageMask> getParentMask = p -> {
             int segParent = p.getExperimentStructure().getSegmentationParentObjectClassIdx(structureIdx);
@@ -568,7 +571,7 @@ public class SpotSegmenterRS implements Segmenter, TrackConfigurable<SpotSegment
             return p.getChildRegionPopulation(segParent).getLabelMap();
         };
         ProgressCallback.SubProgress progress = ProgressContext.subProgress(parentTrack.size()); // progress in frames for which maps are computed
-        progress.setMessage("SpotSegmenterRS: computing maps");
+        progress.setMessage("LegacySpotSegmenterRS: computing maps");
         Map<SegmentedObject, Image[]> parentMapImages = parentTrack.stream().collect(Collectors.toMap(p->p, p-> {
             Image[] maps = computeMaps(p.getRawImage(structureIdx), p.getPreFilteredImage(structureIdx), getParentMask.apply(p), true);
             progress.increment();
