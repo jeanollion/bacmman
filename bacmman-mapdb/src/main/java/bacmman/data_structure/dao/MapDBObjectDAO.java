@@ -593,11 +593,13 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
                 for (SegmentedObject o : toRemove) cacheMap.remove(o.getId());
             }
             // also remove from frame index
-            if (hasFrameIndex(key)) {
-                Map<Integer, Set<String>> fi = frameIndex.get(key);
-                toRemove.forEach(o -> fi.get(o.getFrame()).remove(o.getId()));
-                int[] idxs= toRemove.stream().mapToInt(SegmentedObject::getFrame).distinct().toArray();
-                storeFrameIndex(key, fi, false, idxs);
+            Map<Integer, Set<String>> fi = getFrameIndexToUpdate(key);
+            if (fi != null) {
+                toRemove.forEach(o -> {
+                    Set<String> ids = fi.get(o.getFrame());
+                    if (ids != null) ids.remove(o.getId());
+                });
+                if (hasFrameIndex(key)) storeFrameIndex(key, fi, false, toRemove.stream().mapToInt(SegmentedObject::getFrame).distinct().toArray());
             }
             if (trackHeads.containsKey(key)) trackHeads.get(key).removeAll(toRemove.stream().filter(SegmentedObject::isTrackHead).collect(Collectors.toSet()));
             //TODO if track head is removed and has children -> inconsistency -> check at each eraseAll, if eraseAll children -> eraseAll whole collection if trackHead, if not dont do anything
@@ -634,9 +636,10 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
         // get parent/pTh/next/prev ids ? 
         cache.getAndCreateIfNecessary(key).put((String)object.getId(), object);
         dbMaps.get(key).put((String)object.getId(), JSONUtils.serialize(object));
-        if (hasFrameIndex(key)) {
-            frameIndex.get(key).get(object.getFrame()).add((String)object.getId());
-            storeFrameIndex(key, frameIndex.get(key), false, object.getFrame());
+        Map<Integer, Set<String>> fi = getFrameIndexToUpdate(key);
+        if (fi != null) {
+            fi.computeIfAbsent(object.getFrame(), f -> new HashSet<>()).add((String)object.getId());
+            if (hasFrameIndex(key)) storeFrameIndex(key, fi, false, object.getFrame());
         }
         if (object.isTrackHead() && trackHeads.containsKey(key)) {
             trackHeads.get(key).add(object);
@@ -682,11 +685,10 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
             });
             long t3 = System.currentTimeMillis();
             logger.debug("Updated measurements in {}ms", t3-t2);
-            if (hasFrameIndex(key)) {
-                Map<Integer, Set<String>> fi = frameIndex.get(key);
-                toStore.forEach(o -> fi.get(o.getFrame()).add((String)o.getId()));
-                int[] idxs= toStore.stream().mapToInt(SegmentedObject::getFrame).distinct().toArray();
-                storeFrameIndex(key, fi, false, idxs);
+            Map<Integer, Set<String>> fiToUpdate = getFrameIndexToUpdate(key);
+            if (fiToUpdate != null) {
+                toStore.forEach(o -> fiToUpdate.computeIfAbsent(o.getFrame(), f -> new HashSet<>()).add((String)o.getId()));
+                if (hasFrameIndex(key)) storeFrameIndex(key, fiToUpdate, false, toStore.stream().mapToInt(SegmentedObject::getFrame).distinct().toArray());
             } else if (toStore.size()> FRAME_INDEX_LIMIT) {
                 Collector<SegmentedObject, Set<String>, Set<String>> downstream = Collector.of(HashSet::new, (s, o) -> s.add((String)o.getId()), (s1, s2) -> { s1.addAll(s2); return s1; });
                 Map<Integer, Set<String>> fi = toStore.stream().collect(Collectors.groupingBy(SegmentedObject::getFrame, downstream));
@@ -978,6 +980,14 @@ public class MapDBObjectDAO implements ObjectDAO<String> {
         else toStore= indices.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().toArray()));
         dbmap.putAll(toStore);
         if (commit) dbS.get(key.value).commit();
+    }
+    /**
+     * @return the frame index of {@param key} that must be updated when objects are stored or deleted: the one stored in the DB (loaded if necessary), or the one kept in memory only (fewer than {@link #FRAME_INDEX_LIMIT} objects) once it has been loaded by {@link #getChildren}; null if there is none
+     * The in-memory frame index was not updated: after a manual edition, deleted objects were still listed (NullPointerException when reading them in {@link #getChildren}) and created objects were missing
+     */
+    protected Map<Integer, Set<String>> getFrameIndexToUpdate(Pair<String, Integer> key) {
+        if (frameIndex.containsKey(key) || hasFrameIndex(key)) return frameIndex.get(key);
+        return null;
     }
     protected boolean hasFrameIndex(Pair<String, Integer> key) {
         //if (dbMapsFrameIndex.containsKey(key) && dbMapsFrameIndex.get(key)!=null) return true;
