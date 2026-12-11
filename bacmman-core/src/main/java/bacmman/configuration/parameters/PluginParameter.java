@@ -76,6 +76,10 @@ public class PluginParameter<T extends Plugin> extends ContainerParameterImpl<Pl
         jsonEntry = Deactivable.copyAndRemoveActivatedPropertyIfNecessary(jsonEntry);
         JSONObject jsonO = (JSONObject)jsonEntry;
         T instance = setPlugin((String)jsonO.get("pluginName"));
+        if (instance == null && isOnePluginSet() && jsonO.containsKey("params") && PluginWithLegacyInitialization.class.isAssignableFrom(getSelectedPluginClass())) { // same plugin already set (e.g. default plugin of a parameter): the legacy initialization acts on the parameters of the instance, which must be the current parameters
+            instance = PluginFactory.getPlugin(getPluginType(), pluginName);
+            if (instance != null) setPlugin(instance);
+        }
         if (jsonO.containsKey("addParams") && additionalParameters!=null) {
             Object o = jsonO.get("addParams");
             boolean addParamSet;

@@ -13,7 +13,7 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 /**
- * Radii of SpotSegmenterRS: a range of values (Min, Max, Step, {@link ArrayNumberRangeParameter}); configurations saved with an explicit list of radii ({@link ArrayNumberParameter}) are converted
+ * Radii of the radial symmetry transform of SpotSegmenter (former SpotSegmenterRS): a range of values (Min, Max, Step, {@link ArrayNumberRangeParameter}); configurations saved with an explicit list of radii ({@link ArrayNumberParameter}) are converted
  */
 public class SpotSegmenterRSRadiiTest {
     static {
@@ -24,25 +24,21 @@ public class SpotSegmenterRSRadiiTest {
         return new ArrayNumberParameter("Radial Symmetry Radii", 0, new BoundedNumberParameter("Radius", 1, 5, 1, null)).setValue(radii);
     }
 
-    /** parameters of a configuration saved before: explicit list of radii */
-    static JSONArray legacyConfiguration(double... radii) {
-        JSONArray json = JSONUtils.toJSONArrayMap(Arrays.asList(new SpotSegmenterRS().getParameters()));
-        for (Object o : json) {
-            JSONObject e = (JSONObject) o;
-            if (e.containsKey("Radial Symmetry Radii")) e.put("Radial Symmetry Radii", legacy(radii).toJSONEntry());
-        }
-        return json;
-    }
-
+    /** configuration of SpotSegmenterRS saved with an explicit list of radii, loaded into SpotSegmenter */
     static double[] load(double... legacyRadii) {
-        SpotSegmenterRS s = new SpotSegmenterRS();
-        assertTrue(JSONUtils.fromJSONArrayMap(Arrays.asList(s.getParameters()), legacyConfiguration(legacyRadii)));
-        return s.getRadii();
+        JSONObject json = new JSONObject();
+        json.put("pluginName", "SpotSegmenterRS");
+        JSONArray params = new JSONArray();
+        JSONObject r = new JSONObject();
+        r.put("Radial Symmetry Radii", legacy(legacyRadii).toJSONEntry());
+        params.add(r);
+        json.put("params", params);
+        return SpotSegmenterLegacyTest.load(json.toJSONString()).getRadii();
     }
 
     @Test
     public void defaultRadii() {
-        assertArrayEquals(new double[]{1, 1.5, 2}, new SpotSegmenterRS().getRadii(), 1e-9);
+        assertArrayEquals(new double[]{1, 1.5, 2}, new SpotSegmenter().getRadii(), 1e-9);
     }
 
     @Test
@@ -64,12 +60,10 @@ public class SpotSegmenterRSRadiiTest {
 
     @Test
     public void savedReloadedAndDuplicated() {
-        SpotSegmenterRS s = new SpotSegmenterRS();
+        SpotSegmenter s = new SpotSegmenter().setSecondMap(SpotSegmenter.SECOND_MAP.RADIAL_SYMMETRY);
         s.radii.getMin().setValue(1.5);
         s.radii.getMax().setValue(3);
-        SpotSegmenterRS r = new SpotSegmenterRS();
-        assertTrue(JSONUtils.fromJSONArrayMap(Arrays.asList(r.getParameters()), JSONUtils.toJSONArrayMap(Arrays.asList(s.getParameters()))));
-        assertArrayEquals(new double[]{1.5, 2, 2.5, 3}, r.getRadii(), 1e-9);
+        assertArrayEquals(new double[]{1.5, 2, 2.5, 3}, SpotSegmenterLegacyTest.reload(s).getRadii(), 1e-9);
         assertArrayEquals(new double[]{1.5, 2, 2.5, 3}, s.radii.duplicate().getArrayDouble(), 1e-9);
     }
 

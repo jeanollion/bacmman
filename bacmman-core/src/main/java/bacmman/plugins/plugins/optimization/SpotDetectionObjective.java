@@ -49,6 +49,12 @@ public class SpotDetectionObjective implements SegmentationObjective, Hint, bacm
         return this;
     }
 
+    /** pairs a detected spot with a curated spot if they overlap by at least {@param minOverlapProportion} of the smaller one (see {@link ObjectMatcher.MODE#OVERLAP}) */
+    public SpotDetectionObjective setOverlapMatching(double minOverlapProportion) {
+        matcher.setOverlap(minOverlapProportion, ObjectMatcher.OVERLAP_REFERENCE.SMALLER_OBJECT);
+        return this;
+    }
+
     /** @param relaxation how much false spots below the quality threshold are forgiven: 0 they count fully, 1 they are ignored */
     public SpotDetectionObjective setSpecificityRelaxation(double relaxation) {
         this.relaxation.setValue(relaxation);

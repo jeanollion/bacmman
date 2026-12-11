@@ -242,6 +242,33 @@ public class ModeFit implements ThresholderHisto, SimpleThresholder, MultiThread
     }
 
     /**
+     * Standard deviation of the upper side of a peak centered on {@param mu}: the values within [µ ; µ + extent x σ] are considered as a half normal distribution truncated by the window (iterative, from {@param sigma}). For right-skewed distributions (e.g. radial symmetry), whose upper side is wider than the lower side: the upper side determines the false positive rate of a threshold
+     * <br>Findings (2026-12, radial symmetry maps of spot images): the background of the radial symmetry is very right-skewed (skewness ≈ 2): the default fit underestimates its upper tail 10–18 x, a fit on the lower side 25–50 x; after a cube root, this upper-side SD predicts the 99% quantile of the background within 1.1–1.4 x
+     * @return standard deviation of the upper side, NaN if fewer than 3 values in the window
+     */
+    public static double upperSideSigma(double[] values, double mu, double sigma, double extent) {
+        double c = 1 - extent * normalDensity(extent) / (normalCdf(extent) - 0.5); // E[y²] / σ² of a half normal truncated to [0 ; extent σ]
+        double s = sigma;
+        if (!(s > 0)) return Double.NaN;
+        for (int it = 0; it < MAX_ITERATIONS; ++it) {
+            double s2 = 0;
+            int n = 0;
+            for (double v : values) {
+                double y = v - mu;
+                if (y < 0 || y > extent * s) continue;
+                s2 += y * y;
+                ++n;
+            }
+            if (n < 3) return Double.NaN;
+            double ns = Math.sqrt(s2 / n / c);
+            boolean converged = Math.abs(ns - s) < 1e-3 * s;
+            s = ns;
+            if (converged || !(s > 0)) break;
+        }
+        return s;
+    }
+
+    /**
      * Mode: median of the values within the shortest interval that contains a fraction {@link Histogram#MAIN_PEAK_FRACTION} of the values (at least 5 values), same definition as {@link Histogram#getMainPeak()}. O(n) on sorted values
      */
     static double densestIntervalMode(double[] sorted) {

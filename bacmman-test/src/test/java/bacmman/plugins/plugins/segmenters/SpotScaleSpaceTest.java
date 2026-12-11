@@ -18,7 +18,7 @@ import java.util.stream.DoubleStream;
 import static org.junit.Assert.*;
 
 /**
- * Scale-space spot detection of {@link SpotSegmenter} (Laplacian) and {@link SpotSegmenterRS} (radial symmetry): spots of different sizes are detected at different scales; scale normalizations; loading of configurations saved with explicit lists of scales / a single smoothing scale
+ * Scale-space spot detection of {@link SpotSegmenter} (Laplacian) and radial symmetry ({@link bacmman.processing.RadialSymmetryScaleSpace}): spots of different sizes are detected at different scales; scale normalizations
  */
 public class SpotScaleSpaceTest {
     static {
@@ -116,12 +116,13 @@ public class SpotScaleSpaceTest {
     public void radialSymmetryScaleSpace() {
         ImageFloat im = spots(110, 50, new double[]{25, 25, 1.5, 10}, new double[]{75, 25, 3.5, 10});
         double[] radii = range(1, 5, 0.5);
-        Image[] maps = Arrays.stream(radii).mapToObj(r -> SpotSegmenterRS.radialSymmetryScaleSpace(im, r, 1, false)).toArray(Image[]::new);
-        Image max = SpotSegmenterRS.maxOverScales(maps);
-        ImageByte lm = SpotSegmenterRS.scaleSpaceLocalMax(maps, new BlankMask(im), Filters.getNeighborhood(3, im), false);
+        Image[] maps = Arrays.stream(radii).mapToObj(r -> bacmman.processing.RadialSymmetryScaleSpace.transform(im, r, 1, false)).toArray(Image[]::new);
+        Image max = SpotSegmenter.maxOverScales(maps);
+        Image[] spz = ((List<Image>) Image.mergeImagesInZ((List) Arrays.asList(maps))).toArray(new Image[0]);
+        ImageByte[] seedsSPZ = SpotSegmenter.detectScaleSpaceSeeds(spz, new Image[0], radii, 3, 0, new BlankMask(im));
         List<double[]> seeds = new ArrayList<>();
-        BoundingBox.loop(new SimpleBoundingBox(lm), (x, y, z) -> {
-            if (lm.getPixel(x, y, z) != 0 && max.getPixel(x, y, z) > 3) seeds.add(new double[]{x, y, radii[SpotSegmenterRS.argMaxScale(maps, x, y, z)], max.getPixel(x, y, z)});
+        BoundingBox.loop(new SimpleBoundingBox(seedsSPZ[0]), (x, y, sp) -> {
+            if (seedsSPZ[0].getPixel(x, y, sp) != 0) seeds.add(new double[]{x, y, radii[sp], maps[sp].getPixel(x, y, 0)});
         });
         assertEquals("one seed per spot: " + seeds.stream().map(Arrays::toString).collect(Collectors.toList()), 2, seeds.size());
         double[] small = closest(seeds, 25, 25), large = closest(seeds, 75, 25);
@@ -133,52 +134,5 @@ public class SpotScaleSpaceTest {
         assertEquals(10, small[3], 3);
         assertEquals(10, large[3], 3);
     }
-
-    // configurations saved before scale ranges
-
-    static JSONArray replace(JSONArray json, String name, String newName, Object value) {
-        for (Object o : json) {
-            JSONObject e = (JSONObject) o;
-            if (e.containsKey(name)) {
-                e.remove(name);
-                e.put(newName, value);
-            }
-        }
-        return json;
-    }
-
-    static ArrayNumberParameter legacyArray(String name, double... values) {
-        return new ArrayNumberParameter(name, 0, new BoundedNumberParameter("Scale", 1, 1, 0, 10)).setValue(values);
-    }
-
-    @Test
-    public void spotSegmenterLegacyScales() {
-        JSONArray json = JSONUtils.toJSONArrayMap(Arrays.asList(new SpotSegmenter().getParameters()));
-        replace(json, "Scale", "Scale", legacyArray("Scale", 1.5, 2, 3).toJSONEntry());
-        replace(json, "Smooth Scale", "Smooth Scale", legacyArray("Smooth Scale", 1.5).toJSONEntry());
-        SpotSegmenter s = new SpotSegmenter();
-        assertTrue(JSONUtils.fromJSONArrayMap(Arrays.asList(s.getParameters()), json));
-        assertArrayEquals("range that contains the old scales", new double[]{1.5, 2, 2.5, 3}, s.getScale(), 1e-9);
-        assertArrayEquals(new double[]{1.5}, s.getGaussianScale(), 1e-9);
-        assertArrayEquals("default: same single scale as before", new double[]{2}, new SpotSegmenter().getScale(), 1e-9);
-        assertArrayEquals(new double[]{1}, new SpotSegmenter().getGaussianScale(), 1e-9);
-    }
-
-    @Test
-    public void spotSegmenterRSLegacySmoothScale() {
-        JSONArray json = JSONUtils.toJSONArrayMap(Arrays.asList(new SpotSegmenterRS().getParameters()));
-        replace(json, "Smooth Scale", "Smooth globalScale", 2.5); // former name and type (single number)
-        json.removeIf(o -> ((JSONObject) o).containsKey("Radii Combination")); // former configurations: radii summed
-        SpotSegmenterRS s = new SpotSegmenterRS();
-        JSONUtils.fromJSONArrayMap(Arrays.asList(s.getParameters()), json);
-        assertArrayEquals(new double[]{2.5}, s.getSmoothScales(), 1e-9);
-        assertFalse("legacy: radii summed", s.isScaleSpace());
-        assertTrue("new configuration: scale space", new SpotSegmenterRS().isScaleSpace());
-        // saved and reloaded
-        SpotSegmenterRS r = new SpotSegmenterRS();
-        s.smoothScale.getMax().setValue(3);
-        assertTrue(JSONUtils.fromJSONArrayMap(Arrays.asList(r.getParameters()), JSONUtils.toJSONArrayMap(Arrays.asList(s.getParameters()))));
-        assertArrayEquals(new double[]{2.5, 3}, r.getSmoothScales(), 1e-9);
-        assertFalse(r.isScaleSpace());
-    }
+    // loading of former configurations: see SpotSegmenterLegacyTest and SpotSegmenterRSRadiiTest
 }
