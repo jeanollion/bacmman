@@ -58,6 +58,11 @@ public class TF2engine implements DLEngine, Hint, DLMetadataConfigurable {
     SavedModelBundle model;
 
     @Override
+    public boolean keepsGPUMemory() { // TensorFlow runs inside BACMMAN: its GPU memory is released when BACMMAN is closed
+        return true;
+    }
+
+    @Override
     public int[] getGPUs() {
         return DLEngine.parseGPUList(Core.getCore().tfVisibleDeviceList);
     }

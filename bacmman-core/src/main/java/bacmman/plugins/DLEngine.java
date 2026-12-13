@@ -77,6 +77,22 @@ public interface DLEngine extends Plugin, PersistentConfiguration {
     }
 
     /**
+     * @return true if the GPU memory used by the engine is only released when BACMMAN is closed (TensorFlow running
+     * inside BACMMAN, e.g. TF2Engine): other engines that use the same GPU in the same task (UnixEngine, DockerEngine...,
+     * whose memory is released when they are closed) may then run out of GPU memory after the first position
+     */
+    default boolean keepsGPUMemory() {
+        return false;
+    }
+
+    /**
+     * @return the engine that actually runs the predictions (e.g. the engine chosen as default, for DefaultEngine)
+     */
+    default DLEngine getEffectiveEngine() {
+        return this;
+    }
+
+    /**
      * Checks, without starting the engine, that it can run on this computer. Called when a task is validated.
      * @return null if there is no issue
      */

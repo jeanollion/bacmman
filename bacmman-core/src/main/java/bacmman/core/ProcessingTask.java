@@ -291,13 +291,22 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 .forEach(m -> dlModelToDownload.put(m.getModelFilePath(), m));
         // DL engines that cannot run on this computer (e.g. not enough disk space to install them): message -> issue
         Map<String, DLEngine.InstallationIssue> dlEngineIssues = new LinkedHashMap<>();
-        Consumer<Parameter> analyzeDLEngines = container -> {
+        // engines used by the task that run on a GPU: "engine name (step)" -> GPUs
+        Map<String, int[]> gpuEnginesKeepingMemory = new LinkedHashMap<>(), otherGPUEngines = new LinkedHashMap<>();
+        BiConsumer<Parameter, String> analyzeDLEngines = (container, step) -> {
             for (PluginParameter<?> pp : ParameterUtils.getParameterByClass(container, PluginParameter.class, true)) {
                 if (!DLEngine.class.isAssignableFrom(pp.getPluginType()) || !pp.isOnePluginSet()) continue;
                 try {
                     DLEngine engine = (DLEngine) pp.instantiatePlugin();
-                    DLEngine.InstallationIssue issue = engine == null ? null : engine.checkInstallation();
+                    if (engine == null) continue;
+                    DLEngine.InstallationIssue issue = engine.checkInstallation();
                     if (issue != null) dlEngineIssues.putIfAbsent(issue.message, issue);
+                    DLEngine effective = engine.getEffectiveEngine(); // e.g. engine chosen as default
+                    int[] gpus = effective.getGPUs();
+                    if (gpus != null && IntStream.of(gpus).anyMatch(g -> g >= 0)) {
+                        String label = effective.getClass().getSimpleName() + (effective != engine ? " (default engine)" : "") + " (" + step + ")";
+                        (effective.keepsGPUMemory() ? gpuEnginesKeepingMemory : otherGPUEngines).putIfAbsent(label, gpus);
+                    }
                 } catch (RuntimeException e) {
                     logger.debug("could not check DL engine: {}", pp, e);
                 }
@@ -345,7 +354,7 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 // check dl model is on disk
                 List<MLModelFileParameter> dlModelFP = ParameterUtils.getParameterByClass(db.getExperiment().getPosition(p), MLModelFileParameter.class, true);
                 analyzeDLModelFP.accept(dlModelFP);
-                analyzeDLEngines.accept(db.getExperiment().getPosition(p));
+                analyzeDLEngines.accept(db.getExperiment().getPosition(p), "pre-processing");
             }
         }
         if (segmentAndTrack || trackOnly) {
@@ -354,11 +363,25 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
                 if (!db.getExperiment().getStructure(s).isValid()) errors.addExceptions(new Pair<>(dbName, new Exception("Configuration error @ Object Class: "+ db.getExperiment().getStructure(s).getName())));
                 List<MLModelFileParameter> dlModelFP = ParameterUtils.getParameterByClass(db.getExperiment().getStructure(s), MLModelFileParameter.class, true);
                 analyzeDLModelFP.accept(dlModelFP);
-                analyzeDLEngines.accept(db.getExperiment().getStructure(s));
+                analyzeDLEngines.accept(db.getExperiment().getStructure(s), "object class " + db.getExperiment().getStructure(s).getName());
             }
         }
         if (measurements) {
             if (!db.getExperiment().getMeasurements().isValid()) errors.addExceptions(new Pair<>(dbName, new Exception("Configuration error @ Measurements: ")));
+        }
+        // engines whose GPU memory is kept until BACMMAN is closed (TF2Engine), together with engines that release it, on the same GPU
+        List<String> keeping = new ArrayList<>(), releasing = new ArrayList<>();
+        gpuEnginesKeepingMemory.forEach((k, kg) -> otherGPUEngines.forEach((o, og) -> {
+            if (IntStream.of(kg).filter(g -> g >= 0).anyMatch(g -> IntStream.of(og).anyMatch(g2 -> g2 == g))) {
+                if (!keeping.contains(k)) keeping.add(k);
+                if (!releasing.contains(o)) releasing.add(o);
+            }
+        }));
+        if (!keeping.isEmpty()) {
+            String message = "Risk of running out of GPU memory: this task uses " + String.join(", ", keeping) + " and " + String.join(", ", releasing) + " on the same GPU. "
+                    + "TF2Engine runs inside BACMMAN and keeps the GPU memory it has used until BACMMAN is closed: the other engines may then lack GPU memory, and fail from the second position on. "
+                    + "To avoid it, use the same kind of engine for all modules (e.g. UnixEngine or DockerEngine everywhere, or TF2Engine everywhere), or run TF2Engine on another GPU (menu Option > Tensorflow Options) than the other engines (Option > Python Engine Options, Option > Docker Options).";
+            dlEngineIssues.putIfAbsent(message, new DLEngine.InstallationIssue(false, message));
         }
         dlEngineIssues.values().stream().filter(i -> i.error).forEach(i -> errors.addExceptions(new Pair<>(dbName, new Exception(i.message))));
         for (Pair<String, Throwable> e : errors.getExceptions()) publish("Invalid Task Error @"+e.key+" "+(e.value==null?"null":e.value.toString()));

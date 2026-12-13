@@ -55,9 +55,15 @@ public class DefaultEngine implements DLEngine {
 
     @Override
     public InstallationIssue checkInstallation() {
+        DLEngine e = getEffectiveEngine();
+        return e == this ? null : e.checkInstallation();
+    }
+
+    @Override
+    public DLEngine getEffectiveEngine() {
         DLEngine e = engine;
         if (e == null) e = DLEngineProvider.getDefaultEngine(ParameterUtils.getExperiment(this.modelFile), Arrays.asList(this.parameters));
-        return e == null ? null : e.checkInstallation();
+        return e == null ? this : e;
     }
 
     @Override
