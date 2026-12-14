@@ -50,12 +50,15 @@ public class IJImageDisplayer implements ImageDisplayer<ImagePlus> , OverlayDisp
     protected HashMap<Image, ImagePlus> displayedImages=new HashMap<>();
     protected HashMap<ImagePlus, Image> displayedImagesInv=new HashMap<>();
     protected HashMap<Image, Runnable> runOnClose = new HashMap<>();
+    protected final Object mapLock = new Object(); // maps are modified by worker threads (flush) and the EDT (window listeners)
     @Override
     public void removeImage(Image image) {
-        ImagePlus displayedImage = displayedImages.get(image);
-        displayedImages.remove(image);
-        if (displayedImage!=null) displayedImagesInv.remove(displayedImage);
-        Runnable roc = runOnClose.remove(image);
+        Runnable roc;
+        synchronized (mapLock) { // called on the EDT (window listener) possibly while flush runs on a worker thread
+            ImagePlus displayedImage = displayedImages.remove(image);
+            if (displayedImage != null) displayedImagesInv.remove(displayedImage);
+            roc = runOnClose.remove(image);
+        }
         if (roc != null) roc.run();
     }
     @Override public ImagePlus displayImage(Image image, double... displayRange) {
@@ -159,34 +162,48 @@ public class IJImageDisplayer implements ImageDisplayer<ImagePlus> , OverlayDisp
     }
     
     public void flush() {
-        for (ImagePlus ip : new ArrayList<>(displayedImages.values())) if (ip.isVisible()) ip.close();
-        displayedImages.clear();
-        displayedImagesInv.clear();
+        // maps are emptied before windows are closed: closing a window triggers removeImage on the EDT, which would otherwise modify them concurrently (copies could then contain null values)
+        java.util.List<ImagePlus> ips;
+        java.util.List<Runnable> rocs;
+        synchronized (mapLock) {
+            ips = new ArrayList<>(displayedImages.values());
+            rocs = new ArrayList<>(runOnClose.values());
+            displayedImages.clear();
+            displayedImagesInv.clear();
+            runOnClose.clear();
+        }
+        for (ImagePlus ip : ips) if (ip != null && ip.isVisible()) ip.close();
         // release virtual stacks (and stop their background loader threads, which otherwise keep the whole image in memory)
-        java.util.List<Runnable> rocs = new ArrayList<>(runOnClose.values());
-        runOnClose.clear();
-        rocs.forEach(Runnable::run);
+        for (Runnable roc : rocs) if (roc != null) roc.run();
     }
     @Override public void close(Image image) {
-        ImagePlus imp = this.displayedImages.remove(image); // getImage would create an ImagePlus (and a virtual stack) for images that are not displayed
+        ImagePlus imp;
+        Runnable roc;
+        synchronized (mapLock) {
+            imp = this.displayedImages.remove(image); // getImage would create an ImagePlus (and a virtual stack) for images that are not displayed
+            if (imp != null) this.displayedImagesInv.remove(imp);
+            roc = runOnClose.remove(image);
+        }
         if (imp!=null) {
             if (imp.getWindow()!=null) for (WindowListener win : imp.getWindow().getWindowListeners()) win.windowClosed(null);
             imp.close();
-            this.displayedImagesInv.remove(imp);
         }
-        Runnable roc = runOnClose.remove(image);
         if (roc != null) roc.run();
     }
     @Override public void close(ImagePlus image) {
         if (image==null) return;
-        Image im = this.displayedImagesInv.remove(image);
-        if (im!=null) this.displayedImages.remove(im);
+        Image im;
+        Runnable roc = null;
+        synchronized (mapLock) {
+            im = this.displayedImagesInv.remove(image);
+            if (im != null) {
+                this.displayedImages.remove(im);
+                roc = runOnClose.remove(im);
+            }
+        }
         if (image.getWindow()!=null) for (WindowListener win : image.getWindow().getWindowListeners()) win.windowClosed(null);
         image.close();
-        if (im!=null) {
-            Runnable roc = runOnClose.remove(im);
-            if (roc != null) roc.run();
-        }
+        if (roc != null) roc.run();
     }
 
     /*@Override public boolean isVisible(Image image) {
@@ -399,12 +416,14 @@ public class IJImageDisplayer implements ImageDisplayer<ImagePlus> , OverlayDisp
                 if (IJVirtualStack.OpenAsImage5D) s.generateImage5D();
                 else s.generateImagePlus();
                 ip = s.imp;
-                runOnClose.put(image, s::flush);
+                synchronized (mapLock) {runOnClose.put(image, s::flush);}
             } else {
                 ip = IJImageWrapper.getImagePlus(image);
             }
-            displayedImages.put(image, ip);
-            displayedImagesInv.put(ip, image);
+            synchronized (mapLock) {
+                displayedImages.put(image, ip);
+                displayedImagesInv.put(ip, image);
+            }
         }
         return ip;
     }
