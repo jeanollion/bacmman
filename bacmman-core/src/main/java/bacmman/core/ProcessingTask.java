@@ -368,6 +368,7 @@ public class ProcessingTask extends AbstractTask<ProcessingTask> {
         }
         if (measurements) {
             if (!db.getExperiment().getMeasurements().isValid()) errors.addExceptions(new Pair<>(dbName, new Exception("Configuration error @ Measurements: ")));
+            analyzeDLEngines.accept(db.getExperiment().getMeasurements(), "measurements");
         }
         // engines whose GPU memory is kept until BACMMAN is closed (TF2Engine), together with engines that release it, on the same GPU
         List<String> keeping = new ArrayList<>(), releasing = new ArrayList<>();
