@@ -703,6 +703,7 @@ public class ConfigurationLibrary {
             copyTree(remoteConfig.getRoot(), sideB.repository(), sideA, "Configuration B copied to A", linkMode);
             return;
         }
+        datasetConfigurationReloaded(); // the copy must modify the current configuration of the dataset
         if (localConfig == null) return;
         String remoteID = remoteSelector.getSelectedGist().getID();
         int remoteIdx = remoteSelector.getSelectedGistNode().getObjectClassIdx();
@@ -724,6 +725,7 @@ public class ConfigurationLibrary {
      * @param linkMode see {@link GistConfiguration.LINK_MODE}
      */
     protected void copyLeftToRight(GistConfiguration.LINK_MODE linkMode) {
+        datasetConfigurationReloaded(); // the copied configuration must be the current configuration of the dataset
         if (localConfig == null || remoteConfig == null) return;
         if (originalMode) {
             copyBetweenLocalCopyAndOriginal(false);
@@ -1715,8 +1717,21 @@ public class ConfigurationLibrary {
     }
 
     public void focusGained() {
+        datasetConfigurationReloaded();
         if (PROCESSING.equals(currentMode))
             setProcessing((String) localSelectorJCB.getSelectedItem()); // update object class list
+    }
+
+    /**
+     * To be called when the configuration of the dataset may have been re-read from file (e.g. after running tasks: new instance): otherwise the library would display and modify the previous instance.
+     * The dataset side is re-displayed, the library side and its unsaved modifications are kept
+     */
+    public void datasetConfigurationReloaded() {
+        if (db == null || db.getExperiment() == xp) return;
+        logger.warn("configuration of the dataset was re-read: update the library");
+        if (bacmmanLogger != null) bacmmanLogger.setMessage("Configuration library: the configuration of the dataset was re-read, the dataset side is updated");
+        xp = db.getExperiment();
+        if (!repoMode) updateLocalSelector();
     }
 
     public void focusLost() {

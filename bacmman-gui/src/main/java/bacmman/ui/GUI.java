@@ -2374,7 +2374,7 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 boolean close = dataAnalysisPanel.close();
                 if (close) {
                     tabIndex.remove(TAB.JUPYTER_PANEL.name());
-                    configurationLibrary = null;
+                    dataAnalysisPanel = null;
                 }
                 return close;
             };
@@ -4692,8 +4692,9 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
             }
         }
         Task.executeTasks(tasks, getUserInterface(), getPreProcessingMemoryThreshold(), () -> {
-            db.clearCache(true, true, true);
+            db.clearCache(true, true, true); // the configuration is re-read from file: new instance
             updateConfigurationTree();
+            if (configurationLibrary != null) configurationLibrary.datasetConfigurationReloaded(); // otherwise the library would modify the previous instance of the configuration
             loadObjectTrees();
         });
     }//GEN-LAST:event_runSelectedActionsMenuItemActionPerformed
