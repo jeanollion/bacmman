@@ -14,7 +14,7 @@ import java.nio.file.Paths;
 import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.*;
 
 /**
- * Prints the segmenter of the processing pipeline of the datasets before and after the conversion to SegmentThenTrack / DistanceTracker of the benchmarks ({@link ProcessingOptimizationBenchmark#useDistanceTracker}). Run with -Dilp.datasets=DIR1,DIR2
+ * Prints the segmenter of the processing pipeline of the datasets before and after the conversion to SegmentThenTrack / GenericTracker of the benchmarks ({@link ProcessingOptimizationBenchmark#useGenericTracker}). Run with -Dilp.datasets=DIR1,DIR2
  */
 public class PipelineConversionCheck {
     @Test
@@ -38,7 +38,7 @@ public class PipelineConversionCheck {
                     else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
                 }
                 log(name, "BEFORE " + pp.getPluginName() + " segmenter: " + findByName(pp, "Segmentation algorithm").toJSONEntry());
-                useDistanceTracker(pp);
+                useGenericTracker(pp);
                 log(name, "AFTER " + pp.getPluginName() + " segmenter: " + findByName(pp, "Segmentation algorithm").toJSONEntry());
                 log(name, "AFTER tracker: " + findByName(pp, "Tracker").toJSONEntry());
                 if (Boolean.getBoolean("ilp.countCandidates")) { // candidates of the curated tracks: original pipeline vs converted

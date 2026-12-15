@@ -31,6 +31,7 @@ import bacmman.measurement.MeasurementExtractor;
 import bacmman.plugins.plugins.processing_pipeline.SegmentOnly;
 import bacmman.processing.bacteria_spine.SpineOverlayDrawer;
 import bacmman.processing.bacteria_spine.BacteriaSpineFactory;
+import bacmman.image.Image;
 import bacmman.image.ImageFloat;
 import bacmman.image.ImageProperties;
 import bacmman.image.Offset;
@@ -68,44 +69,44 @@ import java.util.stream.Stream;
  *
  * @author Jean Ollion
  */
-public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.AnnotationReviewProvider, bacmman.plugins.Optimizable, bacmman.plugins.ObjectSelectingTracker, bacmman.plugins.DefaultDataset {
-    final static Logger logger = LoggerFactory.getLogger(DistanceTracker.class);
+public class GenericTracker implements bacmman.plugins.Tracker, TestableProcessingPlugin, Hint, HintSimple, bacmman.plugins.OptimizationObjectiveProvider, bacmman.plugins.AnnotationReviewProvider, bacmman.plugins.Optimizable, bacmman.plugins.ObjectSelectingTracker, bacmman.plugins.DefaultDataset {
+    final static Logger logger = LoggerFactory.getLogger(GenericTracker.class);
     private static final String CONF_HINT = "<br /><br /><b>Checking the configuration</b><br />In test mode, select exactly two spots and choose <em>Display Spot Projection</em> from the right-click menu: the first spot projected into the bacterium of the second spot is shown in orange (and the second spot projected back into the bacterium of the first spot), and the distances are written in the console (projection only, with rotation correction, with gap penalty, and the linking distance compared to the thresholds). <em>Display Spine</em> also opens the spines of the two bacteria.<br />The test image <em>Bacteria Spines</em> (contour, width directions, center line and first pole) shows the spine computed for each bacterium";
     public static String calibrationTT = "<br />Unit: µm if <em>Use calibrated distance</em> is set (check that the image calibration is correct, or set it manually in the parameters of the position: see <a href='https://github.com/jeanollion/bacmman/wiki/Image-Import#Image-calibration'>Image calibration on bacmman's wiki</a>), pixels otherwise";
 
-    ParentObjectClassParameter compartmentStructure = new ParentObjectClassParameter("Bacteria Object Class", -1, -1, false, false).setEmphasized(true).setHint("Object class of the bacteria that contain the spots. A spot can only be linked to spots of the same bacterium lineage.<br />Each spot is assigned to the bacterium it overlaps the most; a spot that overlaps no bacterium is assigned to the bacterium whose contour is the closest. Two spots can only be linked if their bacteria belong to the same track, or to tracks connected by divisions. The shape of each bacterium (its spine, see the help of the tracker) is used to correct distances for the growth and motion of the bacteria");
+    ParentObjectClassParameter compartmentStructure = new ParentObjectClassParameter("Bacteria Object Class", -1, -1, false, false).setEmphasized(true).setHint("The bacteria that contain the spots. A spot can only be linked to spots of the same bacterium, or of its mother / daughter bacteria (the lineage), so spots of neighboring bacteria are never confused. The bacteria must be segmented and tracked before the spots.<br />Technical: each spot is assigned to the bacterium it overlaps the most; a spot that overlaps no bacterium is assigned to the bacterium whose contour is the closest (e.g. a spot between two daughter cells just after division). Two spots can only be linked if their bacteria belong to the same track, or to tracks connected by divisions. The spine of each bacterium (see the help of the tracker) is used to correct distances for the growth and motion of the bacteria");
     public enum DISTANCE {BACTERIA_SPINE, EUCLIDEAN}
-    EnumChoiceParameter<DISTANCE> distance = new EnumChoiceParameter<>("Distance", DISTANCE.values(), DISTANCE.BACTERIA_SPINE).setEmphasized(true).setHint("Distance between two spots of different frames:<ul><li>BACTERIA_SPINE: distance corrected for the motion and the growth of the bacteria: spot positions are expressed in the coordinate system of the spine of their bacterium (see the help of the tracker)</li><li>EUCLIDEAN: distance between the spot centers</li></ul>In both cases, spots can only be linked if they are in the same bacterium lineage (including across divisions)");
-    EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>("Bacteria Growth Mode", BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint("How the spots are assumed to move when their bacterium grows. Choose it according to where the bacteria grow:<ul><li>"+ BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL+": growth is uniform along the bacterium: a spot keeps its relative position between the poles (e.g. at 30% of the length)</li><li>"+ BacteriaSpineLocalizer.PROJECTION.NEAREST_POLE+": growth happens at mid-cell (<em>midcell expansion</em>): a spot keeps its distance to its nearest pole</li><li>"+ BacteriaSpineLocalizer.PROJECTION.IDENTITY+": no growth correction: a spot keeps its distance to the first pole</li></ul>Technical: the rule is applied to the curvilinear coordinate (distance along the spine), from frame to frame along the lineage. At a division, the two daughter bacteria are considered end to end as a single bacterium (sum of their spine lengths): the coordinate is computed in this virtual bacterium, then expressed in the daughter that contains it");
-    BooleanParameter projectOnSameSide = new BooleanParameter("Correct Rotation", true).setHint("Ignores on which side of the bacterium a spot is when computing distances. Bacteria can rotate around their long axis, which makes a spot seem to jump from one side to the other; set this option so that such jumps do not prevent linking.<br />If the first spot is more than 1 pixel away from the spine and the second spot is on the other side, the second spot is mirrored to the same side of the spine before the distance is computed. In 3D, the second spot is rotated around the spine to the same angle as the first spot, keeping its distance to the spine");
-    EnumChoiceParameter<BacteriaSpineLocalizer.DISTANCE> distanceMode = new EnumChoiceParameter<>("Distance Direction", BacteriaSpineLocalizer.DISTANCE.values(), BacteriaSpineLocalizer.DISTANCE.FORWARD).setHint("Which of the two spots is moved into the bacterium of the other one to measure their distance. "+BacteriaSpineLocalizer.DISTANCE.FORWARD+" is the usual choice; the other modes can be tried when projections into one direction are not reliable (e.g. one of the bacteria is badly segmented).<ul><li>"+BacteriaSpineLocalizer.DISTANCE.FORWARD+": the spot at frame F is projected into the bacterium of the spot at frame F+N</li><li>"+BacteriaSpineLocalizer.DISTANCE.BACKWARD+": the spot at frame F+N is projected back into the bacterium of the spot at frame F</li><li>"+BacteriaSpineLocalizer.DISTANCE.AVERAGE+": average of the forward and backward distances. Spots cannot be linked if one of the two distances cannot be computed</li></ul>Technical: the spine coordinate is carried frame by frame along the lineage (forward or backward, taking divisions into account, see <em>Bacteria Growth Mode</em>), then converted to a position in the destination bacterium, where the euclidean distance is measured");
+    EnumChoiceParameter<DISTANCE> distance = new EnumChoiceParameter<>("Distance", DISTANCE.values(), DISTANCE.BACTERIA_SPINE).setEmphasized(true).setHint("How the distance between two objects of different frames is measured: choose it according to where the objects are.<ul><li>EUCLIDEAN: straight distance between the object centers in the image. Suited to most objects. Objects can only be linked if their segmentation parents (e.g. microchannels, or the whole field) belong to the same track. If the objects are carried along by moving or growing structures (e.g. spots in bacteria), they seem to move, so larger linking distances are needed</li><li>BACTERIA_SPINE: for spots inside bacteria: measured inside the bacterium, so that a spot that is only carried along by the growth or the motion of its bacterium is not considered as moving. Spots can only be linked within the same bacterium lineage (including across divisions). Requires segmented and tracked bacteria</li></ul>Technical: with BACTERIA_SPINE, spot positions are expressed in the coordinate system of the spine of their bacterium and carried along the lineage (see the help of the tracker)");
+    EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>(BacteriaSpineLocalizer.PROJECTION_NAME, BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint(BacteriaSpineLocalizer.PROJECTION_HINT);
+    BooleanParameter projectOnSameSide = new BooleanParameter(BacteriaSpineLocalizer.SAME_SIDE_NAME, true).setHint(BacteriaSpineLocalizer.SAME_SIDE_HINT);
+    EnumChoiceParameter<BacteriaSpineLocalizer.DISTANCE> distanceMode = new EnumChoiceParameter<>(BacteriaSpineLocalizer.DISTANCE_MODE_NAME, BacteriaSpineLocalizer.DISTANCE.values(), BacteriaSpineLocalizer.DISTANCE.FORWARD).setHint(BacteriaSpineLocalizer.DISTANCE_MODE_HINT);
     EnumChoiceParameter<BacteriaSpineLocalizer.COORDINATES_3D> coordinates3D = BacteriaSpineLocalizer.getCoordinates3DParameter("3D Coordinate System", false);
     ConditionalParameter<DISTANCE> distanceCond = new ConditionalParameter<>(distance).setActionParameters(DISTANCE.BACTERIA_SPINE, compartmentStructure, projectionType, projectOnSameSide, distanceMode, coordinates3D);
-    BooleanParameter calibration = new BooleanParameter("Use calibrated distance", true).setHint("Unit of the distance parameters: µm if set (using the calibration of the images), pixels otherwise.<br />Applies to the <em>Distance Scale</em> of the linking algorithm");
+    BooleanParameter calibration = new BooleanParameter("Use calibrated distance", true).setHint("If set, the distances of the tracker and of its linking algorithm (e.g. the <em>Distance Scale</em>) are in µm, using the calibration of the images; otherwise they are in pixels. Changing this option does not convert the values already set: set the distances again in the new unit.<br />Technical: the calibration in XY (and in Z for 3D images) of the position is used; check it in the parameters of the position (see <a href='https://github.com/jeanollion/bacmman/wiki/Image-Import#Image-calibration'>Image calibration on bacmman's wiki</a>)");
     /** @return ILPLinker if it is installed (module bacmman-ilp), LAPLinker otherwise */
     public static String defaultLinker() {
         try {
-            Class.forName("bacmman.plugins.plugins.linkers.ILPLinker", false, DistanceTracker.class.getClassLoader());
+            Class.forName("bacmman.plugins.plugins.linkers.ILPLinker", false, GenericTracker.class.getClassLoader());
             return "ILPLinker";
         } catch (ClassNotFoundException | LinkageError e) {
             return "LAPLinker";
         }
     }
-    PluginParameter<bacmman.plugins.Linker> linker = new PluginParameter<>("Linking Algorithm", bacmman.plugins.Linker.class, defaultLinker(), false).addNewInstanceConfiguration(l -> configureLinker(l)).setEmphasized(true).setHint("Algorithm that chooses the links between spots, using the distance of this tracker.<ul><li>ILPLinker (default when installed): chooses all the links of the movie at once (best overall set of tracks); can also decide which uncertain spots are kept (<em>Object Selection</em>), use a model of the probability of each link (<em>Link Model</em>), and favor tracks of a typical length (<em>Track Length</em>; for spots in bacteria, set <em>Length Borders</em> to OBJECT_CLASS with the bacteria, so that tracks cut by a division or by the start / end of a bacterium are not penalized)</li><li>LAPLinker: links frame by frame, then closes gaps; with a selection, uncertain spots are kept only if they are linked to reliable spots</li></ul>Technical: distances of the linking algorithm are in the unit of this tracker (see <em>Use calibrated distance</em>)");
+    PluginParameter<bacmman.plugins.Linker> linker = new PluginParameter<>("Linking Algorithm", bacmman.plugins.Linker.class, defaultLinker(), false).addNewInstanceConfiguration(l -> configureLinker(l)).setEmphasized(true).setHint("Method that decides which objects are linked from frame to frame, using the distances measured by this tracker.<ul><li>ILPLinker (default when installed): chooses all the links of the movie at once, which gives the best overall set of tracks. It can also decide which uncertain spots are kept (<em>Object Selection</em>), use a model of the probability of each link (<em>Link Model</em>), and favor tracks of a typical length (<em>Track Length</em>: for spots in bacteria, set <em>Length Borders</em> to OBJECT_CLASS with the bacteria, so that tracks cut by a division or by the appearance / disappearance of a bacterium are not penalized)</li><li>LAPLinker: faster and simpler: links frame by frame, then closes gaps; with an object selection, uncertain spots are kept only if they are linked to reliable spots</li></ul>Technical: distances of the linking algorithm are in the unit of this tracker (see <em>Use calibrated distance</em>)");
     Parameter[] parameters = new Parameter[]{distanceCond, calibration, linker};
 
-    static String toolTipSimple = "<b>Tracker for spots inside bacteria</b><br />" +
-            "Follows spots (e.g. fluorescent foci) over time inside bacteria that are already segmented and tracked. Spots are only linked within the same bacterium lineage (a spot can follow its bacterium through divisions). Distances are measured in the bacterium: a spot that is just carried along by the growth or the motion of its bacterium is not considered as moving (see <em>Distance</em> and the description below)." +
+    static String toolTipSimple = "<b>Generic tracker</b><br />" +
+            "Follows objects (e.g. fluorescent spots, cells) over time. Two choices make it adaptable: how the distance between objects of different frames is measured (<em>Distance</em>), and the method that decides the links (<em>Linking Algorithm</em>). Objects are only linked within the same parent track; with the BACTERIA_SPINE distance, spots are linked within the same bacterium lineage (a spot can follow its bacterium through divisions) and a spot that is just carried along by the growth or the motion of its bacterium is not considered as moving (see the description below)." +
             "<br /><b>How to use it</b><ul>" +
-            "<li>Set <em>Bacteria Object Class</em> (the bacteria that contain the spots)</li>" +
-            "<li>In the <em>Linking Algorithm</em> (ILPLinker by default), set the <em>Distance Scale</em>: typical distance a spot moves between two frames (in µm); the other distances are multiples of it</li>" +
-            "<li>To remove false spots (e.g. noise) while keeping faint true ones, set <em>Object Selection</em> in the linking algorithm: a spot is kept if it is reliable, or if it fits well in a track. With PROBABILITY_MODEL, a model of spot features (LogisticSpotModel) gives the probability that each spot is true: it is provided fitted on reference data, and can be fitted on your curated data</li>" +
+            "<li>Choose the <em>Distance</em>: EUCLIDEAN for most objects, BACTERIA_SPINE for spots inside bacteria. With BACTERIA_SPINE, set <em>Bacteria Object Class</em> (the bacteria that contain the spots) and <em>"+BacteriaSpineLocalizer.PROJECTION_NAME+"</em> (where your bacteria grow)</li>" +
+            "<li>In the <em>Linking Algorithm</em> (ILPLinker by default), set the <em>Distance Scale</em>: typical distance an object moves between two frames (in µm). The other distances are multiples of it: increasing it allows longer jumps between frames, but close objects are more easily confused</li>" +
+            "<li>To remove false objects (e.g. noise) while keeping faint true ones, set <em>Object Selection</em> in the linking algorithm: an object is kept if it is reliable, or if it fits well in a track. Choose the <em>Object Score</em>: the quality given by the segmenter, a quality computed by the tracker, or (PROBABILITY_MODEL) a model of object features (e.g. LogisticSpotModel for spots) gives the probability that each object is true: it is provided fitted on reference data, and can be fitted on your curated data</li>" +
             "<li>Parameters and models can be adjusted automatically on curated data (Parameter Tuning tab); models can also be fitted on the default dataset provided with the tracker (right-click on a model)</li></ul>" +
-            "Bacteria should be regular objects (no holes, more than 2 pixels thick); if needed, regularize them (e.g. binary close and fill holes)." +
-            "<br /><br /><b>Technical</b><br />The linking algorithm defines which spots can be linked (distance scale, maximal distances, maximal gap, splits / merges), the costs of the links and the optional <em>Object Selection</em>: which spots are kept, from their quality (given by the segmenter, or computed by the tracker) or from the calibrated log-odds given by a spot model (logistic model of spot features computed by the tracker, or a neural network). With a link model, the tracker also computes the features of the candidate links (distance in units of the distance scale, number of missing frames, log-odds of the two spots...). Spots are selected with the processing pipelines SegmentAndTrack and SegmentThenTrack.";
+            "With BACTERIA_SPINE, bacteria should be regular objects (no holes, more than 2 pixels thick); if needed, regularize them (e.g. binary close and fill holes)." +
+            "<br /><br /><b>Technical</b><br />The linking algorithm defines which objects can be linked (distance scale, maximal distances, maximal gap, splits / merges), the costs of the links and the optional <em>Object Selection</em>: which objects are kept, from their quality (given by the segmenter, or computed by the tracker) or from the calibrated log-odds given by an object model (logistic model of spot features computed by the tracker, or a neural network). With a link model, the tracker also computes the features of the candidate links (distance in units of the distance scale, number of missing frames, log-odds of the two objects...). Objects are selected with the processing pipelines SegmentAndTrack and SegmentThenTrack.";
     static String corrDesc = "<br /><br /><b>Correction of bacteria motion and growth</b><br />Between two frames, a spot moves because of: <ol><li>its own motion within the bacterium</li><li>the motion of the bacterium, e.g. when it is pushed along the microchannel by the growth of the bacteria closer to the dead-end</li><li>the growth of the bacterium</li></ol>To keep only the first one, spot positions are expressed in a coordinate system attached to the bacterium: its <em>spine</em>." +
             "<br /><br /><b>Spine coordinates</b><br />The spine is the center line of the bacterium, from one pole to the other. A position is described by its curvilinear coordinate (distance along the spine from the first pole) and its radial coordinate (signed distance to the spine, perpendicular to it). The spine length (distance between the poles along the spine) is larger than the straight distance between the poles when the bacterium is curved." +
-            "<br /><br /><b>Distance between two spots</b><br />To compare a spot at frame F with a spot at frame F+N, the spine coordinate of the first spot is carried frame by frame along the lineage of its bacterium, adjusted for growth (see <em>Bacteria Growth Mode</em>) and for divisions, then converted back into a position in the bacterium of the second spot. The distance is the euclidean distance between this projected position and the second spot (or the reverse projection, see <em>Distance Direction</em>), optionally ignoring the side of the spine (<em>Correct Rotation</em>)." +
+            "<br /><br /><b>Distance between two spots</b><br />To compare a spot at frame F with a spot at frame F+N, the spine coordinate of the first spot is carried frame by frame along the lineage of its bacterium, adjusted for growth (see <em>"+BacteriaSpineLocalizer.PROJECTION_NAME+"</em>) and for divisions, then converted back into a position in the bacterium of the second spot. The distance is the euclidean distance between this projected position and the second spot (or the reverse projection, see <em>"+BacteriaSpineLocalizer.DISTANCE_MODE_NAME+"</em>), optionally ignoring the side of the spine (<em>"+BacteriaSpineLocalizer.SAME_SIDE_NAME+"</em>)." +
             "<br /><br /><b>Spine computation</b><br />The mask of the bacterium is regularized (binary opening of radius 1 pixel, then closing of radius 3 pixels) and its contour is smoothed (gaussian smoothing of scale 3 pixels with a correction of the shrinkage, so that bacteria are not shortened, and a lighter smoothing of scale 1.5 pixels near the poles). The center line follows the skeleton of the mask; at each end it is extended in a straight line until the contour, perpendicular to the average width direction of the last skeleton points: the end of this extension is the pole. The first pole is the end closest to the top-left corner of the image (smallest x + y; in 3D smallest x + y + z, with z in the same unit as x and y)." +
             "<br /><br /><b>3D images</b><br />Two coordinate systems are available (see <em>3D Coordinate System</em>). With the 3D spine, the center line is a 3D line traced inside the bacterium; its z coordinate is smoothed at a scale proportional to the z step (z is usually sampled more coarsely than x and y), the width is measured on the contours of the z-slices, and positions are described by the curvilinear coordinate and two coordinates in the plane perpendicular to the spine, defined by a frame that does not rotate around the spine. With the 2.5D system, the spine is computed in 2D on the projection of the bacterium in the XY plane, and the height of a position is measured relative to the mid-plane of the bacterium. In both cases distances are computed in 3D, using the calibration in z." + BacteriaSpineLocalizer.EXPERIMENTAL_3D;
     static String acknwoledge = "<br /><br />ILPLinker: global linking by integer linear programming (OR-Tools CP-SAT), as in motile (Malin-Mayor, Lambert et al.). LAPLinker is based on TrackMate's implementation (<a href='https://imagej.net/TrackMate'>https://imagej.net/TrackMate</a>) of u-track software (<a href='https://www.utsouthwestern.edu/labs/jaqaman/software/'>https://www.utsouthwestern.edu/labs/jaqaman/software/</a>)";
@@ -121,14 +122,14 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     }
 
 
-    public DistanceTracker setCompartimentStructure(int compartimentStructureIdx) {
+    public GenericTracker setCompartimentStructure(int compartimentStructureIdx) {
         this.compartmentStructure.setSelectedClassIdx(compartimentStructureIdx);
         return this;
     }
     /**
      * Sets a numerical or choice parameter of the linking algorithm (or of its object selection), by name
      */
-    public DistanceTracker setLinkerParameter(String name, Object value) {
+    public GenericTracker setLinkerParameter(String name, Object value) {
         setByName(linker, name, value);
         return this;
     }
@@ -147,7 +148,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         return false;
     }
 
-    public DistanceTracker setLinker(bacmman.plugins.Linker l) {
+    public GenericTracker setLinker(bacmman.plugins.Linker l) {
         linker.setPlugin(l);
         return this;
     }
@@ -217,10 +218,9 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     }
 
     public static final String SEGMENTER_QUALITY = "Segmenter Quality";
-    public static final String[] TEMPORAL_FEATURES = {"has previous", "previous G median", "previous distance", "has next", "next G median", "next distance"};
 
     /**
-     * @return names of the features of the spot probability model: intensity features (see {@link SpotFeatures}) then, if <em>Temporal Features</em> is selected, temporal features. No position feature: the segmenter quality is not a feature either, since the model replaces it
+     * @return names of the features of the spot probability model: intensity features in scale space (see {@link SpotFeatures}). No position feature: the segmenter quality is not a feature either, since the model replaces it
      */
     public String[] featureNames() {
         return featureConfig().featureNames();
@@ -232,8 +232,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     }
 
     /**
-     * Features of the spots of {@param parentTrack} used by the spot probability model (see {@link #featureNames()}): intensity features normalized by the background of the bacterium ({@link SpotFeatures}),
-     * and, if <em>Temporal Features</em> is selected, for the previous (resp. next) frame: whether a spot can be linked (within the maximal linking distance between successive frames, with the distance of this tracker), the highest normalized median gaussian value of these spots and the distance to the closest spot relative to the maximal distance (capped at 3)
+     * Features of the spots of {@param parentTrack} used by the spot probability model (see {@link #featureNames()}): intensity features in scale space, normalized by the background of the bacterium ({@link SpotFeatures})
      */
     public Map<SegmentedObject, double[]> spotFeatures(int structureIdx, List<SegmentedObject> parentTrack) {
         SpotContext ctx = prepare(structureIdx, parentTrack, true);
@@ -242,77 +241,36 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
 
     Map<SegmentedObject, double[]> spotFeatures(int structureIdx, List<SegmentedObject> parentTrack, SpotContext ctx) {
         Map<SegmentedObject, double[]> res = new HashMap<>();
-        Map<Integer, List<SegmentedObject>> byFrame = new HashMap<>();
-        Map<SegmentedObject, NestedSpot> spots = new HashMap<>();
-        boolean includeLQ = ctx.distParams.includeLQ;
-        ctx.distParams.includeLQ = true;
         SpotFeatures.Config config = featureConfig().getFeatureConfig();
-        boolean temporal = featureConfig().temporalFeatures();
-        List<String> intensityNames = Arrays.asList(SpotFeatures.featureNames(config));
-        int nI = intensityNames.size(), nF = nI + (temporal ? TEMPORAL_FEATURES.length : 0);
-        int brightness = intensityNames.indexOf(SpotFeatures.brightness(config)); // brightness of the spots of the previous / next frames
+        // noise of the maps: spatial correlation of the background noise estimated on all the bacteria of the track (more reliable than per frame)
+        SpotFeatures.NoiseEstimation ne = new SpotFeatures.NoiseEstimation(config.background);
+        int compartmentIdx = compartmentIdx();
+        parentTrack.parallelStream().forEach(p -> {
+            Image im = p.getPreFilteredImage(structureIdx);
+            if (compartmentIdx < 0) ne.add(im, p);
+            else p.getChildren(compartmentIdx).forEach(b -> ne.add(im, b));
+        });
+        SpotFeatures.NoiseNormalization noise = ne.get();
         for (SegmentedObject p : parentTrack) {
             Stream<SegmentedObject> cs = p.getChildren(structureIdx);
             if (cs == null) continue;
             List<SegmentedObject> children = cs.collect(Collectors.toList());
             if (children.isEmpty()) continue;
-            byFrame.put(p.getFrame(), children);
             List<Region> regions = children.stream().map(SegmentedObject::getRegion).collect(Collectors.toList());
-            double[][] fi = SpotFeatures.intensityFeatures(p.getPreFilteredImage(structureIdx), regions, r -> ctx.mutationMapParentBacteria.get(r), p, config);
-            for (int i = 0; i < children.size(); ++i) {
-                SegmentedObject o = children.get(i);
-                double[] f = new double[nF];
-                System.arraycopy(fi[i], 0, f, 0, nI);
-                res.put(o, f);
-                NestedSpot sp = ctx.toSpot(o.getRegion());
-                if (sp != null) spots.put(o, sp);
-            }
+            double[][] fi = SpotFeatures.intensityFeatures(p.getPreFilteredImage(structureIdx), regions, r -> ctx.mutationMapParentBacteria.get(r), p, config, SpotFeatures.featureNames(config), noise);
+            for (int i = 0; i < children.size(); ++i) res.put(children.get(i), fi[i]);
         }
-        double maxD = ctx.maxLinkingDistance;
-        boolean scaled = !Double.isNaN(ctx.distanceScale);
-        double unit = scaled ? ctx.distanceScale : maxD, cap = scaled ? TEMPORAL_DISTANCE_CAP / DEFAULT_MODEL_DISTANCE_SCALE : TEMPORAL_DISTANCE_CAP;
-        if (temporal) for (Map.Entry<Integer, List<SegmentedObject>> e : byFrame.entrySet()) {
-            for (SegmentedObject o : e.getValue()) {
-                double[] f = res.get(o);
-                NestedSpot so = spots.get(o);
-                for (int dir = 0; dir < 2; ++dir) {
-                    int off = nI + 3 * dir;
-                    List<SegmentedObject> other = byFrame.get(e.getKey() + (dir == 0 ? -1 : 1));
-                    double bestQ = Double.NaN, minD = Double.POSITIVE_INFINITY;
-                    if (so != null && other != null) for (SegmentedObject t : other) {
-                        NestedSpot st = spots.get(t);
-                        if (st == null) continue;
-                        double d = Math.sqrt(dir == 0 ? st.squareDistanceTo(so) : so.squareDistanceTo(st));
-                        if (!Double.isFinite(d)) continue;
-                        minD = Math.min(minD, d);
-                        if (d <= maxD) {
-                            double q = res.get(t)[brightness];
-                            if (Double.isNaN(bestQ) || q > bestQ) bestQ = q;
-                        }
-                    }
-                    f[off] = Double.isNaN(bestQ) ? 0 : 1;
-                    f[off + 1] = bestQ; // NaN if none: replaced by the training mean, see has previous / next
-                    f[off + 2] = Double.isFinite(minD) && unit > 0 ? Math.min(cap, minD / unit) : cap;
-                }
-            }
-        }
-        ctx.distParams.includeLQ = includeLQ;
         return res;
     }
 
-    /** spot vector: features of a spot compared between the two spots of a link (DISTANCE_PROBABILITY_VECTOR) */
-    static final String[] SPOT_VECTOR = {"G median", "L median", "G max", "log size"};
-
-    /** @return names of the spot features of the hand-crafted spot vector for the current settings (reference values, with their scales) */
+    /** @return names of the components of the hand-crafted spot vector, compared between the two spots of a link (DISTANCE_PROBABILITY_VECTOR): the features of the spot model (statistics at every scale, see {@link SpotFeatures}) */
     String[] spotVector() {
-        SpotFeatures.Config c = featureConfig().getFeatureConfig();
-        return new String[]{SpotFeatures.gMedian(c.gaussianScale), SpotFeatures.lMedian(c.laplacianScale), SpotFeatures.gMax(c.gaussianScale), SpotFeatures.LOG_SIZE};
+        return featureNames();
     }
-    static final int[] SPOT_VECTOR_IDX = {0, 1, 2, 3}; // first features with both transforms (gaussian and laplacian, see SpotFeatures): the hand-crafted vector requires them
-    static final int G_MEDIAN = 0;
 
+    /** @return names of the link features of {@param set}, with the norm of the difference of the spot vectors (DISTANCE_PROBABILITY_VECTOR) */
     public static String[] linkFeatureNames(LINK_FEATURE_SET set) {
-        return linkFeatureNames(set, VECTOR_DIFFERENCE.PER_COMPONENT, SPOT_VECTOR);
+        return linkFeatureNames(set, VECTOR_DIFFERENCE.NORM, new String[0]);
     }
 
     /**
@@ -321,7 +279,6 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     public static String[] linkFeatureNames(LINK_FEATURE_SET set, VECTOR_DIFFERENCE vectorDifference, String[] vectorNames) {
         List<String> res = new ArrayList<>(Arrays.asList("distance", "distance^2", "gap"));
         switch (set) {
-            case DISTANCE_BRIGHTNESS: res.addAll(Arrays.asList("source G median", "target G median", "min G median")); break;
             case DISTANCE_PROBABILITY_VECTOR:
                 res.addAll(Arrays.asList("source log-odds", "target log-odds", "min log-odds"));
                 if (VECTOR_DIFFERENCE.NORM.equals(vectorDifference)) res.addAll(Arrays.asList("|delta vector|", "|delta vector|^2"));
@@ -341,7 +298,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     int lastVectorDimension = -1;
 
     /**
-     * @param vectorDim dimension of the spot vector of the spot model plugin, -1 for the hand-crafted spot vector (see {@link #SPOT_VECTOR})
+     * @param vectorDim dimension of the spot vector of the spot model plugin, -1 for the hand-crafted spot vector (see {@link #spotVector})
      */
     String[] linkFeatureNames(int vectorDim) {
         return linkFeatureNames(linkFeatureSet(), vectorDim);
@@ -400,12 +357,9 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         return o.toJSONString();
     }
 
-    /** hand-crafted spot vector (see {@link #SPOT_VECTOR}) from the spot features */
+    /** hand-crafted spot vector (see {@link #spotVector}): the spot features */
     static double[] handCraftedVector(double[] f) {
-        if (f == null) return null;
-        double[] v = new double[SPOT_VECTOR_IDX.length];
-        for (int i = 0; i < v.length; ++i) v[i] = f[SPOT_VECTOR_IDX[i]];
-        return v;
+        return f;
     }
 
     /**
@@ -417,7 +371,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     }
 
     /**
-     * @param fa features of the source spot (see {@link #featureNames()}), used by DISTANCE_BRIGHTNESS
+     * @param fa features of the source spot (see {@link #featureNames()})
      * @param la log-odds of the source spot (spot probability model), NaN if none
      * @param va vector of the source spot (DISTANCE_PROBABILITY_VECTOR)
      */
@@ -425,7 +379,6 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         double d = Math.sqrt(a.squareDistanceTo(b)) / (maxD > 0 ? maxD : 1);
         double[] base = {d, d * d, b.getFrame() - a.getFrame() - 1};
         switch (set) {
-            case DISTANCE_BRIGHTNESS: return new double[]{d, d * d, base[2], fa[G_MEDIAN], fb[G_MEDIAN], Math.min(fa[G_MEDIAN], fb[G_MEDIAN])};
             case DISTANCE_PROBABILITY: return new double[]{d, d * d, base[2], la, lb, Math.min(la, lb)};
             case DISTANCE_PROBABILITY_VECTOR: {
                 boolean norm = VECTOR_DIFFERENCE.NORM.equals(vectorDifference);
@@ -497,7 +450,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
      * @return JSON of a default model (resource of this class, fitted on curated data, see DefaultSpotLinkModels in the tests), null if none
      */
     static String defaultModel(String resource) {
-        try (java.io.InputStream in = DistanceTracker.class.getResourceAsStream("nested_spot_tracker/" + resource)) {
+        try (java.io.InputStream in = GenericTracker.class.getResourceAsStream("nested_spot_tracker/" + resource)) {
             if (in == null) return null;
             return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (java.io.IOException e) {
@@ -507,10 +460,8 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
 
     /** distance scale (µm) at which the default models are equivalent to the models fitted with a maximal frame-to-frame linking distance of 1 µm (distance features relative to it): median displacement of the true links between successive frames of the curated data */
     public static final double DEFAULT_MODEL_DISTANCE_SCALE = 0.19; // median 0.187 µm (fluo160428) and 0.190 µm (fluo151127), 90%: 0.37 µm, 99%: 0.60 µm
-    /** cap of the distance to the closest spot of the previous / next frame (temporal spot features), in units of the maximal frame-to-frame distance (no distance scale) or in µm (distance scale, in units of the scale: this value / the default model scale) */
-    static final double TEMPORAL_DISTANCE_CAP = 3;
     static final Map<String, Integer> DISTANCE_FEATURES = new HashMap<String, Integer>() {{
-        put("distance", 1); put("distance^2", 2); put("previous distance", 1); put("next distance", 1);
+        put("distance", 1); put("distance^2", 2);
     }};
 
     static final bacmman.processing.linking.ObjectSelection NO_SELECTION = new bacmman.processing.linking.ObjectSelection(false, false);
@@ -549,7 +500,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         return !bacmman.processing.linking.ObjectSelection.LINK_MODEL.NONE.equals(selection().getLinkModel());
     }
 
-    public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_BRIGHTNESS, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
+    public enum LINK_FEATURE_SET {DISTANCE, DISTANCE_PROBABILITY, DISTANCE_PROBABILITY_VECTOR}
 
     /** @return the features of the link model of the object selection */
     LINK_FEATURE_SET linkFeatureSet() {
@@ -788,7 +739,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
 
     @Override
     public void configureForReview() {
-        setLinkerParameter("Min. Quality", -1e9).setLinkerParameter("Min. Log-Odds", -1e9); // all candidate spots are kept
+        setLinkerParameter("Min. Quality", -1e9).setLinkerParameter("Min. Probability", 0); // all candidate spots are kept
     }
 
     @Override
@@ -900,7 +851,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     static synchronized TrainingDataTable defaultDataset() {
         if (!defaultDatasetRead) {
             defaultDatasetRead = true;
-            try (java.io.InputStream in = DistanceTracker.class.getResourceAsStream("nested_spot_tracker/" + DEFAULT_DATASET)) {
+            try (java.io.InputStream in = GenericTracker.class.getResourceAsStream("nested_spot_tracker/" + DEFAULT_DATASET)) {
                 if (in != null) defaultDataset = TrainingDataTable.read(in);
             } catch (java.io.IOException e) {
                 logger.error("Could not read the default dataset", e);
@@ -936,9 +887,8 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
             }
             if (linkModelNeedsSpotModel()) {
                 if (spotModelIfFitted() == null) return "the link features use the spot probability model, which is not fitted: fit it first";
-                List<String> missing = t.missing(Arrays.stream(featureConfig().getModelParameter().getFeatureNames()).filter(n -> !Arrays.asList(TEMPORAL_FEATURES).contains(n)).toArray(String[]::new));
+                List<String> missing = t.missing(featureConfig().getModelParameter().getFeatureNames());
                 if (!missing.isEmpty()) return "the link features use the spot probability model, whose features are not all in the default dataset: " + String.join(", ", missing);
-                if (Arrays.asList(featureConfig().getModelParameter().getFeatureNames()).contains(TEMPORAL_FEATURES[0]) && !defaultDatasetTemporal(t, ls)) return "the link features use the spot probability model with temporal features, which cannot be computed from the default dataset for the maximal linking distance";
             }
             if (ls.getMaxGap() > t.maxGap) return "the maximal frame gap (" + ls.getMaxGap() + ") is larger than that of the default dataset (" + t.maxGap + ")";
             if (ls.getMaxDistance() > t.maxDistance + 1e-9 || ls.getMaxDistanceGap() > t.maxGapDistance + 1e-9) return String.format(java.util.Locale.US, "the maximal linking distances (%.3g / %.3g µm) are larger than those of the default dataset (%.3g / %.3g µm)", ls.getMaxDistance(), ls.getMaxDistanceGap(), t.maxDistance, t.maxGapDistance);
@@ -946,41 +896,16 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         return null;
     }
 
-    /** @return whether the temporal features can be computed from the default dataset: the spots of the previous / next frames are those within the maximal linking distance, which must be within the distance of its candidate links */
-    static boolean defaultDatasetTemporal(TrainingDataTable t, bacmman.processing.linking.LinkingProblem<NestedSpot> ls) {
-        return ls.getMaxDistance() <= t.maxDistance + 1e-9;
-    }
-
     /**
-     * @return features of the settings that the default dataset contains (intensity features, then temporal features if they are selected and can be computed): a model fitted on them is a fallback model if some features of the settings are missing
+     * @return features of the settings that the default dataset contains: a model fitted on them is a fallback model if some features of the settings are missing
      */
     String[] defaultDatasetFeatureNames(TrainingDataTable t, bacmman.processing.linking.LinkingProblem<NestedSpot> ls) {
-        List<String> res = Arrays.stream(SpotFeatures.featureNames(featureConfig().getFeatureConfig())).filter(t::has).collect(Collectors.toList());
-        if (res.isEmpty()) return new String[0];
-        if (featureConfig().temporalFeatures() && defaultDatasetTemporal(t, ls)) res.addAll(Arrays.asList(TEMPORAL_FEATURES));
-        return res.toArray(new String[0]);
+        return Arrays.stream(SpotFeatures.featureNames(featureConfig().getFeatureConfig())).filter(t::has).toArray(String[]::new);
     }
 
-    /**
-     * @param names names of features of the default dataset: intensity features, then optionally all the temporal features
-     * @return features of the spots of the default dataset
-     */
-    double[][] defaultDatasetSpotFeatures(TrainingDataTable t, bacmman.processing.linking.LinkingProblem<NestedSpot> ls, String[] names) {
-        List<String> temporal = Arrays.asList(TEMPORAL_FEATURES);
-        String[] intensity = Arrays.stream(names).filter(n -> !temporal.contains(n)).toArray(String[]::new);
-        boolean withTemporal = intensity.length < names.length;
-        boolean scaled = ls.hasDistanceScale();
-        double unit = scaled ? ls.getDistanceScale() : ls.getMaxDistance(), cap = scaled ? TEMPORAL_DISTANCE_CAP / DEFAULT_MODEL_DISTANCE_SCALE : TEMPORAL_DISTANCE_CAP;
-        return t.spotFeatures(intensity, SpotFeatures.brightness(featureConfig().getFeatureConfig()), withTemporal, ls.getMaxDistance(), unit, cap);
-    }
-
-    /** @return names of the features of the stored spot model, intensity features then temporal features (order of {@link #defaultDatasetSpotFeatures}) */
+    /** @return features of the stored spot model */
     String[] storedSpotModelFeatureNames() {
-        List<String> temporal = Arrays.asList(TEMPORAL_FEATURES);
-        String[] stored = featureConfig().getModelParameter().getFeatureNames();
-        List<String> res = Arrays.stream(stored).filter(n -> !temporal.contains(n)).collect(Collectors.toList());
-        if (Arrays.asList(stored).contains(TEMPORAL_FEATURES[0])) res.addAll(temporal);
-        return res.toArray(new String[0]);
+        return featureConfig().getModelParameter().getFeatureNames();
     }
 
     @Override
@@ -992,7 +917,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         double l2 = bacmman.processing.optimization.ModelFitting.L2;
         if (bacmman.processing.optimization.ModelFitting.TASK.OBJECT.equals(task)) { // features of the settings that the default dataset contains: fallback model if some are missing
             String[] names = defaultDatasetFeatureNames(t, ls);
-            double[][] X = defaultDatasetSpotFeatures(t, ls, names);
+            double[][] X = t.spotFeatures(names);
             List<Boolean> y = new ArrayList<>(X.length);
             for (boolean b : t.curated) y.add(b);
             return bacmman.processing.optimization.LogisticModel.fit(names, Arrays.asList(X), y, l2);
@@ -1002,12 +927,10 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
         double unit = scaled ? ls.getDistanceScale() : ls.getMaxDistance();
         LINK_FEATURE_SET set = linkFeatureSet();
         VECTOR_DIFFERENCE vd = vectorDifference();
-        String brightness = SpotFeatures.brightness(featureConfig().getFeatureConfig());
-        String[] smNames = linkModelNeedsSpotModel() ? storedSpotModelFeatureNames() : new String[]{brightness};
-        double[][] sf = linkModelNeedsSpotModel() || LINK_FEATURE_SET.DISTANCE_BRIGHTNESS.equals(set) ? defaultDatasetSpotFeatures(t, ls, smNames) : null; // features of the spot model (log-odds), or G median (brightness)
+        String[] smNames = linkModelNeedsSpotModel() ? storedSpotModelFeatureNames() : null;
+        double[][] sf = linkModelNeedsSpotModel() ? t.spotFeatures(smNames) : null; // features of the spot model (log-odds)
         bacmman.processing.optimization.LogisticModel sm = linkModelNeedsSpotModel() ? featureConfig().getModelParameter().getModel(smNames) : null;
         double[][] vCols = LINK_FEATURE_SET.DISTANCE_PROBABILITY_VECTOR.equals(set) ? Arrays.stream(spotVector()).map(t::column).toArray(double[][]::new) : null;
-        int gMedian = Arrays.asList(smNames).indexOf(brightness);
         List<double[]> X = new ArrayList<>();
         List<Boolean> y = new ArrayList<>();
         for (int l = 0; l < t.source.length; ++l) {
@@ -1017,7 +940,6 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
             int a = t.source[l], b = t.target[l];
             double[] r;
             switch (set) {
-                case DISTANCE_BRIGHTNESS: r = new double[]{d, d * d, g, sf[a][gMedian], sf[b][gMedian], Math.min(sf[a][gMedian], sf[b][gMedian])}; break;
                 case DISTANCE_PROBABILITY: {
                     double la = sm.logit(sf[a]), lb = sm.logit(sf[b]);
                     r = new double[]{d, d * d, g, la, lb, Math.min(la, lb)};
@@ -1240,7 +1162,7 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
 
     bacmman.processing.linking.LinkingProblem<NestedSpot> linkingProblem(int structureIdx, List<SegmentedObject> parentTrack, boolean LQSpots, boolean allowSplit, boolean allowMerge, SpotContext ctx) {
         Map<SegmentedObject, bacmman.plugins.SpotProbabilityModel.Prediction> pred = LQSpots || linkModelOn() ? spotModelPredictions(structureIdx, parentTrack) : null; // spot model plugin: takes precedence over the logistic spot model
-        Map<SegmentedObject, double[]> sf = (LQSpots && probabilityModelOn() && pred == null) || (linkModelOn() && (pred == null || LINK_FEATURE_SET.DISTANCE_BRIGHTNESS.equals(linkFeatureSet()))) ? spotFeatures(structureIdx, parentTrack, ctx) : null;
+        Map<SegmentedObject, double[]> sf = (LQSpots && probabilityModelOn() && pred == null) || (linkModelOn() && pred == null) ? spotFeatures(structureIdx, parentTrack, ctx) : null;
         if (LQSpots) {
             if (pred != null) applySpotModelPlugin(pred);
             else applyProbabilityModel(sf);
@@ -1767,11 +1689,16 @@ public class DistanceTracker implements bacmman.plugins.Tracker, TestableProcess
     }
     
     /**
-     * No hint of its own: the parameters of the linking algorithm and of its object selection have their hints (e.g. ILPLinker: distance scale, costs, minimal score)
+     * Choices of the spine distance (growth rule, projection direction): not selected by default. The numerical parameters (distances, costs, selection, track length) are hinted by the linking algorithm (e.g. ILPLinker), whose hints are collected as those of a nested plugin
      */
     @Override
     public java.util.List<bacmman.processing.optimization.OptimizationHint> getOptimizationHints() {
-        return new java.util.ArrayList<>();
+        java.util.List<bacmman.processing.optimization.OptimizationHint> res = new java.util.ArrayList<>();
+        if (DISTANCE.BACTERIA_SPINE.equals(distance.getSelectedEnum())) {
+            res.add(bacmman.processing.optimization.OptimizationHint.of(projectionType).selectedByDefault(false));
+            res.add(bacmman.processing.optimization.OptimizationHint.of(distanceMode).selectedByDefault(false));
+        }
+        return res;
     }
 
     @Override

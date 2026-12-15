@@ -11,7 +11,7 @@ import bacmman.plugins.plugins.processing_pipeline.SegmentThenTrack;
 import bacmman.plugins.plugins.segmenters.SpotSegmenter;
 import bacmman.plugins.plugins.segmenters.WatershedSegmenter;
 import bacmman.plugins.plugins.trackers.LAPTracker;
-import bacmman.plugins.plugins.trackers.DistanceTracker;
+import bacmman.plugins.plugins.trackers.GenericTracker;
 import bacmman.plugins.plugins.processing_pipeline.SegmentAndTrack;
 import org.json.simple.JSONObject;
 import org.junit.BeforeClass;
@@ -153,7 +153,7 @@ public class OptimizationSettingsTest {
     @Test
     public void defaultProblems() {
         ProcessingChain spots = new ProcessingChain("Processing Pipeline");
-        spots.setPlugin(new SegmentThenTrack(new bacmman.plugins.plugins.segmenters.SpotSegmenter(), new DistanceTracker()));
+        spots.setPlugin(new SegmentThenTrack(new bacmman.plugins.plugins.segmenters.SpotSegmenter(), new GenericTracker()));
         OptimizationSettings s = spots.getOptimizationSettings();
         // the nested spot segmenter of the tracker gives the defaults
         String seg = s.getProblem(spots, OptimizationHint.STAGE.SEGMENTATION).getClass().getSimpleName();
@@ -173,7 +173,7 @@ public class OptimizationSettingsTest {
     public void stepModes() {
         assertEquals(ProcessingSteps.MODE.SEGMENT_ONLY, ProcessingSteps.getMode(new SegmentOnly(new WatershedSegmenter())));
         assertEquals(ProcessingSteps.MODE.SEGMENT_THEN_TRACK, ProcessingSteps.getMode(new SegmentThenTrack(new WatershedSegmenter(), new LAPTracker())));
-        assertEquals(ProcessingSteps.MODE.SEGMENT_THEN_TRACK, ProcessingSteps.getMode(new SegmentThenTrack(new bacmman.plugins.plugins.segmenters.SpotSegmenter(), new DistanceTracker())));
+        assertEquals(ProcessingSteps.MODE.SEGMENT_THEN_TRACK, ProcessingSteps.getMode(new SegmentThenTrack(new bacmman.plugins.plugins.segmenters.SpotSegmenter(), new GenericTracker())));
     }
 
     @Test

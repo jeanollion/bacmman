@@ -132,7 +132,14 @@ public class LogisticModel {
             }
             for (int j = 0; j <= p; ++j) for (int k = 0; k < j; ++k) H[j][k] = H[k][j];
             double[] step = solve(H, g);
-            double max = 0;
+            // step halving: undamped Newton steps can diverge (e.g. nearly separable data with correlated features); a full step that improves the penalized log-likelihood is taken as is
+            double f0 = penalizedLogLikelihood(Z, y, b, l2), max = 0;
+            double[] nb = new double[p + 1];
+            for (int half = 0; half < 30; ++half) {
+                for (int j = 0; j <= p; ++j) nb[j] = b[j] + step[j];
+                if (penalizedLogLikelihood(Z, y, nb, l2) >= f0 - 1e-12 * Math.abs(f0)) break;
+                for (int j = 0; j <= p; ++j) step[j] /= 2;
+            }
             for (int j = 0; j <= p; ++j) {
                 b[j] += step[j];
                 max = Math.max(max, Math.abs(step[j]));
@@ -140,6 +147,19 @@ public class LogisticModel {
             if (max < 1e-8) break;
         }
         return new LogisticModel(names, mean, sd, b);
+    }
+
+    /** log-likelihood of the standardized data {@param Z} (first column: 1) minus the L2 penalty of the coefficients (intercept excluded) */
+    static double penalizedLogLikelihood(double[][] Z, List<Boolean> y, double[] b, double l2) {
+        double ll = 0;
+        for (int i = 0; i < Z.length; ++i) {
+            double l = 0;
+            for (int j = 0; j < b.length; ++j) l += b[j] * Z[i][j];
+            double m = y.get(i) ? l : -l; // log sigmoid(m), stable for large |m|
+            ll += m < 0 ? m - Math.log1p(Math.exp(m)) : -Math.log1p(Math.exp(-m));
+        }
+        for (int j = 1; j < b.length; ++j) ll -= 0.5 * l2 * b[j] * b[j];
+        return ll;
     }
 
     static double[] solve(double[][] A, double[] b) {

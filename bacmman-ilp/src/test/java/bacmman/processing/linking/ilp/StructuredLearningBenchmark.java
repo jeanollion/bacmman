@@ -10,7 +10,7 @@ import bacmman.plugins.Linker;
 import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.plugins.linkers.ILPLinker;
 import bacmman.plugins.plugins.optimization.AOGMObjective;
-import bacmman.plugins.plugins.trackers.DistanceTracker;
+import bacmman.plugins.plugins.trackers.GenericTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.optimization.*;
@@ -62,14 +62,14 @@ public class StructuredLearningBenchmark {
                     else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
                 }
                 ((PostFilterSequence) findByName(pp, "Post-Filters")).removeAll();
-                useDistanceTracker(pp);
+                useGenericTracker(pp);
                 PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(pp, "Linking Algorithm");
                 linkerParam.setPlugin(new ILPLinker());
                 double scale = System.getProperty("ilp.distanceScale") != null ? Double.parseDouble(System.getProperty("ilp.distanceScale")) : 0.19;
                 setDistances(pp, scale, 1.0, 3, 1.8, 0); // generous fixed distances: the link model scores the links
                 selectWithLogisticModel(pp);
-                set(pp, "Min. Log-Odds", -8); // all spots given to the linker: the learned object bias selects them
-                set(pp, "Log-Odds Threshold", 0);
+                set(pp, "Min. Spot Quality", -8); // log-odds, set as a probability // all spots given to the linker: the learned object bias selects them
+                set(pp, "Quality Threshold", 0);
                 ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, train);
                 ObjectMatcher matcher = ((AOGMObjective) opt.getTrackingObjective()).getMatcher();
                 long t0 = System.currentTimeMillis();
@@ -82,7 +82,7 @@ public class StructuredLearningBenchmark {
                 long t1 = System.currentTimeMillis();
                 // training problems
                 LinkingTrainingSet<NestedSpot> training = new LinkingTrainingSet<>();
-                DistanceTracker tracker = (DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                GenericTracker tracker = (GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 int nGt = 0, nGtLinks = 0;
                 for (CuratedTracks.Track t : train) {
                     synchronized (t) {

@@ -34,7 +34,7 @@ public class BackgroundSmallCellsDiagnostic {
         Assume.assumeTrue(Boolean.getBoolean("ilp.bgSim"));
         int reps = Integer.getInteger("ilp.bgReps", 2000);
         Map<String, Function<double[], double[]>> est = new LinkedHashMap<>();
-        est.put("ModeFitHisto", v -> ModeFit.fitHistogram(HistogramFactory.getHistogram(() -> Arrays.stream(v))));
+        est.put("ModeFitHisto", v -> ModeFit.fitHistogram(HistogramFactory.getHistogram(() -> Arrays.stream(v)), ModeFit.DEFAULT_LOWER_EXTENT, ModeFit.DEFAULT_UPPER_EXTENT));
         est.put("ModeFit", v -> ModeFit.fit(v, bacmman.image.HistogramBinning.linear(HistogramFactory.BIN_SIZE_METHOD.DEFAULT)));
         est.put("MedianMAD", BackgroundSmallCellsDiagnostic::medianMAD);
         for (double spotFrac : new double[]{0, 0.1, 0.25}) {

@@ -69,7 +69,7 @@ public class SpotScaleBenchmark {
 
     static PluginParameter<ProcessingPipeline> pipeline(PluginParameter<ProcessingPipeline> configured, String preset, double[] scale, double[] gaussScale, String localMax) {
         PluginParameter<ProcessingPipeline> pp = configured.duplicate();
-        ProcessingOptimizationBenchmark.useDistanceTracker(pp); // segmentation algorithm of the pipeline (SegmentThenTrack)
+        ProcessingOptimizationBenchmark.useGenericTracker(pp); // segmentation algorithm of the pipeline (SegmentThenTrack)
         PostFilterSequence pfs = (PostFilterSequence) ProcessingOptimizationBenchmark.findByName(pp, "Post-Filters");
         if (pfs != null) pfs.removeAll();
         PluginParameter<Segmenter> seg = (PluginParameter<Segmenter>) ProcessingOptimizationBenchmark.findByName(pp, "Segmentation algorithm");

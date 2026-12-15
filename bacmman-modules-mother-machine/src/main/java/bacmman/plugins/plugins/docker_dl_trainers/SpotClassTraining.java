@@ -20,7 +20,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Trainer of the spot classifier DNN (python module spot_class, docker image "spotclass"): predicts a calibrated probability that a spot candidate is a true spot, and optionally a vector of the spot (used by the link probability model of DistanceTracker). Inference: {@link DLSpotModel}.
+ * Trainer of the spot classifier DNN (python module spot_class, docker image "spotclass"): predicts a calibrated probability that a spot candidate is a true spot, and optionally a vector of the spot (used by the link probability model of GenericTracker). Inference: {@link DLSpotModel}.
  * <br>Dataset: candidates of the curated parent tracks (segmentation of the spot object class with the processing pipeline of the dataset, as the processing optimization), labelled by matching with the curated spots, and links of the curated spots (see {@link bacmman.processing.spot_dnn.SpotCandidateExporter}).
  * <br>Training modes: SPOT (crops only, label: matched to a curated spot), SPOT_AND_PAIRS (also pairs of candidates linked / not linked in the curation, balanced batches, auxiliary loss on the vectors) and RANKING (also ranking of the linked spot among the other curated spots nearby, by vector distance).
  * <br>Note: on curated mother machine data (2026-12), vectors trained in any mode did not add linking information beyond distance and intensity, so the vector is off by default.
@@ -45,7 +45,7 @@ public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, D
     BoundedNumberParameter cropSize = new BoundedNumberParameter("Crop Size", 0, 16, 8, 64).setHint("Input size of the model (pixels). Multiple of 4").addValidationFunction(b -> b.getIntValue() % 4 == 0);
     BoundedNumberParameter margin = new BoundedNumberParameter("Crop Margin", 0, 4, 0, 32).setHint("The exported crops are larger by this margin on each side, so that random rotations and shifts can be applied during training before the central crop");
     BooleanParameter temporal = new BooleanParameter("Temporal Channels", false).setHint("Crops at t-1 and t+1 centred on the position of the spot projected into these frames are added as channels");
-    PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(), false).setHint("Projection of the spot position into the neighbouring frames (at inference with DistanceTracker, the projection of the tracker can be used instead: set the same growth mode)");
+    PluginParameter<SpotPositionProjection> projection = new PluginParameter<>("Projection", SpotPositionProjection.class, new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(), false).setHint("Projection of the spot position into the neighbouring frames (at inference with GenericTracker, the projection of the tracker can be used instead: set the same growth mode)");
     BooleanParameter availability = new BooleanParameter("Availability Channels", false).setHint("One constant channel per neighbouring frame (1 if the spot could be projected, 0 otherwise)");
     ConditionalParameter<Boolean> temporalCond = new ConditionalParameter<>(temporal).setActionParameters(true, projection, availability);
     BooleanParameter exportLinks = new BooleanParameter("Export Links", true).setHint("Exports the links of the curated spots (PreviousLinks), required by the SPOT_AND_PAIRS and RANKING modes");
@@ -198,6 +198,6 @@ public class SpotClassTraining implements DLTrainer, DLTrainer.MixedPrecision, D
 
     @Override
     public String getHintText() {
-        return "Spot classifier DNN: predicts a calibrated probability that a spot candidate is a true spot (and optionally a vector of the spot), used by <em>DLSpotModel</em> (e.g. in DistanceTracker: <em>Spot Model Plugin</em>).<br />The training dataset contains the candidates of curated parent tracks (segmentation of the spot class by the pipeline of the dataset), labelled by matching with the curated spots, and the links of the curated spots";
+        return "Spot classifier DNN: predicts a calibrated probability that a spot candidate is a true spot (and optionally a vector of the spot), used by <em>DLSpotModel</em> (e.g. in GenericTracker: <em>Spot Model Plugin</em>).<br />The training dataset contains the candidates of curated parent tracks (segmentation of the spot class by the pipeline of the dataset), labelled by matching with the curated spots, and the links of the curated spots";
     }
 }

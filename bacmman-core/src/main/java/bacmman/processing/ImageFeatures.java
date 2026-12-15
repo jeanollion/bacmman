@@ -413,14 +413,20 @@ public class ImageFeatures {
             for (int xy = 0; xy<k1.sizeXY(); ++xy) {
                 double k1v = k1.getPixel(xy, 0);
                 double k2v = k2.getPixel(xy, 0);
-                k1.setPixel(xy, 0, f * Math.atan( (k2v + k1v) / (k2v - k1v)));
+                k1.setPixel(xy, 0, k2v == k1v && k1v == 0 ? 0 : f * Math.atan( (k2v + k1v) / (k2v - k1v))); // flat: 0 (undefined)
             }
             return k1;
         });
     }
+    /**
+     * Eigenvalues of the scale-normalized hessian, sorted by decreasing value: component (i, j) is multiplied by σ_i σ_j √(2π) before the eigen decomposition (σ_z = {@code scaleZ} for the z axis), so that values are comparable between scales, also for anisotropic smoothing
+     * @param scaleXY smoothing scale in XY (pixels)
+     * @param scaleZ smoothing scale in Z (slices)
+     */
     public static ImageFloat[] getHessian(Image image, double scaleXY, double scaleZ, boolean overrideIfFloat) {
         if (scaleXY <= 0) throw new IllegalArgumentException("Smoothing scale less than or equal to 0");
         int nDim = image.sizeZ()==1?2:3;
+        double[] scales = new double[]{scaleXY, scaleXY, scaleZ > 0 ? scaleZ : scaleXY}; // no smoothing in z: finite differences, normalized as XY
         ImageFloat[][] hessian = new ImageFloat[nDim][nDim];
         for (int d1 = 0; d1<nDim; ++d1) {
             for (int d2 = d1; d2<nDim; ++d2) {
@@ -428,6 +434,8 @@ public class ImageFeatures {
                 order[d1]++;
                 order[d2]++;
                 hessian[d1][d2] = getDerivative(image, scaleXY, scaleZ, order[0], order[1], order[2], false);
+                // scale normalization of each component before the eigen decomposition: σ_d1 x σ_d2 (anisotropic smoothing: σ_z for the z axis), x sqrt(2π) (legacy constant, see getNorm)
+                ImageOperations.affineOpMulAdd(hessian[d1][d2], hessian[d1][d2], scales[d1] * scales[d2] * Math.sqrt(2 * Math.PI), 0);
                 hessian[d2][d1] = hessian[d1][d2];
             }
         }
@@ -438,7 +446,6 @@ public class ImageFeatures {
             res[i].setCalibration(image);
             res[i].resetOffset().translate(image);
             res[i].setName(image.getName() + ":hessian" + (i + 1));
-            ImageOperations.affineOpMulAdd(res[i], res[i], getNorm(scaleXY, 2), 0);
         }
         return res;
     }

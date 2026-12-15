@@ -70,7 +70,7 @@ public class SpotSegmenterEquivalenceCheck {
 
     static PluginParameter<ProcessingPipeline> pipeline(PluginParameter<ProcessingPipeline> configured, JSONObject segmenter) {
         PluginParameter<ProcessingPipeline> pp = configured.duplicate();
-        ProcessingOptimizationBenchmark.useDistanceTracker(pp);
+        ProcessingOptimizationBenchmark.useGenericTracker(pp);
         PostFilterSequence pfs = (PostFilterSequence) ProcessingOptimizationBenchmark.findByName(pp, "Post-Filters");
         if (pfs != null) pfs.removeAll();
         PluginParameter<Segmenter> seg = (PluginParameter<Segmenter>) ProcessingOptimizationBenchmark.findByName(pp, "Segmentation algorithm");

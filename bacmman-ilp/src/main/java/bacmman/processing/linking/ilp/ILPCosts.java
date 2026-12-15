@@ -42,23 +42,25 @@ public class ILPCosts {
     /** additional reward per unit of quality above the quality threshold (penalty below) */
     public double qualityWeight = 1;
     public enum ObjectReward {
-        /** selectionReward + qualityWeight × (quality - quality threshold) */
-        QUALITY,
+        /** selectionReward + qualityWeight × (score - reliability threshold): linear in the score (quality or log-odds) */
+        SCORE,
         /** objectProbabilityWeight × (log-odds that the object is true + log(missedObjectCostRatio)), clipped to ± objectProbabilityWeight × maxLogOdds */
         LOG_ODDS,
         /** objectProbabilityWeight × ((1 + missedObjectCostRatio) × P(true) - 1): the expected decrease of errors when the object is kept, with a cost of 1 for a false object and missedObjectCostRatio for a missed object */
         PROBABILITY,
-        /** -(objectProbabilityWeight × log-odds + objectBias), log-odds clipped to ± maxLogOdds: linear in the weights (structured learning, see {@link StructuredCostLearner}) */
-        LINEAR
+        /** -(objectProbabilityWeight × log-odds + objectBias), log-odds clipped to ± maxLogOdds: linear in the weights, learned by structured learning (see {@link StructuredCostLearner}) */
+        LEARNED
     }
     /** how the reward of an object depends on its quality. For LOG_ODDS and PROBABILITY, the probability that an object is true is logistic in its quality: log-odds = qualitySlope × (quality - quality threshold), the quality threshold being the quality at which an object is as likely true as false */
-    public ObjectReward objectReward = ObjectReward.QUALITY;
+    public ObjectReward objectReward = ObjectReward.SCORE;
     /** cost of a missed true object relative to the cost of a kept false object (LOG_ODDS, PROBABILITY): objects are kept alone if P(true) &gt; 1 / (1 + ratio), before track costs */
     public double missedObjectCostRatio = 1;
     /** log-odds added to an object that can be linked (successive frames) to a high-quality object (quality ≥ quality threshold) both in the previous and in the next frame (LOG_ODDS, PROBABILITY): such objects are more likely true than isolated objects of the same quality */
     public double contextBonus = 0;
     /** log-odds per unit of quality (calibration) */
     public double qualitySlope = 1;
+    /** quality of log-odds 0 (calibration); NaN: the quality threshold of the problem (reliability threshold). 0 for the log-odds of a probability model */
+    public double qualityCenter = Double.NaN;
     /** cost of one unit of log-odds */
     public double objectProbabilityWeight = 1;
     /** reward of a kept object, independent of its log-odds (LINEAR object reward) */
@@ -148,6 +150,7 @@ public class ILPCosts {
         c.missedObjectCostRatio = missedObjectCostRatio;
         c.contextBonus = contextBonus;
         c.qualitySlope = qualitySlope;
+        c.qualityCenter = qualityCenter;
         c.objectProbabilityWeight = objectProbabilityWeight;
         c.maxLogOdds = maxLogOdds;
         c.probabilityWeight = probabilityWeight;
@@ -167,5 +170,14 @@ public class ILPCosts {
         c.objectBias = objectBias;
         c.continuationBonus = continuationBonus;
         return c;
+    }
+
+    /**
+     * @param quality quality (score) of an object
+     * @param qualityThreshold quality threshold of the problem (reliability threshold)
+     * @return log-odds that the object is true: qualitySlope × (quality - center), the center being {@link #qualityCenter} or, if NaN, the quality threshold
+     */
+    public double logOdds(double quality, double qualityThreshold) {
+        return qualitySlope * (quality - (Double.isNaN(qualityCenter) ? qualityThreshold : qualityCenter));
     }
 }

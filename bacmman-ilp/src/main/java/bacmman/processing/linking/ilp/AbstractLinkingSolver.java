@@ -234,7 +234,7 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
      * @return for each object, whether it can be linked (successive frames) to a high-quality object both in the previous and in the next frame; null if not used
      */
     boolean[] betweenHighQuality() {
-        if (costs.contextBonus == 0 || ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward) || !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold())) return null;
+        if (costs.contextBonus == 0 || ILPCosts.ObjectReward.SCORE.equals(costs.objectReward) || !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold())) return null;
         int n = graph.nodes.size();
         boolean[] hqPrev = new boolean[n], hqNext = new boolean[n], hq = new boolean[n];
         for (int v = 0; v < n; ++v) hq[v] = problem.getQuality(graph.nodes.get(v)) >= problem.getQualityThreshold();
@@ -259,11 +259,11 @@ public abstract class AbstractLinkingSolver<S extends GraphObject<S>> {
     }
 
     double objectReward(int v) {
-        if (!ILPCosts.ObjectReward.QUALITY.equals(costs.objectReward)) {
-            double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.qualitySlope * (problem.getQuality(graph.nodes.get(v)) - problem.getQualityThreshold());
+        if (!ILPCosts.ObjectReward.SCORE.equals(costs.objectReward)) {
+            double logOdds = !problem.hasQuality() || !Double.isFinite(problem.getQualityThreshold()) ? Double.POSITIVE_INFINITY : costs.logOdds(problem.getQuality(graph.nodes.get(v)), problem.getQualityThreshold());
             if (Double.isNaN(logOdds)) logOdds = Double.NEGATIVE_INFINITY; // undefined quality: least likely
             if (betweenHighQuality != null && betweenHighQuality[v]) logOdds += costs.contextBonus;
-            if (ILPCosts.ObjectReward.LINEAR.equals(costs.objectReward)) {
+            if (ILPCosts.ObjectReward.LEARNED.equals(costs.objectReward)) {
                 return -(costs.objectProbabilityWeight * Math.max(-costs.maxLogOdds, Math.min(costs.maxLogOdds, logOdds)) + costs.objectBias);
             }
             if (ILPCosts.ObjectReward.LOG_ODDS.equals(costs.objectReward)) {

@@ -139,7 +139,7 @@ public class ImageDerivatives {
      * Gaussian-derivative Hessian matrix (symmetric: res[i][j] and res[j][i] are the same image)
      * @param scale standard deviation of the gaussian for each dimension (in pixels)
      * @param performSmooth if false, derivatives are computed by finite differences without smoothing
-     * @param scaled if true, component (i, j) is divided by scale[i] * scale[j]
+     * @param scaled if true, component (i, j) is multiplied by scale[i] * scale[j] (scale normalization, as {@link #getLaplacian}: values comparable between scales)
      */
     public static ImageFloat[][] getHessian(Image image, double[] scale, boolean performSmooth, boolean scaled, boolean parallel) {
         int nDim = image.dimensions().length;
@@ -152,7 +152,7 @@ public class ImageDerivatives {
                 order[d1]++;
                 order[d2]++;
                 ImageFloat der = ImageFeatures.gaussianDerivative(image, sigmaD, order, false, parallel);
-                if (scaled) ImageOperations.affineOpMulAdd(der, der, 1. / (sigma[d1] * sigma[d2]), 0);
+                if (scaled) ImageOperations.affineOpMulAdd(der, der, sigma[d1] * sigma[d2], 0);
                 res[d1][d2] = der;
                 res[d2][d1] = der;
             }

@@ -18,9 +18,9 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 /**
- * DistanceTracker has no segmenter (SegmentThenTrack); NestedSpotTracker has one only with SegmentAndTrack, transferred when the pipeline is switched; object selection parameters belong to the linking algorithm
+ * GenericTracker has no segmenter (SegmentThenTrack); NestedSpotTracker has one only with SegmentAndTrack, transferred when the pipeline is switched; object selection parameters belong to the linking algorithm
  */
-public class DistanceTrackerPipelineTest {
+public class GenericTrackerPipelineTest {
     @BeforeClass
     public static void plugins() {
         PluginFactory.findPlugins("bacmman.plugins.plugins");
@@ -35,10 +35,10 @@ public class DistanceTrackerPipelineTest {
     }
 
     @Test
-    public void noSegmenterInDistanceTracker() {
-        assertTrue(Arrays.stream(new DistanceTracker().getParameters()).noneMatch(p -> p instanceof PluginParameter && "Segmentation algorithm".equals(p.getName())));
-        assertTrue("DistanceTracker is used with SegmentThenTrack", bacmman.plugins.ObjectSelectingTracker.class.isAssignableFrom(DistanceTracker.class));
-        assertFalse(bacmman.plugins.TrackerSegmenter.class.isAssignableFrom(DistanceTracker.class));
+    public void noSegmenterInGenericTracker() {
+        assertTrue(Arrays.stream(new GenericTracker().getParameters()).noneMatch(p -> p instanceof PluginParameter && "Segmentation algorithm".equals(p.getName())));
+        assertTrue("GenericTracker is used with SegmentThenTrack", bacmman.plugins.ObjectSelectingTracker.class.isAssignableFrom(GenericTracker.class));
+        assertFalse(bacmman.plugins.TrackerSegmenter.class.isAssignableFrom(GenericTracker.class));
     }
 
     @Test
@@ -72,10 +72,10 @@ public class DistanceTrackerPipelineTest {
 
     @Test
     public void objectSelectionOfTheLinker() {
-        DistanceTracker t = new DistanceTracker();
+        GenericTracker t = new GenericTracker();
         assertFalse("default LAP linker: no selection", t.selection().selectsObjects());
         LAPLinker lap = new LAPLinker();
-        lap.getObjectSelection().setMode(ObjectSelection.MODE.QUALITY).setMinScore(1).setScoreThreshold(3);
+        lap.getObjectSelection().setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY).setMinScore(1).setScoreThreshold(3);
         t.setLinker(lap);
         assertTrue(t.selection().selectsObjects());
         assertEquals(1, t.selection().getMinScore(), 1e-9);
@@ -83,17 +83,17 @@ public class DistanceTrackerPipelineTest {
         assertFalse(t.linkModelOn());
         // ILP linker with the logistic spot model and a link model of the spot probabilities
         ILPLinker ilp = new ILPLinker();
-        ObjectSelection sel = ilp.getObjectSelection().setMode(ObjectSelection.MODE.PROBABILITY_MODEL);
+        ObjectSelection sel = ilp.getObjectSelection().setScore(ObjectSelection.SCORE.PROBABILITY_MODEL);
         sel.getModelParameter().setPlugin(new bacmman.plugins.plugins.spot_models.LogisticSpotModel());
         sel.setLinkModel(ObjectSelection.LINK_MODEL.DISTANCE_PROBABILITY);
         t.setLinker(ilp);
         assertTrue(t.probabilityModelOn());
         assertFalse(t.dnnModelOn());
-        assertEquals(DistanceTracker.LINK_FEATURE_SET.DISTANCE_PROBABILITY, t.linkFeatureSet());
+        assertEquals(GenericTracker.LINK_FEATURE_SET.DISTANCE_PROBABILITY, t.linkFeatureSet());
         assertEquals(Double.NEGATIVE_INFINITY, t.effectiveMinSpotQuality(), 0); // the model gives the score after segmentation
         // the spot probability is not offered as link feature without probability model
         ILPLinker q = new ILPLinker();
-        q.getObjectSelection().setMode(ObjectSelection.MODE.QUALITY);
+        q.getObjectSelection().setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY);
         try {
             q.getObjectSelection().setLinkModel(ObjectSelection.LINK_MODEL.DISTANCE_PROBABILITY);
             assertNotEquals(ObjectSelection.LINK_MODEL.DISTANCE_PROBABILITY, q.getObjectSelection().getLinkModel());
@@ -105,12 +105,14 @@ public class DistanceTrackerPipelineTest {
     /** pipeline with the logistic spot model and a link model: both stored models can be fitted; selecting one for fitting deselects the others and the tuned parameters */
     @Test
     public void fittableModels() {
-        DistanceTracker t = new DistanceTracker();
+        GenericTracker t = new GenericTracker();
         ILPLinker l = new ILPLinker();
         t.setLinker(l);
         PluginParameter<ProcessingPipeline> pp = pluginParameter(new SegmentThenTrack(new SpotSegmenter(), t));
         // object selection with the logistic spot model and the DISTANCE link model, set in the configuration tree
-        setChoice(pp, "Object Selection", "PROBABILITY_MODEL");
+        Parameter sel = find(pp, "Object Selection");
+        ((BooleanParameter) ((ConditionalParameterAbstract<?, ?>) sel).getActionableParameter()).setSelected(true);
+        setChoice(pp, "Object Score", "PROBABILITY_MODEL");
         PluginParameter<?> model = (PluginParameter<?>) find(pp, "Model");
         model.setPlugin("LogisticSpotModel");
         setChoice(pp, "Link Model", "DISTANCE");
@@ -144,6 +146,32 @@ public class DistanceTrackerPipelineTest {
         PluginParameter<ProcessingPipeline> res = pp.duplicate();
         bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) new bacmman.processing.optimization.ParameterSpec(path).get(res), null);
         return res;
+    }
+
+    /** object selection: off by default; thresholds of a probability model are probabilities, converted to log-odds; a quality is converted to log-odds around the reliable quality with the quality slope, the log-odds of a model are used as they are (the reliability threshold only defines the reliable objects) */
+    @Test
+    public void objectScoreCalibration() {
+        ILPLinker l = new ILPLinker();
+        ObjectSelection sel = l.getObjectSelection();
+        assertFalse(sel.selectsObjects());
+        assertFalse(l.getCosts().selectObjects);
+        assertEquals(Double.NEGATIVE_INFINITY, sel.getMinScore(), 0);
+        sel.setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY).setQualityCalibration(2, 3);
+        bacmman.processing.linking.ilp.ILPCosts c = l.getCosts();
+        assertTrue(c.selectObjects);
+        assertEquals(3, c.qualitySlope, 0);
+        assertEquals(9, c.logOdds(5, sel.getScoreThreshold()), 1e-9);
+        assertNull(sel.getQualityComputation());
+        assertNull(sel.getModel());
+        sel.setScore(ObjectSelection.SCORE.PROBABILITY_MODEL).setScoreThreshold(2);
+        c = l.getCosts();
+        assertEquals(1, c.qualitySlope, 0);
+        assertEquals(1.5, c.logOdds(1.5, sel.getScoreThreshold()), 1e-9);
+        assertEquals(2, sel.getScoreThreshold(), 0.01); // stored as the probability 0.881
+        assertEquals(-5, sel.getMinScore(), 0.05); // default min. probability 0.007
+        assertEquals(0.881, ((NumberParameter<?>) find(sel.getParameter(), "Reliable Probability")).getDoubleValue(), 0.001);
+        sel.setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY); // the quality settings are kept
+        assertEquals(3, sel.getLogOddsSlope(), 0);
     }
 
     static Parameter find(Parameter root, String name) {

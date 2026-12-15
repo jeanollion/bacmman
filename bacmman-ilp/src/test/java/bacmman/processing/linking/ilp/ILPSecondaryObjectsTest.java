@@ -148,9 +148,9 @@ public class ILPSecondaryObjectsTest {
         // minimal quality 1, quality threshold 2: 4 spots above the minimal quality (2 of them low-quality), 5 below
         double[] q = {3, 2.5, 1.5, 1.2, 0.9, 0.8, 0.8, 0.5, 0.1};
         bacmman.processing.linking.ObjectSelection.SECONDARY_REFERENCE all = bacmman.processing.linking.ObjectSelection.SECONDARY_REFERENCE.ALL, medium = bacmman.processing.linking.ObjectSelection.SECONDARY_REFERENCE.MEDIUM;
-        assertEquals(0.8, bacmman.plugins.plugins.trackers.DistanceTracker.secondaryMinQuality(q, 1, 2, 0.5, all), 0); // 2 spots: 0.9, 0.8 (and the tie 0.8)
-        assertEquals(0.9, bacmman.plugins.plugins.trackers.DistanceTracker.secondaryMinQuality(q, 1, 2, 0.5, medium), 0); // 1 spot
-        assertEquals(0.1, bacmman.plugins.plugins.trackers.DistanceTracker.secondaryMinQuality(q, 1, 2, 2, all), 0); // all 5
-        assertTrue(Double.isNaN(bacmman.plugins.plugins.trackers.DistanceTracker.secondaryMinQuality(q, 1, 2, 0, all)));
+        assertEquals(0.8, bacmman.plugins.plugins.trackers.GenericTracker.secondaryMinQuality(q, 1, 2, 0.5, all), 0); // 2 spots: 0.9, 0.8 (and the tie 0.8)
+        assertEquals(0.9, bacmman.plugins.plugins.trackers.GenericTracker.secondaryMinQuality(q, 1, 2, 0.5, medium), 0); // 1 spot
+        assertEquals(0.1, bacmman.plugins.plugins.trackers.GenericTracker.secondaryMinQuality(q, 1, 2, 2, all), 0); // all 5
+        assertTrue(Double.isNaN(bacmman.plugins.plugins.trackers.GenericTracker.secondaryMinQuality(q, 1, 2, 0, all)));
     }
 }

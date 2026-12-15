@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.util.EnumSet;
 
 /**
- * LAP linking (frame-to-frame linking, then gap closing, splits and merges), with an optional selection of the objects (see {@link ObjectSelection}): trackers that support it (e.g. DistanceTracker) keep low-quality objects only if they are linked to high-quality objects
+ * LAP linking (frame-to-frame linking, then gap closing, splits and merges), with an optional selection of the objects (see {@link ObjectSelection}): trackers that support it (e.g. GenericTracker) keep low-quality objects only if they are linked to high-quality objects
  */
 public class LAPLinker implements Linker, Hint {
     public final static Logger logger = LoggerFactory.getLogger(LAPLinker.class);
@@ -101,7 +101,7 @@ public class LAPLinker implements Linker, Hint {
     @Override
     public String getHintText() {
         return "Links objects with the LAP algorithm (Jaqaman et al., Nat Methods 2008; implementation by Jean-Yves Tinevez for TrackMate): objects are first linked between successive frames, then the resulting track segments are linked across gaps, and splits and merges are added if allowed. Each step minimizes the sum of the costs (square distances), but decisions taken frame-to-frame are not revised." +
-                "<br />With an <em>Object Selection</em>, trackers that support it (e.g. DistanceTracker) link the high-quality objects first, and keep low-quality objects only if they are linked to high-quality objects (they fill gaps or extend tracks); objects below the minimal quality are discarded";
+                "<br />With an <em>Object Selection</em>, trackers that support it (e.g. GenericTracker) link the high-quality objects first, and keep low-quality objects only if they are linked to high-quality objects (they fill gaps or extend tracks); objects below the minimal quality are discarded";
     }
 
     /**

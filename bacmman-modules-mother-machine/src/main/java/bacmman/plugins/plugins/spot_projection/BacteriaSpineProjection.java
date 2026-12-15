@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
  */
 public class BacteriaSpineProjection implements SpotPositionProjection, Hint {
     ObjectClassParameter compartment = new ObjectClassParameter("Bacteria", -1, false, false).setHint("Object class of the bacteria that contain the spots");
-    EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>("Bacteria Growth Mode", BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint("How a spot moves when its bacterium grows (see NestedSpotTracker)");
+    EnumChoiceParameter<BacteriaSpineLocalizer.PROJECTION> projectionType = new EnumChoiceParameter<>(BacteriaSpineLocalizer.PROJECTION_NAME, BacteriaSpineLocalizer.PROJECTION.values(), BacteriaSpineLocalizer.PROJECTION.PROPORTIONAL).setHint(BacteriaSpineLocalizer.PROJECTION_HINT);
     EnumChoiceParameter<BacteriaSpineLocalizer.COORDINATES_3D> coordinates3D = BacteriaSpineLocalizer.getCoordinates3DParameter("3D Coordinate System", false);
 
     int spotOC = -1;
@@ -145,6 +145,6 @@ public class BacteriaSpineProjection implements SpotPositionProjection, Hint {
 
     @Override
     public String getHintText() {
-        return "Projects the position of a spot into the previous / next frame along the spine of the bacterium that contains it (curvilinear coordinate carried along the lineage, see the <em>Bacteria Growth Mode</em> of NestedSpotTracker). At a division, the daughter cell that contains the projected coordinate is chosen";
+        return "Projects the position of a spot into the previous / next frame along the spine of the bacterium that contains it (curvilinear coordinate carried along the lineage, see the <em>"+BacteriaSpineLocalizer.PROJECTION_NAME+"</em> of NestedSpotTracker). At a division, the daughter cell that contains the projected coordinate is chosen";
     }
 }

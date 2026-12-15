@@ -360,7 +360,7 @@ public class ParameterTuningPanel {
                 + "<li><em>Review &lt;class&gt; not detected</em>: curated objects that the segmenter does not detect, even without minimal quality (often objects too faint for the segmenter rather than annotation errors)</li>"
                 + "<li><em>Review &lt;class&gt; tracking</em>: both ends of curated links whose probability is below the threshold (or that are not candidate links), and of very likely links (probability above 1 - threshold) between curated objects that are not curated (curated data used for tracking)</li>"
                 + "<li><em>Review &lt;class&gt; missed</em> (option <em>missed objects</em>): very likely objects (probability above 1 - threshold) that are not curated are created in the curated object class (and added to curated selections of this class): delete the wrong ones</li></ul>"
-                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. DistanceTracker)</html>"));
+                + "The probability of each object is stored as an attribute (Review … Probability). Only processing pipelines with a plugin that gives such probabilities are supported (e.g. GenericTracker)</html>"));
         reviewMode.setToolTipText(formatHint("Which models give the probabilities:<ul><li><b>Current model</b>: the current models of the pipeline (a model trained on the curated data may have learned its errors)</li><li><b>Cross-validated</b>: the curated data is cut into contiguous segments of frames; each segment is scored by a model fitted on the other segments (models that are not fitted, e.g. neural networks, are only recalibrated)</li></ul>"));
         reviewFolds.setToolTipText(formatHint("<html>Number of segments (models) of the cross-validation. 0: automatic, depending on the amount of curated data<br>(10 below 200 curated objects / links, 5 below 1000, 3 above: models keep enough training data and the review stays fast)</html>"));
         reviewThreshold.setToolTipText(formatHint("Curated objects / links with a probability below this threshold are suspicious; non-curated objects / links with a probability above 1 - threshold are possibly missing"));
@@ -2350,7 +2350,7 @@ public class ParameterTuningPanel {
         }
         PluginParameter<bacmman.plugins.ProcessingPipeline> pipeline = pc.duplicate();
         if (!bacmman.processing.optimization.AnnotationReview.isSupported(pipeline)) {
-            JOptionPane.showMessageDialog(mainPanel, "No plugin of the processing pipeline of " + objectClass.getSelectedItem() + " gives probabilities to review curated data (e.g. DistanceTracker)", "Review annotations", JOptionPane.WARNING_MESSAGE);
+            JOptionPane.showMessageDialog(mainPanel, "No plugin of the processing pipeline of " + objectClass.getSelectedItem() + " gives probabilities to review curated data (e.g. GenericTracker)", "Review annotations", JOptionPane.WARNING_MESSAGE);
             return;
         }
         if (setModel.sets.isEmpty()) {

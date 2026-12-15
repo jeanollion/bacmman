@@ -11,7 +11,7 @@ import bacmman.plugins.ProcessingPipeline;
 import bacmman.plugins.plugins.linkers.ILPLinker;
 import bacmman.plugins.plugins.optimization.AOGMObjective;
 import bacmman.plugins.plugins.spot_models.LogisticSpotModel;
-import bacmman.plugins.plugins.trackers.DistanceTracker;
+import bacmman.plugins.plugins.trackers.GenericTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.TrainingDataTable;
 import bacmman.processing.optimization.*;
@@ -28,9 +28,10 @@ import java.util.*;
 import static bacmman.processing.linking.ilp.ProcessingOptimizationBenchmark.*;
 
 /**
- * Exports the default dataset of the spot and link models of {@link DistanceTracker} ({@link TrainingDataTable}, resource of the tracker): candidate spots of the curated tracks of the given datasets with the intensity features of a superset of the feature settings (gaussian, laplacian and hessian shape index; center and median values; scales 1 to 4 by 0.5), candidate links within generous distances (distance scale 1 µm: distances in µm; 1 µm between successive frames, 1.8 µm with missing frames, at most 3 missing frames).
- * Whole curated tracks are kept (temporal features need the spots of the previous / next frames), at most -Dilp.maxSpots spots (default 25000), tracks taken regularly in each dataset.
- * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.defaultDataset=FILE [-Dilp.excludeFrames=0]
+ * Exports the default dataset of the spot and link models of {@link GenericTracker} ({@link TrainingDataTable}, resource of the tracker): candidate spots of the curated tracks of the given datasets with the intensity features of a superset of the feature settings (all transforms and statistics at scales 1 to 4 by 0.5; only features that cannot be computed from other stored features, see SpotFeatures#isStoredInDataset), candidate links within generous distances (distance scale 1 µm: distances in µm; 1 µm between successive frames, 1.8 µm with missing frames, at most 3 missing frames).
+ * Whole curated tracks are kept (candidate links between their spots), at most -Dilp.maxSpots spots (default 25000), tracks taken regularly in each dataset.
+ * Run with -Dilp.datasets=DIR1,DIR2 -Dilp.defaultDataset=FILE [-Dilp.excludeFrames=0] [-Dilp.spotOnlyDatasets=NAME1,NAME2]
+ * Spot-only datasets (e.g. a short experiment whose spots are all curated but whose links are not): all the objects of all positions are curated, spots exported without candidate links (they are used by the spot model, not by the link models)
  */
 public class DefaultDatasetExport {
     public static final double[] SCALES = {1, 1.5, 2, 2.5, 3, 3.5, 4};
@@ -59,7 +60,8 @@ public class DefaultDatasetExport {
                 Experiment xp = db.getExperiment();
                 String name = db.getDBName();
                 int oc = xp.getStructureIdx("Spots");
-                CuratedTracks curated = CuratedTracks.fromSelection(db, oc, db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals("curated_bacteria")).findAny().orElseThrow(IllegalArgumentException::new));
+                boolean spotOnly = Arrays.asList(System.getProperty("ilp.spotOnlyDatasets", "").split(",")).contains(name);
+                CuratedTracks curated = spotOnly ? CuratedTracks.fromPositions(db, oc, Arrays.asList(xp.getPositionsAsString())) : CuratedTracks.fromSelection(db, oc, db.getSelectionDAO().getSelections().stream().filter(s -> s.getName().equals("curated_bacteria")).findAny().orElseThrow(IllegalArgumentException::new));
                 Set<Integer> excluded = new HashSet<>();
                 for (String f : System.getProperty("ilp.excludeFrames", "0").split(",")) if (!f.trim().isEmpty()) excluded.add(Integer.parseInt(f.trim()));
                 curated.excludeFrames(excluded::contains);
@@ -73,22 +75,23 @@ public class DefaultDatasetExport {
                     else ((NumberParameter<?>) p).setValue(Double.parseDouble(e[1].trim()));
                 }
                 ((PostFilterSequence) findByName(pp, "Post-Filters")).removeAll();
-                useDistanceTracker(pp);
+                useGenericTracker(pp);
                 ((PluginParameter<Linker>) findByName(pp, "Linking Algorithm")).setPlugin(new ILPLinker());
                 setDistances(pp, 1.0, 1.0, 3, 1.8, 0); // distance scale 1 µm: distances in µm
                 selectWithLogisticModel(pp);
                 PluginParameter<LogisticSpotModel> model = (PluginParameter<LogisticSpotModel>) findByName(pp, "Model");
                 LogisticSpotModel lsm = model.instantiatePlugin();
-                lsm.setFeatures(LogisticSpotModel.TRANSFORM.values(), LogisticSpotModel.VALUES.CENTER_AND_MEDIAN, SCALES).setTemporalFeatures(true);
+                lsm.setFeatures(LogisticSpotModel.TRANSFORM.values(), LogisticSpotModel.STATISTIC.values(), SCALES).setScaleSpaceFeatures(false); // scale-space features are derived from the per-scale features when the dataset is read // all transforms and statistics at every scale: superset of the features of the settings
                 model.setPlugin(lsm);
                 ProcessingOptimizer opt = new ProcessingOptimizer(pp, oc, tracks);
                 ObjectMatcher matcher = ((AOGMObjective) opt.getTrackingObjective()).getMatcher();
-                DistanceTracker tracker = (DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                GenericTracker tracker = (GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 String[] all = tracker.featureNames();
-                int nI = all.length - DistanceTracker.TEMPORAL_FEATURES.length;
-                names = Arrays.copyOf(all, nI);
+                // stored: features that cannot be computed from other stored features (e.g. L at the center = Hs + Hw, see SpotFeatures.perScaleSources)
+                int[] storedIdx = java.util.stream.IntStream.range(0, all.length).filter(k -> bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures.isStoredInDataset(all[k])).toArray();
+                int nI = storedIdx.length + 1; // + size (log size is computed from it)
+                names = java.util.stream.Stream.concat(java.util.Arrays.stream(storedIdx).mapToObj(k -> all[k]), java.util.stream.Stream.of(bacmman.plugins.plugins.trackers.nested_spot_tracker.SpotFeatures.SIZE)).toArray(String[]::new);
                 settings[0] = lsm.featureSettings();
-                int iPrev = Arrays.asList(all).indexOf("previous distance"), iNext = Arrays.asList(all).indexOf("next distance");
                 List<TrackData> tds = new ArrayList<>();
                 for (CuratedTracks.Track t : tracks) {
                     synchronized (t) {
@@ -114,16 +117,16 @@ public class DefaultDatasetExport {
                             if (x == null) continue;
                             idx.put(c, td.f.size());
                             float[] xf = new float[nI];
-                            for (int k = 0; k < nI; ++k) xf[k] = (float) x[k];
+                            for (int k = 0; k < storedIdx.length; ++k) xf[k] = (float) x[storedIdx[k]];
+                            xf[storedIdx.length] = (float) c.getRegion().size();
                             td.f.add(xf);
                             td.y.add(toGt.containsKey(c));
-                            // temporal distances: scale 1 µm, cap 3 / 0.19 µm (see DistanceTracker): µm
-                            td.dist.add(new float[]{x[nI] > 0 || x[iPrev] < 15 ? (float) x[iPrev] : Float.POSITIVE_INFINITY, x[nI + 3] > 0 || x[iNext] < 15 ? (float) x[iNext] : Float.POSITIVE_INFINITY});
+                            td.dist.add(new float[]{Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY}); // distances to the previous / next spots: no longer used (no temporal features)
                         }
                         Set<SegmentedObject> gtAll = new HashSet<>();
                         s.groundTruth.values().forEach(gtAll::addAll);
                         Set<SegmentedObject> detected = new HashSet<>(toGt.values());
-                        for (Object[] l : tracker.candidateLinks(oc, t.parentTrack)) { // link features DISTANCE: distance (µm), distance², gap
+                        if (!spotOnly) for (Object[] l : tracker.candidateLinks(oc, t.parentTrack)) { // link features DISTANCE: distance (µm), distance², gap
                             SegmentedObject a = (SegmentedObject) l[0], b = (SegmentedObject) l[1];
                             Integer ia = idx.get(a), ib = idx.get(b);
                             if (ia == null || ib == null) continue;
@@ -148,7 +151,7 @@ public class DefaultDatasetExport {
         TrainingDataTable table = new TrainingDataTable();
         table.names = names;
         table.featureSettings = settings[0];
-        table.distance = DistanceTracker.DISTANCE.BACTERIA_SPINE.name();
+        table.distance = GenericTracker.DISTANCE.BACTERIA_SPINE.name();
         table.maxDistance = 1;
         table.maxGapDistance = 1.8;
         table.maxGap = 3;
@@ -156,6 +159,8 @@ public class DefaultDatasetExport {
         List<float[]> F = new ArrayList<>(), D = new ArrayList<>(), LD = new ArrayList<>();
         List<Boolean> Y = new ArrayList<>(), LY = new ArrayList<>();
         List<int[]> L = new ArrayList<>();
+        List<Integer> G = new ArrayList<>(), DS = new ArrayList<>();
+        int groupIdx = 0, dsIdx = 0;
         for (List<TrackData> tds : data.values()) {
             double acc = 0;
             for (TrackData td : tds) {
@@ -163,6 +168,11 @@ public class DefaultDatasetExport {
                 if (acc < 1) continue;
                 acc -= 1;
                 int off = F.size();
+                for (int i = 0; i < td.f.size(); ++i) {
+                    G.add(groupIdx);
+                    DS.add(dsIdx);
+                }
+                ++groupIdx;
                 F.addAll(td.f);
                 Y.addAll(td.y);
                 D.addAll(td.dist);
@@ -172,13 +182,19 @@ public class DefaultDatasetExport {
                     LY.add(td.linkY.get(i));
                 }
             }
+            ++dsIdx;
         }
         int n = F.size(), m = L.size();
         table.features = F.toArray(new float[0][]);
         table.curated = new boolean[n];
         table.previousDistance = new float[n];
         table.nextDistance = new float[n];
+        table.group = new int[n];
+        table.dataset = new byte[n];
+        table.datasetNames = data.keySet().toArray(new String[0]);
         for (int i = 0; i < n; ++i) {
+            table.group[i] = G.get(i);
+            table.dataset[i] = (byte) (int) DS.get(i);
             table.curated[i] = Y.get(i);
             table.previousDistance[i] = D.get(i)[0];
             table.nextDistance[i] = D.get(i)[1];

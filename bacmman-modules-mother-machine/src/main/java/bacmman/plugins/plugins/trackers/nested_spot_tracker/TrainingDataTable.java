@@ -6,7 +6,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Training data of the spot and link models of DistanceTracker: candidate spots of curated tracks with their intensity features (computed with a superset of the feature settings, see {@link SpotFeatures}) and whether they are curated, and candidate links between them (distance in µm, number of missing frames, whether they are curated links).
+ * Training data of the spot and link models of GenericTracker: candidate spots of curated tracks with their intensity features (computed with a superset of the feature settings, see {@link SpotFeatures}) and whether they are curated, and candidate links between them (distance in µm, number of missing frames, whether they are curated links).
  * Temporal spot features are recomputed for the settings of the tracker from the candidate links (spots of the previous / next frame within the maximal linking distance) and from the distance to the closest spot of the previous / next frame.
  * Stored as a gzipped binary file: header (JSON), spots, links. Features and distances are stored as half-precision floats (float16: relative precision 5e-4, about half the size of float32 values, which barely compress)
  */
@@ -21,6 +21,8 @@ public class TrainingDataTable {
     public double maxDistance, maxGapDistance;
     public int maxGap;
     public String description = "";
+    /** number of dimensions of the images the features were computed on (scale normalization of the gaussian of scale-space features) */
+    public int dimensions = 2;
     // spots
     public float[][] features = new float[0][];
     public boolean[] curated = new boolean[0];
@@ -31,41 +33,37 @@ public class TrainingDataTable {
     public float[] linkDistance = new float[0];
     public byte[] gap = new byte[0];
     public boolean[] curatedLink = new boolean[0];
+    // optional (null if unknown): group of each spot (e.g. index of its curated track: spots of a group are correlated, e.g. for cross-validation), dataset of each spot (index in datasetNames)
+    public int[] group;
+    public byte[] dataset;
+    public String[] datasetNames;
 
     public int indexOf(String name) {
         for (int i = 0; i < names.length; ++i) if (names[i].equals(name)) return i;
         return -1;
     }
 
-    /** @return whether feature {@param name} is stored, or can be derived from the stored features (blob scale: from the laplacian values at the center, see {@link SpotFeatures#blobScale}) */
+    /** @return whether feature {@param name} can be read: stored, or computed from stored features (see {@link SpotFeatures#baseDependencies}: blob scale, scale-space features, L and SI at the center from the hessian eigenvalues...) */
     public boolean has(String name) {
-        if (indexOf(name) >= 0) return true;
-        double[] scales = SpotFeatures.blobScales(name);
-        return scales != null && scales.length > 0 && Arrays.stream(scales).allMatch(s -> indexOf("L " + SpotFeatures.fmt(s)) >= 0);
+        return SpotFeatures.baseDependencies(name, n -> indexOf(n) >= 0) != null;
     }
 
-    /** @return values of feature {@param name} for each spot (see {@link #has}) */
+    /** @return values of feature {@param name} for each spot (see {@link #has}). Scale-space features are always recomputed from the per-scale features, even if they are stored (computed by an older version) */
     public double[] column(String name) {
+        List<String> deps = SpotFeatures.baseDependencies(name, n -> indexOf(n) >= 0);
+        if (deps == null) throw new IllegalArgumentException("Default dataset: no feature " + name);
         int n = features.length;
         double[] res = new double[n];
         int i = indexOf(name);
-        if (i >= 0) {
+        if (i >= 0 && SpotFeatures.derived(name) == null) {
             for (int k = 0; k < n; ++k) res[k] = features[k][i];
             return res;
         }
-        double[] scales = SpotFeatures.blobScales(name);
-        if (scales == null || !has(name)) throw new IllegalArgumentException("Default dataset: no feature " + name);
-        int[] idx = Arrays.stream(scales).mapToInt(s -> indexOf("L " + SpotFeatures.fmt(s))).toArray();
+        Map<String, Integer> idx = new HashMap<>();
+        for (String dep : deps) idx.put(dep, indexOf(dep));
         for (int k = 0; k < n; ++k) {
-            double best = Double.NEGATIVE_INFINITY, bs = Double.NaN;
-            for (int j = 0; j < scales.length; ++j) {
-                double v = scales[j] * scales[j] * features[k][idx[j]]; // the background normalization (division by SD) does not change the maximum
-                if (v > best) {
-                    best = v;
-                    bs = scales[j];
-                }
-            }
-            res[k] = bs;
+            float[] f = features[k];
+            res[k] = SpotFeatures.value(name, idx::containsKey, dep -> f[idx.get(dep)], dimensions);
         }
         return res;
     }
@@ -89,7 +87,14 @@ public class TrainingDataTable {
             h.put("maxGapDistance", maxGapDistance);
             h.put("maxGap", maxGap);
             h.put("description", description);
+            h.put("dimensions", dimensions);
             h.put("precision", "float16");
+            if (group != null) {
+                h.put("groups", true);
+                org.json.simple.JSONArray dn = new org.json.simple.JSONArray();
+                if (datasetNames != null) dn.addAll(Arrays.asList(datasetNames));
+                h.put("datasetNames", dn);
+            }
             out.writeUTF(h.toJSONString());
             out.writeInt(features.length);
             for (int i = 0; i < features.length; ++i) {
@@ -105,6 +110,10 @@ public class TrainingDataTable {
                 out.writeShort(toHalf(linkDistance[i]));
                 out.writeByte(gap[i]);
                 out.writeBoolean(curatedLink[i]);
+            }
+            if (group != null) for (int i = 0; i < features.length; ++i) {
+                out.writeInt(group[i]);
+                out.writeByte(dataset == null ? 0 : dataset[i]);
             }
         }
     }
@@ -125,6 +134,7 @@ public class TrainingDataTable {
             t.maxGapDistance = ((Number) h.get("maxGapDistance")).doubleValue();
             t.maxGap = ((Number) h.get("maxGap")).intValue();
             t.description = (String) h.getOrDefault("description", "");
+            t.dimensions = ((Number) h.getOrDefault("dimensions", 2)).intValue();
             boolean half = "float16".equals(h.get("precision"));
             java.util.function.Supplier<Float> rf = () -> {
                 try {
@@ -156,6 +166,15 @@ public class TrainingDataTable {
                 t.linkDistance[i] = rf.get();
                 t.gap[i] = in.readByte();
                 t.curatedLink[i] = in.readBoolean();
+            }
+            if (Boolean.TRUE.equals(h.get("groups"))) {
+                t.group = new int[n];
+                t.dataset = new byte[n];
+                for (int i = 0; i < n; ++i) {
+                    t.group[i] = in.readInt();
+                    t.dataset[i] = in.readByte();
+                }
+                t.datasetNames = ((List<?>) h.getOrDefault("datasetNames", new ArrayList<>())).stream().map(Object::toString).toArray(String[]::new);
             }
             return t;
         }
@@ -195,39 +214,14 @@ public class TrainingDataTable {
 
     /**
      * @param names names of the intensity features (all in this table, see {@link #has})
-     * @param brightness name of the brightness feature of the temporal features (e.g. median gaussian value, see {@link SpotFeatures#brightness})
-     * @param temporal whether the temporal features are added (see DistanceTracker.TEMPORAL_FEATURES)
-     * @param maxDistance maximal distance (µm) between spots of successive frames for the brightness of the previous / next spot
-     * @param unit unit of the distances of the temporal features (µm)
-     * @param cap maximal value of the distances of the temporal features (in units of {@param unit})
      * @return features of each spot
      */
-    public double[][] spotFeatures(String[] names, String brightness, boolean temporal, double maxDistance, double unit, double cap) {
-        int n = features.length, nI = names.length;
-        double[][] res = new double[n][nI + (temporal ? 6 : 0)];
-        for (int k = 0; k < nI; ++k) {
+    public double[][] spotFeatures(String[] names) {
+        int n = features.length;
+        double[][] res = new double[n][names.length];
+        for (int k = 0; k < names.length; ++k) {
             double[] col = column(names[k]);
             for (int i = 0; i < n; ++i) res[i][k] = col[i];
-        }
-        if (!temporal) return res;
-        double[] bright = brightness != null && has(brightness) ? column(brightness) : null;
-        double[] bestPrev = new double[n], bestNext = new double[n];
-        Arrays.fill(bestPrev, Double.NaN);
-        Arrays.fill(bestNext, Double.NaN);
-        for (int l = 0; l < source.length && bright != null; ++l) { // spots of successive frames within the maximal distance
-            if (gap[l] != 0 || !(linkDistance[l] <= maxDistance)) continue;
-            int a = source[l], b = target[l];
-            double qa = bright[a], qb = bright[b];
-            if (Double.isNaN(bestPrev[b]) || qa > bestPrev[b]) bestPrev[b] = qa;
-            if (Double.isNaN(bestNext[a]) || qb > bestNext[a]) bestNext[a] = qb;
-        }
-        for (int i = 0; i < n; ++i) {
-            res[i][nI] = Double.isNaN(bestPrev[i]) ? 0 : 1;
-            res[i][nI + 1] = bestPrev[i];
-            res[i][nI + 2] = Float.isFinite(previousDistance[i]) && unit > 0 ? Math.min(cap, previousDistance[i] / unit) : cap;
-            res[i][nI + 3] = Double.isNaN(bestNext[i]) ? 0 : 1;
-            res[i][nI + 4] = bestNext[i];
-            res[i][nI + 5] = Float.isFinite(nextDistance[i]) && unit > 0 ? Math.min(cap, nextDistance[i] / unit) : cap;
         }
         return res;
     }

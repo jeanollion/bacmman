@@ -62,28 +62,27 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     ConditionalParameter<Boolean> mergeCond = new ConditionalParameter<>(allowMerging).setActionParameters(true, mergeDistance, mergeCost, maxParents, extraParentCost);
 
     // ---------- object selection ----------
-    BoundedNumberParameter selectionReward = new BoundedNumberParameter("Selection Reward", 3, 1.2, 0, null).setHint("Benefit of keeping an object whose quality equals the quality threshold. Higher values: more objects kept.<br />Technical: an isolated object (track of one object) is kept if its reward is larger than the sum of the track start and end costs: with the default values, isolated objects are kept if their quality is at least the quality threshold" + UNIT);
-    BoundedNumberParameter qualityWeight = new BoundedNumberParameter("Quality Weight", 3, 1, 0, null).setHint("How much the benefit of keeping an object increases with its quality. Higher values: the decision depends more on the quality, less on the links.<br />Technical: additional reward per unit of quality above the quality threshold (penalty below the threshold)" + UNIT + " per unit of quality");
-    EnumChoiceParameter<ILPCosts.ObjectReward> objectReward = new EnumChoiceParameter<>("Object Reward", ILPCosts.ObjectReward.values(), ILPCosts.ObjectReward.QUALITY).setHint("How the benefit of keeping an object depends on its quality or probability: an object is kept if its benefit outweighs the costs of the links and tracks it needs.<ul>" +
-            "<li>QUALITY: grows linearly with the quality: <em>Selection Reward</em> + <em>Quality Weight</em> × (quality - <em>Quality Threshold</em>)</li>" +
-            "<li>LOG_ODDS: <em>Object Reward Weight</em> × (log-odds that the object is a true object + log(<em>Missed Object Cost Ratio</em>))</li>" +
-            "<li>PROBABILITY: <em>Object Reward Weight</em> × ((1 + <em>Missed Object Cost Ratio</em>) × P(true) - 1): the expected decrease of the number of errors when the object is kept (a kept false object costs 1, a missed true object costs the ratio). Bounded: very bright or very faint objects do not dominate their tracks</li>" +
-            "<li>LINEAR: <em>Object Reward Weight</em> × log-odds + <em>Object Reward Bias</em> (set by structured learning of the costs)</li></ul>" +
-            "Technical: with QUALITY selection and LOG_ODDS / PROBABILITY rewards, the probability that an object is true is logistic in its quality: log-odds = <em>Quality Slope</em> × (quality - <em>Quality Threshold</em>), the quality threshold being the quality at which an object is as likely true as false. Quality threshold and slope can be estimated on curated data (see the processing optimization)");
-    BoundedNumberParameter qualitySlope = new BoundedNumberParameter("Quality Slope", 4, 2, 0, null).setHint("How fast the confidence in an object increases with its quality (calibration of the quality, can be estimated on curated data).<br />Technical: increase of the log-odds that an object is a true object per unit of quality. E.g. with a slope of 2, an object whose quality is 1 above the quality threshold is e² ≈ 7 times more likely true than false");
+    BoundedNumberParameter selectionReward = new BoundedNumberParameter("Selection Reward", 3, 1.2, 0, null).setHint("Benefit of keeping a reliable object, i.e. whose score equals the reliability threshold (<em>Reliable Quality</em> or <em>Reliable Probability</em>). Higher values: more objects kept.<br />Technical: an isolated object (track of one object) is kept if its reward is larger than the sum of the track start and end costs: with the default values, isolated objects are kept if their score is at least the reliability threshold" + UNIT);
+    BoundedNumberParameter scoreWeight = new BoundedNumberParameter("Score Weight", 3, 1, 0, null).setHint("How much the benefit of keeping an object increases with its score. Higher values: the decision depends more on the score of each object, less on how well it fits in a track.<br />Technical: additional reward per unit of score (quality or log-odds) above the reliability threshold (penalty below)" + UNIT + " per unit of score");
+    EnumChoiceParameter<ILPCosts.ObjectReward> objectReward = new EnumChoiceParameter<>("Object Reward", ILPCosts.ObjectReward.values(), ILPCosts.ObjectReward.SCORE).setHint("How the benefit of keeping an object depends on its score: an object is kept if its benefit outweighs the costs of the links and tracks it needs.<ul>" +
+            "<li>SCORE: grows linearly with the score, from the reliability threshold: <em>Selection Reward</em> + <em>Score Weight</em> × (score - threshold). Simple, works with any score</li>" +
+            "<li>LOG_ODDS: grows with the log-odds that the object is true: <em>Object Reward Weight</em> × (log-odds + log(<em>Missed Object Cost Ratio</em>)), limited by <em>Max. Probability</em></li>" +
+            "<li>PROBABILITY: the expected decrease of the number of errors when the object is kept: <em>Object Reward Weight</em> × ((1 + <em>Missed Object Cost Ratio</em>) × P(true) - 1) (a kept false object costs 1, a missed true object costs the ratio). Bounded: very bright or very faint objects do not dominate their tracks</li>" +
+            "<li>LEARNED: <em>Object Reward Weight</em> × log-odds + <em>Object Reward Bias</em>, set by structured learning of the costs on curated data</li></ul>" +
+            "LOG_ODDS, PROBABILITY and LEARNED need the probability that an object is true: given by the model with <em>Object Score</em> PROBABILITY_MODEL; with a quality, it is computed from the quality with <em>Reliable Quality</em> (probability 0.5) and <em>Quality Slope</em>, which can be estimated on curated data (Parameter Tuning tab)");
     BoundedNumberParameter missedObjectCostRatio = new BoundedNumberParameter("Missed Object Cost Ratio", 3, 1, 0.001, null).setHint("How much worse it is to miss a true object than to keep a false one. Higher values keep more uncertain objects.<br />Technical: an isolated object is kept if P(true) &gt; 1 / (1 + ratio), e.g. 0.5 for a ratio of 1, 0.09 for a ratio of 10 (Cell Tracking Challenge weights)");
     BoundedNumberParameter contextBonus = new BoundedNumberParameter("Context Bonus", 3, 0, 0, null).setHint("Extra confidence for an object that lies between two reliable objects it can be linked to (previous and next frame): a faint object inside a track is much more likely true than an isolated faint object. 0: no bonus.<br />Technical: log-odds added to such objects (e.g. ≈ 2.5 on curated spots, i.e. 12 times more likely)");
     BoundedNumberParameter logOddsWeight = new BoundedNumberParameter("Object Reward Weight", 3, 1, 0, null).setHint("Importance of the object probabilities compared to the costs of links and tracks. Higher values: the selection depends more on the probability of each object, less on how well it fits in a track" + UNIT);
-    BoundedNumberParameter maxLogOdds = new BoundedNumberParameter("Max. Log-Odds", 3, 5, 0, null).setHint("Limit of the influence of very bright or very faint objects, so that they do not dominate their tracks.<br />Technical: rewards are clipped to ± this value × <em>Object Reward Weight</em> (e.g. 5: probabilities between 0.007 and 0.993)");
-    BoundedNumberParameter objectBias = new BoundedNumberParameter("Object Reward Bias", 4, 0, null, null).setHint("Benefit of keeping any object, whatever its probability: positive values keep more objects.<br />Technical: LINEAR object reward: the reward is Object Reward Weight × log-odds + this value; set by structured learning of the costs" + UNIT);
+    BoundedNumberParameter maxProbability = new BoundedNumberParameter("Max. Probability", 4, 0.993, 0.51, 0.9999).setHint("Limit of the influence of very bright or very faint objects, so that they do not dominate their tracks: objects more likely than this count as if they had this probability (and objects less likely than 1 - this value as if they had 1 - this value).<br />Technical: log-odds are clipped to ± log(p / (1 - p)) (0.993: ± 5)");
+    BoundedNumberParameter objectBias = new BoundedNumberParameter("Object Reward Bias", 4, 0, null, null).setHint("Benefit of keeping any object, whatever its probability: positive values keep more objects.<br />Technical: LEARNED object reward: Object Reward Weight × log-odds + this value; set by structured learning of the costs" + UNIT);
     ConditionalParameter<ILPCosts.ObjectReward> objectRewardCond = new ConditionalParameter<>(objectReward)
-            .setActionParameters(ILPCosts.ObjectReward.QUALITY, selectionReward, qualityWeight)
-            .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight, maxLogOdds)
-            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, qualitySlope, missedObjectCostRatio, contextBonus, logOddsWeight)
-            .setActionParameters(ILPCosts.ObjectReward.LINEAR, qualitySlope, contextBonus, logOddsWeight, objectBias, maxLogOdds);
+            .setActionParameters(ILPCosts.ObjectReward.SCORE, selectionReward, scoreWeight)
+            .setActionParameters(ILPCosts.ObjectReward.LOG_ODDS, logOddsWeight, missedObjectCostRatio, maxProbability, contextBonus)
+            .setActionParameters(ILPCosts.ObjectReward.PROBABILITY, logOddsWeight, missedObjectCostRatio, contextBonus)
+            .setActionParameters(ILPCosts.ObjectReward.LEARNED, logOddsWeight, objectBias, maxProbability, contextBonus);
     // selection rules
-    BoundedNumberParameter minHQObjects = new BoundedNumberParameter("Min. Reliable Objects", 0, 0, 0, null).setHint("Each track must contain at least this number of reliable objects (quality at least the quality threshold): tracks made only of uncertain objects are removed. 0: no rule" + TRACK_DEF);
-    BooleanParameter useMinMeanQuality = new BooleanParameter("Min. Mean Quality", false).setHint("If set, the mean quality (or log-odds) of the objects of each track must be at least the given value: tracks of mostly uncertain objects are removed" + TRACK_DEF);
+    BoundedNumberParameter minHQObjects = new BoundedNumberParameter("Min. Reliable Objects", 0, 0, 0, null).setHint("Each track must contain at least this number of reliable objects (score at least <em>Reliable Quality</em>, or probability at least <em>Reliable Probability</em>): tracks made only of uncertain objects are removed. 0: no rule" + TRACK_DEF);
+    BooleanParameter useMinMeanQuality = new BooleanParameter("Min. Mean Quality", false).setHint("If set, the mean score (quality or log-odds) of the objects of each track must be at least the given value: tracks of mostly uncertain objects are removed" + TRACK_DEF);
     BoundedNumberParameter minMeanQuality = new BoundedNumberParameter("Value", 3, 0, null, null);
     ConditionalParameter<Boolean> minMeanQualityCond = new ConditionalParameter<>(useMinMeanQuality).setActionParameters(true, minMeanQuality);
     BooleanParameter forbidLQGapExtremities = new BooleanParameter("No Uncertain Extremity with Gap", false).setHint("If set, a track cannot start with an uncertain object followed by a gap, nor end with a gap followed by an uncertain object: such objects are often false detections" + TRACK_DEF);
@@ -196,16 +195,16 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         extraChildCost.setValue(c.extraChildCost);
         maxParents.setValue(c.maxParents);
         extraParentCost.setValue(c.extraParentCost);
-        if (!c.selectObjects) selection.setMode(ObjectSelection.MODE.NONE);
-        else if (!selection.selectsObjects()) selection.setMode(ObjectSelection.MODE.QUALITY);
+        if (!c.selectObjects) selection.setSelectObjects(false);
+        else if (!selection.selectsObjects()) selection.setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY);
         selectionReward.setValue(c.selectionReward);
-        qualityWeight.setValue(c.qualityWeight);
+        scoreWeight.setValue(c.qualityWeight);
         objectReward.setSelectedEnum(c.objectReward);
         missedObjectCostRatio.setValue(c.missedObjectCostRatio);
         contextBonus.setValue(c.contextBonus);
-        qualitySlope.setValue(c.qualitySlope);
+        if (!selection.probabilityModelScore()) selection.setQualitySlope(c.qualitySlope);
         logOddsWeight.setValue(c.objectProbabilityWeight);
-        maxLogOdds.setValue(c.maxLogOdds);
+        maxProbability.setValue(ObjectSelection.probability(c.maxLogOdds));
         probabilityWeight.setValue(c.probabilityWeight);
         if (c.linkProbabilityWeight > 0 && !ObjectSelection.LINK_MODEL.NONE.equals(selection.getLinkModel())) selection.setLinkWeightAndBias(c.linkProbabilityWeight, c.linkBias);
         objectBias.setValue(c.objectBias);
@@ -306,13 +305,14 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         c.extraParentCost = extraParentCost.getDoubleValue();
         c.selectObjects = selection.selectsObjects();
         c.selectionReward = selectionReward.getDoubleValue();
-        c.qualityWeight = qualityWeight.getDoubleValue();
+        c.qualityWeight = scoreWeight.getDoubleValue();
         c.objectReward = objectReward.getSelectedEnum();
         c.missedObjectCostRatio = missedObjectCostRatio.getDoubleValue();
         c.contextBonus = contextBonus.getDoubleValue();
-        c.qualitySlope = qualitySlope.getDoubleValue();
+        c.qualitySlope = selection.getLogOddsSlope();
+        c.qualityCenter = selection.probabilityModelScore() ? selection.getLogOddsCenter() : Double.NaN; // log-odds of a model: used as they are; quality: centered on the reliability threshold
         c.objectProbabilityWeight = logOddsWeight.getDoubleValue();
-        c.maxLogOdds = maxLogOdds.getDoubleValue();
+        c.maxLogOdds = ObjectSelection.logit(maxProbability.getDoubleValue());
         c.probabilityWeight = probabilityWeight.getDoubleValue();
         c.linkProbabilityWeight = selection.getLinkWeight(); // link model: log-odds cost
         c.linkCostLogOdds = true;
@@ -340,14 +340,13 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
     }
 
     /**
-     * Sets a calibration of the quality estimated on curated data; the object reward is set to LOG_ODDS if it was QUALITY
+     * Sets a calibration of the quality estimated on curated data (reliable quality = quality of probability 0.5, and slope); the object reward is set to LOG_ODDS if it was SCORE
      */
     @Override
     public void setQualityCalibration(double q50, double slope) {
-        if (ILPCosts.ObjectReward.QUALITY.equals(objectReward.getSelectedEnum())) objectReward.setSelectedEnum(ILPCosts.ObjectReward.LOG_ODDS);
-        if (!selection.selectsObjects()) selection.setMode(ObjectSelection.MODE.QUALITY);
-        selection.setScoreThreshold(q50);
-        qualitySlope.setValue(slope);
+        if (ILPCosts.ObjectReward.SCORE.equals(objectReward.getSelectedEnum())) objectReward.setSelectedEnum(ILPCosts.ObjectReward.LOG_ODDS);
+        if (!selection.selectsObjects()) selection.setScore(ObjectSelection.SCORE.SEGMENTER_QUALITY);
+        selection.setQualityCalibration(q50, slope);
     }
 
     @Override
@@ -574,6 +573,7 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         res.add(h.apply(distanceScale).log(true)); // the maximal distances and the gap penalty are multiples of the scale: they follow it
         res.add(h.apply(maxDistance).range(1, 5).log(true).selectedByDefault(false));
         if (allowGaps.getSelected()) {
+            res.add(h.apply(maxGap).range(1, 5).log(false).selectedByDefault(false));
             res.add(h.apply(maxDistanceGap).range(1, 8).log(true).selectedByDefault(false));
             res.add(h.apply(gapPenalty).range(0.05, 3).log(true).selectedByDefault(gapPenalty.getDoubleValue() > 0));
         }
@@ -581,15 +581,23 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         res.add(h.apply(startCost).range(0.02, 5).log(true));
         res.add(h.apply(endCost).range(0.02, 5).log(true));
         if (allowGaps.getSelected()) res.add(h.apply(gapCost).range(0.005, 2).log(true));
-        if (allowSplitting.getSelected()) res.add(h.apply(splitCost).range(0.02, 10).log(true));
-        if (allowMerging.getSelected()) res.add(h.apply(mergeCost).range(0.02, 10).log(true));
+        if (allowSplitting.getSelected()) { // split distance 0 means "same as Max. Distance": tuned only when set
+            res.add(h.apply(splitCost).range(0.02, 10).log(true));
+            if (splitDistance.getDoubleValue() > 0) res.add(h.apply(splitDistance).range(1, 8).log(true).selectedByDefault(false));
+            if (maxChildren.getIntValue() > 2) res.add(h.apply(extraChildCost).range(0.02, 10).log(true).selectedByDefault(false));
+        }
+        if (allowMerging.getSelected()) {
+            res.add(h.apply(mergeCost).range(0.02, 10).log(true));
+            if (mergeDistance.getDoubleValue() > 0) res.add(h.apply(mergeDistance).range(1, 8).log(true).selectedByDefault(false));
+            if (maxParents.getIntValue() > 2) res.add(h.apply(extraParentCost).range(0.02, 10).log(true).selectedByDefault(false));
+        }
         if (selection.selectsObjects()) {
             switch (objectReward.getSelectedEnum()) {
-                case QUALITY:
+                case SCORE:
                     res.add(h.apply(selectionReward).range(0.1, 10).log(true));
-                    res.add(h.apply(qualityWeight).range(0.001, 100).log(true));
+                    res.add(h.apply(scoreWeight).range(0.001, 100).log(true));
                     break;
-                case LINEAR:
+                case LEARNED:
                     res.add(h.apply(logOddsWeight).range(0.05, 20).log(true));
                     res.add(h.apply(objectBias).range(-5, 5).log(false));
                     break;
@@ -599,13 +607,17 @@ public class ILPLinker implements Linker, Hint, MultiThreaded, bacmman.plugins.Q
         }
         for (Parameter p : selection.tunableParameters()) { // minimal score, secondary ratio, continuation bonus, link weight and bias
             switch (p.getName()) {
-                case "Min. Log-Odds": res.add(h.apply(p).range(-8, 3).log(false)); break;
+                case "Min. Probability": res.add(h.apply(p).range(0.0003, 0.95).log(true)); break; // log scale: close to the log-odds scale for small probabilities
                 case "Secondary Ratio": res.add(h.apply(p).range(0, 2).log(false)); break;
                 case "Continuation Bonus": res.add(h.apply(p).range(0, 3).log(false)); break;
                 case "Link Probability Weight": res.add(h.apply(p).range(0.05, 20).log(true)); break;
                 case "Link Cost Bias": res.add(h.apply(p).range(-5, 5).log(false)); break;
                 default: res.add(h.apply(p));
             }
+        }
+        if (selection.selectsObjects()) { // selection rules, when set
+            if (minHQObjects.getIntValue() > 0) res.add(h.apply(minHQObjects).range(1, 5).log(false).selectedByDefault(false));
+            if (useMinMeanQuality.getSelected()) res.add(bacmman.processing.optimization.OptimizationHint.aroundValue(minMeanQuality, 3, -3, 3).selectedByDefault(false)); // quality or log-odds: around the current value
         }
         if (trackLength.getSelected() && !TrackLengthParameter.DISTRIBUTION.NONE.equals(expectedLength.getDistribution())) { // mean and standard deviation: fitted on curated tracks (see TrackLengthParameter)
             BoundedNumberParameter[] t = expectedLength.tunableParameters();

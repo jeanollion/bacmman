@@ -62,7 +62,7 @@ public class StructuredCostLearner {
 
     /** sets the weights {@param w} (see {@link #WEIGHTS}) and the cost forms they require in {@param c} */
     public static void setWeights(ILPCosts c, double[] w) {
-        c.objectReward = ILPCosts.ObjectReward.LINEAR;
+        c.objectReward = ILPCosts.ObjectReward.LEARNED;
         c.linkCostLogOdds = true;
         c.objectProbabilityWeight = w[0];
         c.objectBias = w[1];
@@ -111,7 +111,7 @@ public class StructuredCostLearner {
         for (int v = 0; v < nodes.length; ++v) {
             if (!nodes[v]) continue;
             S o = graph.nodes.get(v);
-            double l = graph.problem.hasQuality() ? costs.qualitySlope * (graph.problem.getQuality(o) - graph.problem.getQualityThreshold()) : clip;
+            double l = graph.problem.hasQuality() ? costs.logOdds(graph.problem.getQuality(o), graph.problem.getQualityThreshold()) : clip;
             if (Double.isNaN(l)) l = -clip;
             phi[0] -= Math.max(-clip, Math.min(clip, l));
             phi[1] -= 1;

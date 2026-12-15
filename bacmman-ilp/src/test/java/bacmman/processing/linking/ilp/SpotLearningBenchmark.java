@@ -7,7 +7,7 @@ import bacmman.data_structure.dao.MasterDAO;
 import bacmman.data_structure.dao.ObjectDAO;
 import bacmman.plugins.ProcessingPipelineWithTracking;
 import bacmman.plugins.plugins.linkers.LAPLinker;
-import bacmman.plugins.plugins.trackers.DistanceTracker;
+import bacmman.plugins.plugins.trackers.GenericTracker;
 import bacmman.plugins.plugins.trackers.nested_spot_tracker.NestedSpot;
 import bacmman.processing.linking.LinkingProblem;
 import bacmman.processing.linking.TrackLengthDistribution;
@@ -22,7 +22,7 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 /**
- * Learns the linking costs on curated spots (DistanceTracker distance) and evaluates them on held-out parent tracks. Read-only. Run with:
+ * Learns the linking costs on curated spots (GenericTracker distance) and evaluates them on held-out parent tracks. Read-only. Run with:
  * -Dilp.datasets=DIR1,DIR2 -Dilp.selection=NAME (or empty for all spots) [-Dilp.objectClass=Spots] [-Dilp.threads=8] [-Dilp.maxEvaluations=60] [-Dilp.methods=COMPACT,COLUMN_GENERATION]
  */
 public class SpotLearningBenchmark {
@@ -39,7 +39,7 @@ public class SpotLearningBenchmark {
         Experiment xp = db.getExperiment();
         int oc = xp.getStructureIdx(objectClass);
         int parentOC = xp.experimentStructure.getParentObjectClassIdx(oc);
-        DistanceTracker tracker = (DistanceTracker) ((ProcessingPipelineWithTracking<?, ?>) xp.getStructure(oc).getProcessingScheme()).getTracker();
+        GenericTracker tracker = (GenericTracker) ((ProcessingPipelineWithTracking<?, ?>) xp.getStructure(oc).getProcessingScheme()).getTracker();
         // in-memory overrides of the tracker / linker parameters (never saved: the configuration is read-only)
         for (String[] o : new String[][]{{"Maximum Frame Gap", "ilp.maxGapOverride"}, {"Maximum Linking Distance (FTF)", "ilp.maxDistOverride"}, {"Maximum Linking Distance", "ilp.maxDistGCOverride"}}) {
             bacmman.configuration.parameters.NumberParameter<?> p = JointSegTrackBenchmark.findNumber(Arrays.asList(tracker.getParameters()), o[0]);

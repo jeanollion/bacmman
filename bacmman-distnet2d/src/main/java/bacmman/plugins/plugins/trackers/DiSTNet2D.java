@@ -278,7 +278,7 @@ public class DiSTNet2D implements TrackerSegmenterSteps, TestableProcessingPlugi
         setLinkerParameter(pp, "Distance Cost", linkCalibration.getSelected() ? 0 : 1); // the calibrated link evidence includes the pointing distance
         setLinkerParameter(pp, "Allow Splits", true);
         setLinkerParameter(pp, "Allow Merges", allowMerge.getSelected());
-        setLinkerParameter(pp, "Object Selection", "NONE");
+        setLinkerParameter(pp, "Object Selection", false);
         setLinkerParameter(pp, "Time Limit", 30);
         return pp.instantiatePlugin();
     }

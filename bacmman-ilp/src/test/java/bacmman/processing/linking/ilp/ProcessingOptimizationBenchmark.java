@@ -23,7 +23,7 @@ import java.nio.file.Paths;
 import java.util.*;
 
 /**
- * Two-stage optimization of the DistanceTracker pipeline with the generic {@link ProcessingOptimizer} (as it would run from the GUI), on curated parent tracks (first half), evaluated on the other half against the configured pipeline:
+ * Two-stage optimization of the GenericTracker pipeline with the generic {@link ProcessingOptimizer} (as it would run from the GUI), on curated parent tracks (first half), evaluated on the other half against the configured pipeline:
  * 1) segmentation parameters (sensitivity + specificity relaxed by quality), minimal spot quality fixed at 0;
  * 2) linking: ILPLinker (or the LAP linker of the configuration) with the minimal spot quality, linking costs and quality threshold.
  * Run with -Dilp.datasets=DIR1,DIR2 [-Dilp.selection=curated_bacteria (*: whole dataset)] [-Dilp.maxEvaluations=60] [-Dilp.excludeFrames=0,1] [-Dilp.linkers=LAP,ILP] [-Dilp.segmentation.DBNAME=Quality Formula=GL;Seed Laplacian Threshold=1.16 (skips the segmentation stage)] [-Dilp.maxDist=0.7 -Dilp.maxDistGC=1.1 -Dilp.maxGap=3]
@@ -62,6 +62,21 @@ public class ProcessingOptimizationBenchmark {
         return true;
     }
 
+    /** @return object selection of the linking algorithm: NONE, QUALITY (quality of the segmenter or computed) or PROBABILITY_MODEL; null if the linker has no object selection */
+    static String selectionMode(Parameter root) {
+        Parameter p = findByName(root, "Object Selection");
+        if (p instanceof ConditionalParameterAbstract) p = (Parameter) ((ConditionalParameterAbstract<?, ?>) p).getActionableParameter();
+        if (!(p instanceof BooleanParameter)) return null;
+        if (!((BooleanParameter) p).getSelected()) return "NONE";
+        return "PROBABILITY_MODEL".equals(findChoice(root, "Object Score").getSelectedItem()) ? "PROBABILITY_MODEL" : "QUALITY";
+    }
+
+    /** sets the object selection of the linking algorithm: NONE, QUALITY (quality of the segmenter) or PROBABILITY_MODEL */
+    static void setSelectionMode(Parameter root, String mode) {
+        setBoolean(root, "Object Selection", !"NONE".equals(mode));
+        if (!"NONE".equals(mode)) findChoice(root, "Object Score").setSelectedItem("QUALITY".equals(mode) ? "SEGMENTER_QUALITY" : mode);
+    }
+
     /** track-length terms of the linker on, with the expected track length distribution {@param distribution} (e.g. GAUSSIAN) */
     static void setTrackLength(Parameter root, String distribution) {
         if (!setBoolean(root, "Track Length", true)) throw new IllegalArgumentException("No track length parameter");
@@ -81,6 +96,7 @@ public class ProcessingOptimizationBenchmark {
         name = translate(root, name);
         NumberParameter<?> p = ParameterSpec.find(root, name);
         if (p == null) throw new IllegalArgumentException("Parameter not found: " + name);
+        if ("Min. Probability".equals(name) || "Reliable Probability".equals(name)) value = bacmman.processing.linking.ObjectSelection.probability(value); // thresholds of the probability model given in log-odds
         p.setValue(value * f);
     }
 
@@ -100,21 +116,22 @@ public class ProcessingOptimizationBenchmark {
     }
 
     /**
-     * @return the name of the parameter corresponding to {@param name} in the current configuration: former names of NestedSpotTracker / linkers are translated to the parameters of DistanceTracker and of the object selection of its linker (minimal quality and quality threshold in the units of the current selection mode)
+     * @return the name of the parameter corresponding to {@param name} in the current configuration: former names of NestedSpotTracker / linkers are translated to the parameters of GenericTracker and of the object selection of its linker (minimal quality and quality threshold in the units of the current selection mode)
      */
     static String translate(PluginParameter<ProcessingPipeline> root, String name) {
         if (ParameterSpec.find(root, name) != null && !DISTANCE_NAMES.containsKey(name)) return name;
         if (DISTANCE_NAMES.containsKey(name) && scaledLinker(root)) return DISTANCE_NAMES.get(name);
-        AbstractChoiceParameter<?, ?> mode = findChoice(root, "Object Selection");
+        String mode = selectionMode(root);
         if (mode == null) return name;
         switch (name) {
             case "Min. Spot Quality":
-                if ("NONE".equals(mode.getSelectedItem())) mode.setSelectedItem("QUALITY");
-                return "PROBABILITY_MODEL".equals(mode.getSelectedItem()) ? "Min. Log-Odds" : "Min. Quality";
+                if ("NONE".equals(mode)) setSelectionMode(root, mode = "QUALITY");
+                return "PROBABILITY_MODEL".equals(mode) ? "Min. Probability" : "Min. Quality";
             case "Quality Threshold":
             case "Spot Quality Threshold":
-                if ("NONE".equals(mode.getSelectedItem())) mode.setSelectedItem("QUALITY");
-                return "PROBABILITY_MODEL".equals(mode.getSelectedItem()) ? "Log-Odds Threshold" : "Quality Threshold";
+                if ("NONE".equals(mode)) setSelectionMode(root, mode = "QUALITY");
+                return "PROBABILITY_MODEL".equals(mode) ? "Reliable Probability" : "Reliable Quality";
+            case "Quality Weight": return "Score Weight";
             case "Secondary Spot Ratio": return "Secondary Ratio";
             default: return name;
         }
@@ -125,24 +142,24 @@ public class ProcessingOptimizationBenchmark {
      */
     static void setILPLinker(PluginParameter<ProcessingPipeline> pp) {
         PluginParameter<Linker> linkerParam = (PluginParameter<Linker>) findByName(pp, "Linking Algorithm");
-        AbstractChoiceParameter<?, ?> mode = findChoice(pp, "Object Selection");
-        String m = mode == null ? "QUALITY" : mode.getSelectedItem();
+        String m = selectionMode(pp);
+        if (m == null) m = "QUALITY";
         NumberParameter<?> mq = ParameterSpec.find(pp, "Min. Quality");
         double minQ = mq == null ? 0 : mq.getDoubleValue();
         double[] d = {ParameterSpec.find(pp, "Distance Scale").getDoubleValue(), ParameterSpec.find(pp, "Max. Distance").getDoubleValue(), ParameterSpec.find(pp, "Maximum Frame Gap").getDoubleValue(), ParameterSpec.find(pp, "Max. Gap Distance").getDoubleValue(), ParameterSpec.find(pp, "Gap Distance Penalty").getDoubleValue()};
         linkerParam.setPlugin(new ILPLinker().setDistances(d[0], d[1], (int) d[2], d[3], d[4]));
-        findChoice(pp, "Object Selection").setSelectedItem("NONE".equals(m) ? "QUALITY" : m);
+        setSelectionMode(pp, "NONE".equals(m) ? "QUALITY" : m);
         set(pp, "Min. Spot Quality", minQ);
         set(pp, "Quality Threshold", 0);
     }
 
     /**
-     * Replaces the tracker of the pipeline (NestedSpotTracker in the curated datasets) by DistanceTracker, whose parameters with the same names (segmenter, bacteria class, growth mode...) are copied
+     * Replaces the tracker of the pipeline (NestedSpotTracker in the curated datasets) by GenericTracker, whose parameters with the same names (segmenter, bacteria class, growth mode...) are copied
      */
-    static void useDistanceTracker(PluginParameter<ProcessingPipeline> pp) {
-        if (!"SegmentThenTrack".equals(pp.getPluginName())) pp.setPlugin("SegmentThenTrack"); // DistanceTracker has no segmenter: the segmenter of the tracker becomes the segmenter of the pipeline
+    static void useGenericTracker(PluginParameter<ProcessingPipeline> pp) {
+        if (!"SegmentThenTrack".equals(pp.getPluginName())) pp.setPlugin("SegmentThenTrack"); // GenericTracker has no segmenter: the segmenter of the tracker becomes the segmenter of the pipeline
         PluginParameter<?> tracker = (PluginParameter<?>) findByName(pp, "Tracker");
-        if (tracker == null || "DistanceTracker".equals(tracker.getPluginName())) return;
+        if (tracker == null || "GenericTracker".equals(tracker.getPluginName())) return;
         // LAP configuration of the former tracker (parameters of the tracker): kept with LAPLinker and the QUALITY object selection
         Map<String, Double> lap = new HashMap<>();
         for (String n : new String[]{"Maximum Linking Distance (FTF)", "Maximum Linking Distance", "Maximum Frame Gap", "Gap Distance Penalty", "Spot Quality Threshold", "Min. Spot Quality"}) {
@@ -150,17 +167,17 @@ public class ProcessingOptimizationBenchmark {
             if (np != null) lap.put(n, np.getDoubleValue());
         }
         List<Parameter> previous = new ArrayList<>((List<Parameter>) tracker.getChildren());
-        tracker.setPlugin("DistanceTracker");
+        tracker.setPlugin("GenericTracker");
         ParameterUtils.setContent(new ArrayList<>((List<Parameter>) tracker.getChildren()), previous);
-        // parameters of the spine distance: top-level parameters of the former tracker, within the distance choice of DistanceTracker
-        for (String n : new String[]{"Bacteria Object Class", "Bacteria Growth Mode", "Correct Rotation", "Distance Direction", "3D Coordinate System"}) {
+        // parameters of the spine distance: top-level parameters of the former tracker, within the distance choice of GenericTracker
+        for (String n : new String[]{"Bacteria Object Class", bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.PROJECTION_NAME, bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.SAME_SIDE_NAME, bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.DISTANCE_MODE_NAME, "3D Coordinate System"}) {
             Parameter src = previous.stream().filter(p -> n.equals(p.getName())).findAny().orElse(null), dest = findByName(tracker, n);
             if (src != null && dest != null && src.getClass().equals(dest.getClass())) dest.setContentFrom(src);
         }
         if (lap.containsKey("Maximum Linking Distance (FTF)")) {
             ((PluginParameter<?>) findByName(pp, "Linking Algorithm")).setPlugin("LAPLinker");
             setDistances(pp, 0.19, lap.get("Maximum Linking Distance (FTF)"), lap.getOrDefault("Maximum Frame Gap", 1.).intValue(), lap.getOrDefault("Maximum Linking Distance", lap.get("Maximum Linking Distance (FTF)")), lap.getOrDefault("Gap Distance Penalty", 0.));
-            findChoice(pp, "Object Selection").setSelectedItem("QUALITY");
+            setSelectionMode(pp, "QUALITY");
             if (lap.containsKey("Min. Spot Quality")) set(pp, "Min. Quality", lap.get("Min. Spot Quality"));
             if (lap.containsKey("Spot Quality Threshold")) set(pp, "Quality Threshold", lap.get("Spot Quality Threshold"));
         }
@@ -180,7 +197,7 @@ public class ProcessingOptimizationBenchmark {
 
     /** object selection of the linking algorithm with the logistic spot model (default model until it is fitted) */
     static void selectWithLogisticModel(PluginParameter<ProcessingPipeline> pp) {
-        findChoice(pp, "Object Selection").setSelectedItem("PROBABILITY_MODEL");
+        setSelectionMode(pp, "PROBABILITY_MODEL");
         PluginParameter<?> model = (PluginParameter<?>) findByName(pp, "Model");
         if (!"LogisticSpotModel".equals(model.getPluginName())) model.setPlugin("LogisticSpotModel");
     }
@@ -241,7 +258,7 @@ public class ProcessingOptimizationBenchmark {
 
                 ProcessingOptimizer opt = new ProcessingOptimizer(configured, oc, train).setMaxEvaluations(maxEval).setLogger(s -> log(name, s));
                 PluginParameter<ProcessingPipeline> pp = opt.getPipeline();
-                useDistanceTracker(pp); // DistanceTracker with the LAP configuration of the dataset (LAPLinker, QUALITY selection)
+                useGenericTracker(pp); // GenericTracker with the LAP configuration of the dataset (LAPLinker, QUALITY selection)
                 // stage 1: segmentation, all segmented spots kept (quality post-filter removed, minimal quality 0)
                 set(pp, "Min. Spot Quality", 0);
                 // the quality post-filter is replaced by the minimal quality of the tracker
@@ -370,16 +387,14 @@ public class ProcessingOptimizationBenchmark {
                         if (linkerName.substring(4).contains("P")) { // P: spot probability model (logistic model of spot features fitted on the training candidates): quality = log-odds
                             fitProbabilityModel(name + " " + linkerName, ppL, oc, optL, train, test, aogmObj.getMatcher());
                             set(ppL, "Quality Threshold", 0);
-                            set(ppL, "Quality Slope", 1);
-                            set(ppL, "Min. Spot Quality", -3);
+                            set(ppL, "Min. Spot Quality", -3); // log-odds of the model: no quality slope
                             probabilityModel = true;
                         }
                         if (linkerName.substring(4).contains("J")) { // J: spot classifier DNN (DLSpotModel, TF2 engine, SavedModel -Dilp.spotModel=DIR trained with spot_class): quality = calibrated log-odds of the DNN
                             setDNNSpotModel(name + " " + linkerName, ppL, xp);
                             optL.setQualityFilter(); // clears the cached candidates: the segmentation keeps all spots
                             set(ppL, "Quality Threshold", 0);
-                            set(ppL, "Quality Slope", 1);
-                            set(ppL, "Min. Spot Quality", -3);
+                            set(ppL, "Min. Spot Quality", -3); // log-odds of the model: no quality slope
                             probabilityModel = true;
                         }
                         if (linkerName.substring(4).contains("Q") && System.getProperty("ilp.spotExport") != null) { // Q: export of the candidates of the training and test tracks (crops, labels, curated links, log-odds of the logistic spot model if P) for the spot classifier DNN, -Dilp.spotExport=DIR
@@ -393,7 +408,7 @@ public class ProcessingOptimizationBenchmark {
                             set(ppL, "Maximum Linking Distance", Double.parseDouble(System.getProperty("ilp.zMaxDistGC", "1.8")));
                         }
                         if (linkerName.substring(4).contains("K")) { // K: link probability model (logistic model of the link features fitted on the candidate links of the training tracks), link cost w × (-log P)
-                            String lf = linkerName.substring(4).contains("P") || linkerName.substring(4).contains("J") ? (linkerName.substring(4).contains("V") ? "DISTANCE_PROBABILITY_VECTOR" : "DISTANCE_PROBABILITY") : linkerName.substring(4).contains("U") ? "DISTANCE_BRIGHTNESS" : "DISTANCE"; // K: link model; with the spot model (P): log-odds of the spots (V: and spot vector differences); without: distance only (U: and brightness)
+                            String lf = linkerName.substring(4).contains("P") || linkerName.substring(4).contains("J") ? (linkerName.substring(4).contains("V") ? "DISTANCE_PROBABILITY_VECTOR" : "DISTANCE_PROBABILITY") : "DISTANCE"; // K: link model; with the spot model (P): log-odds of the spots (V: and spot vector differences); without: distance only
                             fitLinkModel(name + " " + linkerName, ppL, oc, optL, train, test, aogmObj.getMatcher(), lf);
                             set(ppL, "Link Probability Weight", 1);
                             linkModel = true;
@@ -463,15 +478,15 @@ public class ProcessingOptimizationBenchmark {
                             linkSpecs.add(ParameterSpec.of(ppL, ParameterSpec.find(ppL, "Track End Cost")).setRelativeTo(start, 1));
                         }
                     } else if (ilpQ) {
-                        linkSpecs.add(spec(ppL, "Quality Threshold", 0.5, 10, false));
-                        linkSpecs.add(spec(ppL, "Quality Weight", 0.01, 10, true));
+                        linkSpecs.add(spec(ppL, "Reliable Quality", 0.5, 10, false));
+                        linkSpecs.add(spec(ppL, "Score Weight", 0.01, 10, true));
                         linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));
                     } else if (ilp) {
                         linkSpecs.add(spec(ppL, "Track Start Cost", 0.02, 5, true));
                         linkSpecs.add(spec(ppL, "Track End Cost", 0.02, 5, true));
                         linkSpecs.add(spec(ppL, "Gap Cost", 0.005, 2, true));
                         linkSpecs.add(spec(ppL, "Selection Reward", 0.1, 10, true));
-                        linkSpecs.add(spec(ppL, "Quality Weight", 0.001, 100, true));
+                        linkSpecs.add(spec(ppL, "Score Weight", 0.001, 100, true));
                     } else {
                         linkSpecs.add(spec(ppL, "Spot Quality Threshold", 1, 10, false));
                     }
@@ -825,13 +840,10 @@ public class ProcessingOptimizationBenchmark {
 
     /** segmentation values of the reference candidates of the evaluations (see {@link ProcessingOptimizer#setReferenceCandidates}): minimal spot quality 0, so that spots removed by the minimal quality count as selection errors */
     /**
-     * Fits the spot probability model of the tracker (see DistanceTracker#spotFeatures) on the candidates of the training tracks (label: matched to a curated spot), sets it in {@param pp} and logs its discrimination and calibration on the training and test candidates, compared with a logistic model of the segmenter quality alone
+     * Fits the spot probability model of the tracker (see GenericTracker#spotFeatures) on the candidates of the training tracks (label: matched to a curated spot), sets it in {@param pp} and logs its discrimination and calibration on the training and test candidates, compared with a logistic model of the segmenter quality alone
      */
     static void fitProbabilityModel(String name, PluginParameter<ProcessingPipeline> pp, int oc, ProcessingOptimizer opt, List<CuratedTracks.Track> train, List<CuratedTracks.Track> test, ObjectMatcher matcher) {
         selectWithLogisticModel(pp);
-        if (System.getProperty("ilp.logisticTemporal") != null) ((BooleanParameter) findByName(pp, "Temporal Features")).setSelected(Boolean.getBoolean("ilp.logisticTemporal")); // -Dilp.logisticTemporal=true: logistic spot probability model with temporal features (default: off)
-        if (Boolean.getBoolean("ilp.spotNoTemporal")) ((BooleanParameter) findByName(pp, "Temporal Features")).setSelected(false);
-        boolean temporal = ((BooleanParameter) findByName(pp, "Temporal Features")).getSelected();
         opt.setQualityFilter(); // clears the cached candidates: with the model, the segmentation keeps all spots
         List<double[]>[] X = new List[]{new ArrayList<>(), new ArrayList<>()};
         List<Boolean>[] y = new List[]{new ArrayList<>(), new ArrayList<>()};
@@ -839,7 +851,7 @@ public class ProcessingOptimizationBenchmark {
         for (int k = 0; k < 2; ++k) {
             List<CuratedTracks.Track> tracks = k == 0 ? train : test;
             ProcessingOptimizer o = k == 0 ? opt : new ProcessingOptimizer(pp, oc, test);
-            bacmman.plugins.plugins.trackers.DistanceTracker tracker = (bacmman.plugins.plugins.trackers.DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+            bacmman.plugins.plugins.trackers.GenericTracker tracker = (bacmman.plugins.plugins.trackers.GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
             o.candidateSamples(tracks); // segmentation cached
             for (CuratedTracks.Track t : tracks) {
                 synchronized (t) {
@@ -860,18 +872,12 @@ public class ProcessingOptimizationBenchmark {
                 }
             }
         }
-        String[] names = ((bacmman.plugins.plugins.trackers.DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker()).featureNames();
+        String[] names = ((bacmman.plugins.plugins.trackers.GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker()).featureNames();
         double l2 = Double.parseDouble(System.getProperty("ilp.modelL2", "1"));
         bacmman.processing.optimization.LogisticModel model = bacmman.processing.optimization.LogisticModel.fit(names, X[0], y[0], l2);
         bacmman.processing.optimization.LogisticModel qModel = bacmman.processing.optimization.LogisticModel.fit(new String[]{"segmenter quality"}, Xq[0], y[0], l2);
         log(name, "spot probability model: " + model);
         for (int k = 0; k < 2; ++k) log(name, String.format("spot probability model, %s candidates: %d (true %d): features: log-likelihood %.4f AUC %.4f | segmenter quality alone: log-likelihood %.4f AUC %.4f", k == 0 ? "training" : "test", X[k].size(), y[k].stream().filter(v -> v).count(), model.meanLogLikelihood(X[k], y[k]), model.auc(X[k], y[k]), qModel.meanLogLikelihood(Xq[k], y[k]), qModel.auc(Xq[k], y[k])));
-        if (temporal) { // reference: same model without the temporal features (the last 6: previous / next frames), comparable with a spot classifier without temporal inputs
-            int nI = names.length - 6;
-            List<double[]>[] Xi = new List[]{X[0].stream().map(x -> Arrays.copyOf(x, nI)).collect(java.util.stream.Collectors.toList()), X[1].stream().map(x -> Arrays.copyOf(x, nI)).collect(java.util.stream.Collectors.toList())};
-            bacmman.processing.optimization.LogisticModel iModel = bacmman.processing.optimization.LogisticModel.fit(Arrays.copyOf(names, nI), Xi[0], y[0], l2);
-            for (int k = 0; k < 2; ++k) log(name, String.format("spot probability model without temporal features, %s candidates: log-likelihood %.4f AUC %.4f", k == 0 ? "training" : "test", iModel.meanLogLikelihood(Xi[k], y[k]), iModel.auc(Xi[k], y[k])));
-        }
         log(name, "spot probability model JSON: " + model.toJSON().toJSONString());
         bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Logistic Model"), model);
     }
@@ -949,7 +955,7 @@ public class ProcessingOptimizationBenchmark {
     static void setDNNSpotModel(String name, PluginParameter<ProcessingPipeline> pp, Experiment xp) {
         String dir = System.getProperty("ilp.spotModel");
         if (dir == null) throw new IllegalArgumentException("spot classifier DNN: set -Dilp.spotModel=DIR");
-        findChoice(pp, "Object Selection").setSelectedItem("PROBABILITY_MODEL");
+        setSelectionMode(pp, "PROBABILITY_MODEL");
         bacmman.plugins.plugins.spot_models.DLSpotModel model = new bacmman.plugins.plugins.spot_models.DLSpotModel()
                 .setEngine(new bacmman.plugins.plugins.dl_engines.TF2engine().setModelPath(dir).setBatchSize(Integer.getInteger("ilp.spotBatch", 1024)))
                 .setCompartment(xp.getStructureIdx("Bacteria"))
@@ -971,18 +977,18 @@ public class ProcessingOptimizationBenchmark {
                 .setSource(bacmman.plugins.plugins.spot_models.DLSpotModel.SOURCE.valueOf(System.getProperty("ilp.spotSource", "PRE_FILTERED")))
                 .setExportLinks(true);
         if (Boolean.getBoolean("ilp.spotTemporal")) {
-            bacmman.plugins.plugins.trackers.DistanceTracker tracker = (bacmman.plugins.plugins.trackers.DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
-            trainer.setTemporal(true, new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(xp.getStructureIdx("Bacteria"), bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.PROJECTION.valueOf(findChoice(pp, "Bacteria Growth Mode").getSelectedItem()), bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.COORDINATES_3D.valueOf(findChoice(pp, "3D Coordinate System").getSelectedItem())), Boolean.getBoolean("ilp.spotAvailability"));
+            bacmman.plugins.plugins.trackers.GenericTracker tracker = (bacmman.plugins.plugins.trackers.GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+            trainer.setTemporal(true, new bacmman.plugins.plugins.spot_projection.BacteriaSpineProjection(xp.getStructureIdx("Bacteria"), bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.PROJECTION.valueOf(findChoice(pp, bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.PROJECTION_NAME).getSelectedItem()), bacmman.processing.bacteria_spine.BacteriaSpineLocalizer.COORDINATES_3D.valueOf(findChoice(pp, "3D Coordinate System").getSelectedItem())), Boolean.getBoolean("ilp.spotAvailability"));
         }
         PluginParameter<?> pm = (PluginParameter<?>) findByName(pp, "Model");
         boolean logistic = pm != null && "LogisticSpotModel".equals(pm.getPluginName());
-        bacmman.processing.optimization.LogisticModel lm = logistic ? bacmman.processing.optimization.LogisticModel.fromJSON(((TextParameter) findByName(pp, "Model")).getValue()) : null;
+        bacmman.processing.optimization.LogisticModel lm = logistic ? bacmman.processing.optimization.LogisticModelParameter.getStoredModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Logistic Model")) : null;
         int[] n = new int[2];
         try (bacmman.plugins.DatasetWriter writer = bacmman.plugins.DatasetWriter.create(Paths.get(file), false)) {
             for (int k = 0; k < 2; ++k) {
                 List<CuratedTracks.Track> tracks = k == 0 ? train : test;
                 ProcessingOptimizer o = k == 0 ? opt : new ProcessingOptimizer(pp, oc, test);
-                bacmman.plugins.plugins.trackers.DistanceTracker tracker = (bacmman.plugins.plugins.trackers.DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+                bacmman.plugins.plugins.trackers.GenericTracker tracker = (bacmman.plugins.plugins.trackers.GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
                 java.util.function.Function<CuratedTracks.Track, Map<bacmman.data_structure.SegmentedObject, Double>> lo = lm == null ? null : t -> {
                     Map<bacmman.data_structure.SegmentedObject, Double> res = new HashMap<>();
                     tracker.spotFeatures(oc, t.parentTrack).forEach((c, f) -> res.put(c, lm.logit(f)));
@@ -995,7 +1001,7 @@ public class ProcessingOptimizationBenchmark {
     }
 
     /**
-     * Fits the link probability model of the tracker (see DistanceTracker#candidateLinks) on the candidate links of the training tracks, sets it in {@param pp} and logs its discrimination and calibration on training and test links, compared with a model of the distance alone.
+     * Fits the link probability model of the tracker (see GenericTracker#candidateLinks) on the candidate links of the training tracks, sets it in {@param pp} and logs its discrimination and calibration on training and test links, compared with a model of the distance alone.
      * A candidate link is true if its two spots match curated spots linked by curated links, possibly across curated spots that were not segmented (bridged gap)
      */
     static void fitLinkModel(String name, PluginParameter<ProcessingPipeline> pp, int oc, ProcessingOptimizer opt, List<CuratedTracks.Track> train, List<CuratedTracks.Track> test, ObjectMatcher matcher, String linkFeatureSet) {
@@ -1003,7 +1009,7 @@ public class ProcessingOptimizationBenchmark {
         AbstractChoiceParameter<?, ?> vd = findChoice(pp, "Vector Difference"); // only with the spot vector features
         if (vd != null) vd.setSelectedItem(System.getProperty("ilp.vectorDiff", "PER_COMPONENT")); // NORM: |delta vector| and its square; PER_COMPONENT: |delta| per component (hand-crafted vector: former behaviour)
         log(name, "link features: " + linkFeatureSet + (linkFeatureSet.endsWith("VECTOR") ? ", vector difference: " + System.getProperty("ilp.vectorDiff", "PER_COMPONENT") : ""));
-        bacmman.plugins.plugins.trackers.DistanceTracker[] lastTracker = new bacmman.plugins.plugins.trackers.DistanceTracker[1];
+        bacmman.plugins.plugins.trackers.GenericTracker[] lastTracker = new bacmman.plugins.plugins.trackers.GenericTracker[1];
         List<double[]>[] X = new List[]{new ArrayList<>(), new ArrayList<>()};
         List<Boolean>[] y = new List[]{new ArrayList<>(), new ArrayList<>()};
         boolean metric = Boolean.getBoolean("ilp.linkMetric"); // learned linear metric on the spot features (see fitLinearMetric)
@@ -1011,7 +1017,7 @@ public class ProcessingOptimizationBenchmark {
         for (int k = 0; k < 2; ++k) {
             List<CuratedTracks.Track> tracks = k == 0 ? train : test;
             ProcessingOptimizer o = k == 0 ? opt : new ProcessingOptimizer(pp, oc, test);
-            bacmman.plugins.plugins.trackers.DistanceTracker tracker = (bacmman.plugins.plugins.trackers.DistanceTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
+            bacmman.plugins.plugins.trackers.GenericTracker tracker = (bacmman.plugins.plugins.trackers.GenericTracker) ((bacmman.plugins.ProcessingPipelineWithTracking<?, ?>) pp.instantiatePlugin()).getTracker();
             lastTracker[0] = tracker;
             for (CuratedTracks.Track t : tracks) {
                 synchronized (t) {
@@ -1061,7 +1067,7 @@ public class ProcessingOptimizationBenchmark {
             bacmman.processing.optimization.LogisticModel mm = bacmman.processing.optimization.LogisticModel.fit(new String[]{"distance", "distance^2", "gap", "source log-odds", "target log-odds", "min log-odds", "|W delta|", "|W delta|^2"}, Xm[0], y[0], l2);
             for (int k = 0; k < 2; ++k) log(name, String.format("link probability model with learned metric (D=%d), %s candidate links: log-likelihood %.4f AUC %.4f", D, k == 0 ? "training" : "test", mm.meanLogLikelihood(Xm[k], y[k]), mm.auc(Xm[k], y[k])));
             if (Boolean.getBoolean("ilp.linkMetricUse")) { // the tracker uses the learned spot vector: projection set, NORM vector difference, link model = this model
-                ((TextParameter) findByName(pp, "Vector Projection")).setValue(bacmman.plugins.plugins.trackers.DistanceTracker.vectorProjectionToJSON(ms[0], ms[1], W));
+                ((TextParameter) findByName(pp, "Vector Projection")).setValue(bacmman.plugins.plugins.trackers.GenericTracker.vectorProjectionToJSON(ms[0], ms[1], W));
                 findChoice(pp, "Vector Difference").setSelectedItem("NORM");
                 bacmman.processing.optimization.LogisticModelParameter.setModel((bacmman.processing.optimization.LogisticModelGroup) findByName(pp, "Link Logistic Model"), mm);
                 log(name, "link model with the learned metric set in the tracker");
