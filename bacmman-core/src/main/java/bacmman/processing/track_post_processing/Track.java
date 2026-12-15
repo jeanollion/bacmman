@@ -485,7 +485,7 @@ public class Track implements Comparable<Track> {
         List<SegmentedObject> res = new ArrayList<>(regions.size());
         factory.setRegion(template, regions.get(0));
         res.add(template);
-        int availableIdx = template.getParent().getChildren(template.getStructureIdx()).mapToInt(SegmentedObject::getIdx).max().getAsInt() + 1;
+        int availableIdx = factory.allocateIdx(template.getParent(), template.getStructureIdx());
         for (int i = 1; i<regions.size(); ++i) {
             SegmentedObject dup = factory.duplicate(template, template.getFrame(), template.getStructureIdx(), true, false, false, false);
             factory.setRegion(dup, regions.get(i));

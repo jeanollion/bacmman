@@ -612,6 +612,7 @@ public class ManualEdition {
             int minFrame = allTracks.stream().mapToInt(SegmentedObject::getFrame).min().getAsInt();
             int maxFrame = allTracks.stream().mapToInt(SegmentedObject::getFrame).max().getAsInt();
             List<SegmentedObject> pt = new ArrayList<>();
+            Map<SegmentedObject, Set<Integer>> reservedIdxByParent = new HashMap<>();
             Set<SegmentedObject> toDelete = new HashSet<>();
             SegmentedObjectFactory factory = getFactory(objectClassIdx, toDelete);
             Set<SegmentedObject> modifiedObjects = new HashSet<>();
@@ -620,11 +621,20 @@ public class ManualEdition {
                 SegmentedObject p = pth.getNextAtFrame(i, false);
                 if (p != null) {
                     pt.add(p);
-                    if (toUpdate!=null) p.getChildren(objectClassIdx).forEach(toUpdate::add);
-                    factory.setChildren(p, allTracks.stream().filter(o -> o.getParent().equals(p)).collect(Collectors.toList()));
+                    List<SegmentedObject> allChildren = p.getChildren(objectClassIdx).collect(Collectors.toList());
+                    if (toUpdate!=null) allChildren.forEach(toUpdate::add);
+                    List<SegmentedObject> subset = allTracks.stream().filter(o -> o.getParent().equals(p)).collect(Collectors.toList());
+                    // indices of the sibling objects that are *not* part of the selection: they are left out of the
+                    // subset but stay in the DAO with their current index, so the filter must not reuse those indices
+                    reservedIdxByParent.put(p, SegmentedObjectFactory.reservedIdxOfUnselectedChildren(allChildren, subset));
+                    factory.setChildren(p, subset);
                 }
             }
             filters.filter(objectClassIdx, pt, factory, editor);
+            // make sure the (subset) children's indices do not collide with the unselected siblings still held in the DAO,
+            // which would otherwise become direct children sharing an idx: relabel=true -> relabel them to consecutive
+            // indices (0..k-1) avoiding the reserved ones; relabel=false -> keep each child's index unless it collides
+            for (SegmentedObject p : pt) factory.relabelChildrenAvoidingReserved(p, reservedIdxByParent.get(p), relabel, modifiedObjects);
             toDelete.forEach(modifiedObjects::remove);
             toRemoveAll.addAll(toDelete);
             modifiedObjectAll.addAll(modifiedObjects);

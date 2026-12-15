@@ -174,14 +174,30 @@ public class Duplicate extends SegmentationAndTrackingProcessingPipeline<Duplica
     public static void setParents(Map<SegmentedObject, SegmentedObject> sourceMapDup, Map<SegmentedObject, SegmentedObject> sourceMapParent, int parentObjectClassIdx, int sourceObjectClassIdx, boolean append, SegmentedObjectFactory factory) {
         // set to parents : collect by parent and set to parent. set parent will also set parent && parent track head Id to each object
         if (sourceObjectClassIdx == parentObjectClassIdx) { // simply store each object into parent // previous condition included also: parentObjectClassIdx == parentTrack.get(0).getStructureIdx()
-            sourceMapDup.entrySet().forEach(e->factory.setChildren(e.getKey(), new ArrayList<SegmentedObject>(1){{add(e.getValue());}}));
+            sourceMapDup.entrySet().forEach(e -> {
+                SegmentedObject parent = e.getKey();
+                SegmentedObject dup = e.getValue();
+                if (append) {
+                    // the duplicate carries the source idx: reassign a free one among the parent's *existing* children
+                    // (which stay in the DAO) and add it to the parent instead of replacing the children list, which
+                    // would drop the existing children in memory while they remain stored -> idx collision.
+                    factory.setIdx(dup, factory.allocateIdx(parent, factory.getEditableObjectClassIdx()));
+                    factory.addToParent(parent, false, dup);
+                } else { // overwrite: the duplicate takes idx 0 and replaces the parent's children list
+                    factory.setIdx(dup, 0);
+                    factory.setChildren(parent, new ArrayList<>(Collections.singletonList(dup)));
+                }
+            });
         } else { // group by parent & store
             Map<SegmentedObject, List<SegmentedObject>> parentMapDup = sourceMapDup.entrySet().stream()
                     .collect(Collectors.groupingBy(e -> sourceMapParent.get(e.getKey()), Utils.collectToList(Map.Entry::getValue)));
             BiFunction<SegmentedObject, List<SegmentedObject>, List<SegmentedObject>> mapper = append ?
                 (p, newC) -> { // append mode
                     List<SegmentedObject> existing = p.getChildren(factory.getEditableObjectClassIdx()).sorted().collect(Collectors.toList());
-                    if (existing.isEmpty()) return newC;
+                    if (existing.isEmpty()) { // no sibling yet: assign canonical 0..k-1 rather than keeping the source idx
+                        for (int i = 0; i < newC.size(); ++i) factory.setIdx(newC.get(i), i);
+                        return newC;
+                    }
                     newC.forEach(o -> {
                         int i = getInsertionPoint(existing);
                         factory.setIdx(o, i==0 ? 0 : existing.get(i-1).getIdx()+1);
