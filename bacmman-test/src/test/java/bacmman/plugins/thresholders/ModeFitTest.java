@@ -5,6 +5,9 @@ import bacmman.image.HistogramFactory;
 import bacmman.image.HistogramBinning;
 import bacmman.image.HistogramFactory.BIN_SIZE_METHOD;
 import bacmman.plugins.plugins.thresholders.ModeFit;
+import bacmman.utils.JSONUtils;
+import org.json.simple.JSONArray;
+import org.json.simple.JSONValue;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -115,5 +118,30 @@ public class ModeFitTest {
             check(values(1000, 30, f, true), 1000, 30);
             check(values(150, 8, f, true), 150, 8);
         }
+    }
+
+    /** ModeFit initialized from saved parameters (as a plugin of a saved configuration: missing parameters are legacy-initialized) */
+    static ModeFit loadModeFit(String paramsJson) {
+        ModeFit mf = new ModeFit();
+        JSONUtils.fromJSONArrayMap(Arrays.asList(mf.getParameters()), (JSONArray) JSONValue.parse(paramsJson));
+        return mf;
+    }
+
+    /**
+     * Extents: Lower 3 / Upper 3 for new configurations; window [-2σ ; +σ] for configurations saved before the extent parameters existed; kept when saved explicitly. Fits without extent parameters: [-3σ ; +1.5σ]
+     */
+    @Test
+    public void extentInitialization() {
+        assertEquals("default fit: lower extent", 3, ModeFit.DEFAULT_LOWER_EXTENT, 1e-9);
+        assertEquals("default fit: upper extent", 1.5, ModeFit.DEFAULT_UPPER_EXTENT, 1e-9);
+        ModeFit mf = new ModeFit();
+        assertEquals("new ModeFit: lower", 3, mf.getLowerExtent(), 1e-9);
+        assertEquals("new ModeFit: upper", 3, mf.getUpperExtent(), 1e-9);
+        ModeFit legacy = loadModeFit("[{\"Sigma factor\": 3}]");
+        assertEquals("ModeFit loaded without extents: lower", 2, legacy.getLowerExtent(), 1e-9);
+        assertEquals("ModeFit loaded without extents: upper", 1, legacy.getUpperExtent(), 1e-9);
+        ModeFit explicit = loadModeFit("[{\"Sigma factor\": 3}, {\"Lower extent\": 2.5}, {\"Upper extent\": 2.5}]");
+        assertEquals("ModeFit loaded with explicit extents: lower", 2.5, explicit.getLowerExtent(), 1e-9);
+        assertEquals("ModeFit loaded with explicit extents: upper", 2.5, explicit.getUpperExtent(), 1e-9);
     }
 }

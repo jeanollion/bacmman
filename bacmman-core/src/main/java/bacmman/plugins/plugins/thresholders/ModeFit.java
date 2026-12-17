@@ -44,13 +44,17 @@ import java.util.stream.DoubleStream;
  */
 public class ModeFit implements ThresholderHisto, SimpleThresholder, MultiThreaded, Hint {
     public static boolean debug = false;
-    /** default window of the fit: [µ - DEFAULT_LOWER_EXTENT σ ; µ + DEFAULT_UPPER_EXTENT σ] */
+    /** default window of the fits without extent parameters (e.g. whole images or histograms, where the foreground can be dense): [µ - DEFAULT_LOWER_EXTENT σ ; µ + DEFAULT_UPPER_EXTENT σ] */
     public static final double DEFAULT_LOWER_EXTENT = 3, DEFAULT_UPPER_EXTENT = 1.5;
+    /** default upper extent of the Upper extent parameters, and of the fits within a cell (few values, sparse foreground: a wider upper window is more precise and stable when the cell intensity profile broadens the background peak) */
+    public static final double DEFAULT_UPPER_EXTENT_PARAMETER = 3;
+    /** window of configurations saved before the extent parameters existed: [µ - 2σ ; µ + σ] */
+    public static final double LEGACY_LOWER_EXTENT = 2, LEGACY_UPPER_EXTENT = 1;
     public static final String LOWER_EXTENT_HINT = "The gaussian is fitted on the values within [µ - <em>Lower extent</em> x σ ; µ + <em>Upper extent</em> x σ]. A wide window gives a precise estimation (especially with few values, e.g. cells), but values of other populations within the window bias the estimation. The lower side of the background peak is usually not contaminated: a wide lower extent is recommended";
     public static final String UPPER_EXTENT_HINT = "The gaussian is fitted on the values within [µ - <em>Lower extent</em> x σ ; µ + <em>Upper extent</em> x σ]. The foreground (e.g. spots, objects) contaminates the upper side of the background peak: decrease the upper extent when the foreground is dense and dim (overlapping the background peak), increase it for a more precise estimation when the foreground is sparse or bright";
     BoundedNumberParameter sigmaFactor = new BoundedNumberParameter("Sigma factor", 2, 5, 0, null).setEmphasized(true).setHint("Threshold = µ + <em>Sigma factor</em> x σ, where µ and σ are the mean and standard deviation of the main peak of the histogram");
-    BoundedNumberParameter lowerExtent = new BoundedNumberParameter("Lower extent", 2, DEFAULT_LOWER_EXTENT, 0.5, 10).setHint(LOWER_EXTENT_HINT);
-    BoundedNumberParameter upperExtent = new BoundedNumberParameter("Upper extent", 2, DEFAULT_UPPER_EXTENT, 0.5, 10).setHint(UPPER_EXTENT_HINT);
+    BoundedNumberParameter lowerExtent = new BoundedNumberParameter("Lower extent", 2, DEFAULT_LOWER_EXTENT, 0.5, 10).setLegacyInitializationValue(LEGACY_LOWER_EXTENT).setHint(LOWER_EXTENT_HINT);
+    BoundedNumberParameter upperExtent = new BoundedNumberParameter("Upper extent", 2, DEFAULT_UPPER_EXTENT_PARAMETER, 0.5, 10).setLegacyInitializationValue(LEGACY_UPPER_EXTENT).setHint(UPPER_EXTENT_HINT);
     HistogramBinningParameter binning = new HistogramBinningParameter(BIN_SIZE_METHOD.MAIN_PEAK, HistogramBinning.FUNCTION.LINEAR, false);
     public static int MAX_ITERATIONS = 50;
     /** non-integer sets with at most this number of values are fitted on the values (no histogram). Both fits have the same precision; the fit on the values is faster below ~1e4 values (sorting), the histogram is faster above */
