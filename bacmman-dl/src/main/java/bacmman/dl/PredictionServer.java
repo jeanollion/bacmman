@@ -143,11 +143,26 @@ public abstract class PredictionServer implements AutoCloseable {
         if ("error".equals(m.header.get("status"))) {
             Object tb = m.header.get("traceback");
             if (tb != null) logger.error("{} error traceback: {}", serverName, tb);
-            String message = String.valueOf(m.header.get("message"));
-            if (message.contains("ResourceExhausted") || message.toLowerCase().contains("out of memory")) message = "out of GPU memory: reduce the Batch Size or select Half Precision (" + message.split("\n")[0] + ")";
-            throw new RuntimeException(serverName + " error while " + context + ": " + message);
+            throw new RuntimeException(serverName + " error while " + context + ": " + explainError(String.valueOf(m.header.get("message"))));
         }
         return m;
+    }
+
+    /** CUDA errors raised when TensorFlow has no compiled code for the GPU (e.g. a GPU more recent than the TensorFlow version) */
+    static final String[] UNSUPPORTED_GPU_ERRORS = {"CUDA_ERROR_INVALID_HANDLE", "CUDA_ERROR_NO_BINARY_FOR_GPU", "CUDA_ERROR_INVALID_PTX", "CUDA_ERROR_UNSUPPORTED_PTX_VERSION", "no kernel image is available"};
+
+    /**
+     * @param message error message of the server
+     * @return the message, preceded by an explanation for the user when the cause is known (out of GPU memory, GPU not supported by the TensorFlow version)
+     */
+    public static String explainError(String message) {
+        if (message == null) return null;
+        String firstLine = message.split("\n")[0];
+        if (message.contains("ResourceExhausted") || message.toLowerCase().contains("out of memory")) return "out of GPU memory: reduce the Batch Size or select Half Precision (" + firstLine + ")";
+        for (String e : UNSUPPORTED_GPU_ERRORS) {
+            if (message.contains(e)) return "the GPU is probably not supported by this TensorFlow version (" + e + "): recent GPUs need a recent TensorFlow version. Choose a more recent TensorFlow version in the engine parameters, or leave the Visible GPU List blank to run on the CPU. Details: " + message;
+        }
+        return message;
     }
 
     /**
