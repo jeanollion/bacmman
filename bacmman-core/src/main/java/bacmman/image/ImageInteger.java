@@ -20,6 +20,7 @@ package bacmman.image;
 
 import bacmman.utils.StreamConcatenation;
 import java.util.TreeMap;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 
 public abstract class ImageInteger<I extends ImageInteger<I>> extends Image<I> implements ImageMask<I> {
@@ -61,11 +62,23 @@ public abstract class ImageInteger<I extends ImageInteger<I>> extends Image<I> i
     public abstract void setPixel(int xy, int z, int value);
     public abstract void setPixelWithOffset(int xy, int z, int value);
     public IntStream streamInt(ImageMask mask, boolean useOffset) {
-        int minZ = useOffset? Math.max(zMin, mask.zMin()) : 0;
-        int maxZ = useOffset ? Math.min(zMin+sizeZ, mask.zMin()+mask.sizeZ()) :  Math.min(sizeZ, mask.sizeZ());
+        if (mask==null) return streamInt();
+        int minZ = useOffset? Math.max(zMin, mask.zMin()) : mask.zMin();
+        int maxZ = useOffset ? Math.min(zMin+sizeZ, mask.zMin()+mask.sizeZ()) : Math.min(sizeZ, mask.sizeZ()+mask.zMin());
+        if (mask instanceof ImageMask2D) {
+            minZ = useOffset ? zMin : 0;
+            maxZ = useOffset ? zMin+sizeZ : sizeZ; // exclusive bound
+        }
         if (minZ>=maxZ) return IntStream.empty();
-        if (minZ==maxZ-1) return streamIntPlane(minZ, mask, useOffset);
-        return StreamConcatenation.concat((IntStream[])IntStream.range(minZ, maxZ).mapToObj(z->streamIntPlane(z, mask, useOffset)).filter(s->s!=IntStream.empty()).toArray(s->new IntStream[s]));
+        final int off = useOffset?zMin:0; // streamIntPlane expects image-local plane indices
+        if (minZ==maxZ-1) return streamIntPlane(minZ-off, mask, useOffset);
+        Function<Integer, ImageMask> getMask;
+        if (useOffset || mask instanceof ImageMask2D || (minZ==0 && maxZ == sizeZ && sizeZ == mask.sizeZ())) getMask = z -> mask;
+        else {
+            int minZF = minZ;
+            getMask = z -> new ImageMask2D(mask, z - minZF);
+        }
+        return StreamConcatenation.concat((IntStream[])IntStream.range(minZ-off, maxZ-off).mapToObj(z->streamIntPlane(z, getMask.apply(z), useOffset)).filter(s->s!=IntStream.empty()).toArray(s->new IntStream[s]));
     }
     public IntStream streamInt() {
         if (sizeZ==1) return streamIntPlane(0);

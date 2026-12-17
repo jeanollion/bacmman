@@ -101,7 +101,7 @@ public class SimpleDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I
             if (!modified) modified = true;
         } else throw new RuntimeException("Image not writable");
         if (!this.sameDimensions(image)) return false;
-        if (!getImageType().typeEquals(image)) return false;
+        if (!Image.sameEncoding(this, image)) return false; // the stored type decodes the raw values written to disk: the class and the encoding parameters (scale/offset) must be identical
         this.image = image;
         return true;
     }

@@ -86,7 +86,7 @@ public class ImageDouble extends ImageFloatingPoint<ImageDouble> implements Prim
             }
         }
         else { // masks is relative to image
-            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {
@@ -113,8 +113,8 @@ public class ImageDouble extends ImageFloatingPoint<ImageDouble> implements Prim
     
     @Override
     public double getPixelLinInterX(int x, int y, int z, float dx) {
-        if (dx==0) return (float) (pixels[z][x + y * sizeX]);
-        return (float) ((pixels[z][x + y * sizeX]) * (1-dx) + dx * (pixels[z][x + 1 + y * sizeX]));
+        if (dx==0) return pixels[z][x + y * sizeX];
+        return (pixels[z][x + y * sizeX]) * (1-dx) + dx * (pixels[z][x + 1 + y * sizeX]);
     }
 
     @Override
@@ -124,17 +124,17 @@ public class ImageDouble extends ImageFloatingPoint<ImageDouble> implements Prim
     
     @Override
     public void setPixel(int x, int y, int z, double value) {
-        pixels[z][x+y*sizeX]=(float)value;
+        pixels[z][x+y*sizeX]=value;
     }
 
     @Override
     public void addPixel(int x, int y, int z, double value) {
-        pixels[z][x+y*sizeX]+=(float)value;
+        pixels[z][x+y*sizeX]+=value;
     }
 
     @Override
     public void setPixel(int xy, int z, double value) {
-        pixels[z][xy]=(float)value;
+        pixels[z][xy]=value;
     }
     
     public void setPixel(int x, int y, int z, float value) {
@@ -147,11 +147,11 @@ public class ImageDouble extends ImageFloatingPoint<ImageDouble> implements Prim
     
     @Override
     public void setPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] = (float)value;
+        pixels[z-zMin][x-offsetXY + y * sizeX] = value;
     }
     @Override
     public void addPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] += (float)value;
+        pixels[z-zMin][x-offsetXY + y * sizeX] += value;
     }
     public void addPixelWithOffset(int x, int y, int z, float value) {
         pixels[z-zMin][x-offsetXY + y * sizeX] += value;
@@ -186,7 +186,7 @@ public class ImageDouble extends ImageFloatingPoint<ImageDouble> implements Prim
     @Override
     public void invert() {
         double[] minAndMax = this.getMinAndMax(null);
-        float off = (float)minAndMax[1];
+        double off = minAndMax[1];
         for (int z = 0; z < sizeZ; z++) {
             for (int xy = 0; xy<sizeXY; ++xy) {
                 pixels[z][xy] = off - pixels[z][xy];

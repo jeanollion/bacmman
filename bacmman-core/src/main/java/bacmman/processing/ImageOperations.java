@@ -313,23 +313,22 @@ public class ImageOperations {
             else output = (T)Image.createEmptyImage(name, source1, source1);
         }
         else if (!output.sameDimensions(source1)) output = (T)Image.createEmptyImage(name, output, source1);
-        float round = output instanceof ImageInteger?0.5f:0;
         if (coeff==1) {
             for (int z = 0; z<output.sizeZ(); ++z) {
                 for (int xy=0; xy<output.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, source1.getPixel(xy, z)+source2.getPixel(xy, z)+round);
+                    output.setPixel(xy, z, source1.getPixel(xy, z)+source2.getPixel(xy, z)); // setPixel rounds and saturates for integer images
                 }
             }
         } else if (coeff==-1) {
             for (int z = 0; z<output.sizeZ(); ++z) {
                 for (int xy=0; xy<output.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, source1.getPixel(xy, z)-source2.getPixel(xy, z)+round);
+                    output.setPixel(xy, z, source1.getPixel(xy, z)-source2.getPixel(xy, z)); // setPixel rounds and saturates for integer images
                 }
             }
         } else {
             for (int z = 0; z<output.sizeZ(); ++z) {
                 for (int xy=0; xy<output.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, source1.getPixel(xy, z)+source2.getPixel(xy, z)*coeff+round);
+                    output.setPixel(xy, z, source1.getPixel(xy, z)+source2.getPixel(xy, z)*coeff); // setPixel rounds and saturates for integer images
                 }
             }
         }
@@ -349,7 +348,6 @@ public class ImageOperations {
             if (multiplicativeCoefficient<0 || (int)multiplicativeCoefficient != multiplicativeCoefficient || additiveCoefficient<0) output = new ImageFloat(name, source1);
             else output = Image.createEmptyImage(name, source1, source1);
         } else if (!output.sameDimensions(source1)) output = Image.createEmptyImage(name, output, source1);
-        additiveCoefficient += output instanceof ImageInteger?0.5:0;
         if (additiveCoefficient!=0 && multiplicativeCoefficient!=1) {
             for (int z = 0; z<output.sizeZ(); ++z) {
                 for (int xy=0; xy<output.sizeXY(); ++xy) {
@@ -385,7 +383,7 @@ public class ImageOperations {
             if (multiplicativeCoefficient<0 || (int)multiplicativeCoefficient != multiplicativeCoefficient || additiveCoefficient<0) output = new ImageFloat(name, source1);
             else output = Image.createEmptyImage(name, source1, source1);
         } else if (!output.sameDimensions(source1)) output = Image.createEmptyImage(name, output, source1);
-        double end = output instanceof ImageInteger?0.5:0;
+        double end = 0; // integer images round in setPixel: no +0.5 (would round twice)
         if (additiveCoefficient!=0 && multiplicativeCoefficient!=1) {
             for (int z = 0; z<output.sizeZ(); ++z) {
                 for (int xy=0; xy<output.sizeXY(); ++xy) {
@@ -415,7 +413,7 @@ public class ImageOperations {
             if (multiplicativeCoefficient<0 || (int)multiplicativeCoefficient != multiplicativeCoefficient || additiveCoefficient<0) output = new ImageFloat(name, source1);
             else output = Image.createEmptyImage(name, source1, source1);
         } else if (!output.sameDimensions(source1)) output = Image.createEmptyImage(name, output, source1);
-        final double end = output instanceof ImageInteger?0.5:0;
+        final double end = 0; // integer images round in setPixel: no +0.5 (would round twice)
         final Image out = output;
         BoundingBox.loop(source1.getBoundingBox(), (x, y, z) -> {
             out.setPixelWithOffset(x, y, z, (source1.getPixelWithOffset(x, y, z)+additiveCoefficient)*multiplicativeCoefficient+end);

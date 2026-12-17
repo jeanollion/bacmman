@@ -12,6 +12,15 @@
     <artifactId>bacmman-test</artifactId>
 
 
+    <!-- Optional modules (see profiles below): each one is a test dependency only when its folder is checked out,
+         like bacmman-blissed in the root pom. Tests that need an optional module are excluded from compilation
+         when it is absent: they must match the module's exclusion pattern. -->
+    <properties>
+        <test.exclude.dl>bacmman/py_dataset/**</test.exclude.dl>
+        <test.exclude.distnet2d>bacmman/plugins/plugins/trackers/DiSTNet2D*.java</test.exclude.distnet2d>
+        <test.exclude.mother-machine>bacmman/processing/bacteria_spine/**</test.exclude.mother-machine>
+    </properties>
+
     <dependencies>
         <dependency>
             <groupId>com.github.jeanollion.bacmman</groupId>
@@ -32,18 +41,6 @@
             <scope>test</scope>
         </dependency>
         <dependency>
-            <groupId>com.github.jeanollion.bacmman</groupId>
-            <artifactId>bacmman-modules-mother-machine</artifactId>
-            <version>${bacmman.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>com.github.jeanollion.bacmman</groupId>
-            <artifactId>bacmman-distnet2d</artifactId>
-            <version>${bacmman.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
             <groupId>junit</groupId>
             <artifactId>junit</artifactId>
             <version>4.13.1</version>
@@ -52,6 +49,17 @@
     </dependencies>
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <testExcludes>
+                        <testExclude>${test.exclude.dl}</testExclude>
+                        <testExclude>${test.exclude.distnet2d}</testExclude>
+                        <testExclude>${test.exclude.mother-machine}</testExclude>
+                    </testExcludes>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
@@ -67,4 +75,63 @@
 
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>test-dl</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/../bacmman-dl/pom.xml</exists>
+                </file>
+            </activation>
+            <properties>
+                <test.exclude.dl>none</test.exclude.dl>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>com.github.jeanollion.bacmman</groupId>
+                    <artifactId>bacmman-dl</artifactId>
+                    <version>${bacmman.version}</version>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>test-distnet2d</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/../bacmman-distnet2d/pom.xml</exists>
+                </file>
+            </activation>
+            <properties>
+                <test.exclude.distnet2d>none</test.exclude.distnet2d>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>com.github.jeanollion.bacmman</groupId>
+                    <artifactId>bacmman-distnet2d</artifactId>
+                    <version>${bacmman.version}</version>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+        <profile>
+            <id>test-mother-machine</id>
+            <activation>
+                <file>
+                    <exists>${basedir}/../bacmman-modules-mother-machine/pom.xml</exists>
+                </file>
+            </activation>
+            <properties>
+                <test.exclude.mother-machine>none</test.exclude.mother-machine>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>com.github.jeanollion.bacmman</groupId>
+                    <artifactId>bacmman-modules-mother-machine</artifactId>
+                    <version>${bacmman.version}</version>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 </project>

@@ -130,7 +130,16 @@ public class ImageView<I extends Image<I>> extends Image<ImageView<I>> {
 
     @Override
     public void invert() {
-        source.invert();
+        // invert only the voxels of this view, using min/max computed over the view
+        double[] minAndMax = getMinAndMax(null);
+        double off = minAndMax[1];
+        for (int z = 0; z < sizeZ; ++z) {
+            for (int y = 0; y < sizeY; ++y) {
+                for (int x = 0; x < sizeX; ++x) {
+                    setPixel(x, y, z, off - getPixel(x, y, z));
+                }
+            }
+        }
     }
 
     @Override

@@ -158,7 +158,10 @@ public class IJImageWrapper {
         return idx -> convertIndex(idx, FCZCount);
     }
 
-    public static ImagePlus getImagePlus(Image[][] imageTC, double frameInterval) {
+    public static ImagePlus getImagePlus(Image[][] imageTCInput, double frameInterval) {
+        // castToIJ1DisplayType replaces the entries of the array it is given: work on a copy so the caller's array keeps its own images
+        Image[][] imageTC = new Image[imageTCInput.length][];
+        for (int t = 0; t < imageTC.length; ++t) imageTC[t] = imageTCInput[t].clone();
         TypeConverter.castToIJ1DisplayType(imageTC);
         int sizeT = imageTC.length;
         int sizeC = imageTC[0].length;

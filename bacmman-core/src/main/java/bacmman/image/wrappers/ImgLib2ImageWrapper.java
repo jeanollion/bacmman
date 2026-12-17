@@ -149,7 +149,17 @@ public class ImgLib2ImageWrapper {
         return img;
     }
     
+    /**
+     * Wraps {@param image} as an ImgLib2 {@link Img}.
+     * <br>For {@link PrimitiveType#floatingPoint()} images whose primitive array is not float/double
+     * (ImageFloat16, ImageFloat16Scale, ImageFloat8Scale, ImageFloatU8Scale: the pixel array holds
+     * encoded values, not the pixel values), the image is first converted to a float copy:
+     * <b>writes into the returned Img do not propagate back to {@param image}</b>.
+     */
     public static <T extends RealType<T>> Img<T> toImg(Image image) {
+        if (image.floatingPoint() && !(image.getImageType() instanceof PrimitiveType.FloatType) && !(image.getImageType() instanceof PrimitiveType.DoubleType)) {
+            return toImg(TypeConverter.toFloat(image, null)); // decode the pixel values into a float copy
+        }
         if (image.dimensions().length<=2) {
             if (image.getImageType() instanceof PrimitiveType.ByteType) {
                 ArrayImg<UnsignedByteType, ByteArray> res = new ArrayImg<>(new ByteArray((byte[])image.getPixelArray()[0]), ArrayUtil.toLong(image.dimensions()), new Fraction());

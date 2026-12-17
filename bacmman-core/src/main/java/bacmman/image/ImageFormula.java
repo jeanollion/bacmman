@@ -10,6 +10,10 @@ import java.util.stream.IntStream;
 public class ImageFormula extends Image {
     final Image[] images;
     final ToDoubleFunction<double[]> formula;
+    // per-thread buffer to avoid allocating a double[] and a Stream at each getPixel call (thread-safe: one buffer per thread)
+    final ThreadLocal<double[]> pixelBuffer = new ThreadLocal<double[]>() {
+        @Override protected double[] initialValue() {return new double[images.length];}
+    };
     public ImageFormula(ToDoubleFunction<double[]> formula, Image... images) {
         super("image formula", images[0]);
         this.formula=formula;
@@ -28,22 +32,30 @@ public class ImageFormula extends Image {
 
     @Override
     public double getPixel(int x, int y, int z) {
-        return formula.applyAsDouble(Arrays.stream(images).mapToDouble(i -> i.getPixel(x, y, z)).toArray());
+        double[] values = pixelBuffer.get();
+        for (int i = 0; i<images.length; ++i) values[i] = images[i].getPixel(x, y, z);
+        return formula.applyAsDouble(values);
     }
 
     @Override
     public double getPixelWithOffset(int x, int y, int z) {
-        return formula.applyAsDouble(Arrays.stream(images).mapToDouble(i -> i.getPixelWithOffset(x, y, z)).toArray());
+        double[] values = pixelBuffer.get();
+        for (int i = 0; i<images.length; ++i) values[i] = images[i].getPixelWithOffset(x, y, z);
+        return formula.applyAsDouble(values);
     }
 
     @Override
     public double getPixelLinInterX(int x, int y, int z, float dx) {
-        return formula.applyAsDouble(Arrays.stream(images).mapToDouble(i -> i.getPixelLinInterX(x, y, z, dx)).toArray());
+        double[] values = pixelBuffer.get();
+        for (int i = 0; i<images.length; ++i) values[i] = images[i].getPixelLinInterX(x, y, z, dx);
+        return formula.applyAsDouble(values);
     }
 
     @Override
     public double getPixel(int xy, int z) {
-        return formula.applyAsDouble(Arrays.stream(images).mapToDouble(i -> i.getPixel(xy, z)).toArray());
+        double[] values = pixelBuffer.get();
+        for (int i = 0; i<images.length; ++i) values[i] = images[i].getPixel(xy, z);
+        return formula.applyAsDouble(values);
     }
 
     @Override
@@ -123,7 +135,7 @@ public class ImageFormula extends Image {
             }
         }
         else { // masks is relative to image
-            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {

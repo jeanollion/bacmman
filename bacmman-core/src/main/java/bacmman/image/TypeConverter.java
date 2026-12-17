@@ -72,8 +72,21 @@ public class TypeConverter {
     }
 
     public static ImageFloat16Scale toFloat16(Image image, ImageFloat16Scale output) {
-        if (output==null || !output.sameDimensions(image)) output = new ImageFloat16Scale(image.getName(), image, output==null ? ImageFloat16Scale.getOptimalScale(image.getMinAndMax(null)) : output.getScale());
-        if (image instanceof ImageFloat16Scale) Image.pasteImage(image, output, null);
+        if (image instanceof ImageFloat16Scale) {
+            ImageFloat16Scale source = (ImageFloat16Scale) image;
+            if (output == null) return source.duplicate(source.getName()); // same class: duplicate-like copy keeping scale and offset (no requantization)
+            if (output.sameDimensions(image) && source.getScale() == output.getScale() && source.getValueOffset() == output.getValueOffset()) {
+                Image.pasteImage(image, output, null); // same class and same scale and offset: raw values can be copied as is
+                return output;
+            }
+        }
+        if (output==null) {
+            double[] minMax = image.getMinAndMax(null);
+            double[] scaleAndOffset = ImageFloat16Scale.getOptimalScaleAndOffset(minMax[0], minMax[1]);
+            output = new ImageFloat16Scale(image.getName(), image, scaleAndOffset[0], scaleAndOffset[1]);
+        } else if (!output.sameDimensions(image)) {
+            output = new ImageFloat16Scale(image.getName(), image, output.getScale(), output.getValueOffset());
+        }
         for (int z = 0; z<image.sizeZ(); ++z) {
             for (int xy = 0; xy<image.sizeXY(); ++xy) {
                 output.setPixel(xy, z, image.getPixel(xy, z));
@@ -83,7 +96,10 @@ public class TypeConverter {
     }
     public static ImageFloat16 toHalfFloat(Image image, ImageFloat16 output) {
         if (output==null || !output.sameDimensions(image)) output = new ImageFloat16(image.getName(), image);
-        if (image instanceof ImageFloat16) Image.pasteImage(image, output, null);
+        if (image instanceof ImageFloat16) {
+            Image.pasteImage(image, output, null); // same class: raw values can be copied as is
+            return output;
+        }
         for (int z = 0; z<image.sizeZ(); ++z) {
             for (int xy = 0; xy<image.sizeXY(); ++xy) {
                 output.setPixel(xy, z, image.getPixel(xy, z));
@@ -92,8 +108,15 @@ public class TypeConverter {
         return output;
     }
     public static ImageFloat8Scale toFloat8(Image image, ImageFloat8Scale output) {
+        if (image instanceof ImageFloat8Scale) {
+            ImageFloat8Scale source = (ImageFloat8Scale) image;
+            if (output == null) return source.duplicate(source.getName()); // same class: duplicate-like copy keeping scale (no requantization)
+            if (output.sameDimensions(image) && source.getScale() == output.getScale()) {
+                Image.pasteImage(image, output, null); // same class and scale: raw values can be copied as is
+                return output;
+            }
+        }
         if (output==null || !output.sameDimensions(image)) output = new ImageFloat8Scale(image.getName(), image, output==null ? ImageFloat8Scale.getOptimalScale(image.getMinAndMax(null)) : output.getScale());
-        if (image instanceof ImageFloat8Scale) Image.pasteImage(image, output, null);
         for (int z = 0; z<image.sizeZ(); ++z) {
             for (int xy = 0; xy<image.sizeXY(); ++xy) {
                 output.setPixel(xy, z, image.getPixel(xy, z));
@@ -102,8 +125,15 @@ public class TypeConverter {
         return output;
     }
     public static ImageFloatU8Scale toFloatU8(Image image, ImageFloatU8Scale output) {
+        if (image instanceof ImageFloatU8Scale) {
+            ImageFloatU8Scale source = (ImageFloatU8Scale) image;
+            if (output == null) return source.duplicate(source.getName()); // same class: duplicate-like copy keeping scale (no requantization)
+            if (output.sameDimensions(image) && source.getScale() == output.getScale()) {
+                Image.pasteImage(image, output, null); // same class and scale: raw values can be copied as is
+                return output;
+            }
+        }
         if (output==null || !output.sameDimensions(image)) output = new ImageFloatU8Scale(image.getName(), image, output==null ? ImageFloatU8Scale.getOptimalScale(image.getMinAndMax(null)) : output.getScale());
-        if (image instanceof ImageFloatU8Scale) Image.pasteImage(image, output, null);
         for (int z = 0; z<image.sizeZ(); ++z) {
             for (int xy = 0; xy<image.sizeXY(); ++xy) {
                 output.setPixel(xy, z, image.getPixel(xy, z));
@@ -151,7 +181,7 @@ public class TypeConverter {
         else {
             for (int z = 0; z<image.sizeZ(); ++z) {
                 for (int xy = 0; xy<image.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, image.getPixel(xy, z)+0.5);
+                    output.setPixel(xy, z, image.getPixel(xy, z)); // setPixel rounds and saturates
                 }
             }
         }
@@ -169,7 +199,7 @@ public class TypeConverter {
         else {
             for (int z = 0; z<image.sizeZ(); ++z) {
                 for (int xy = 0; xy<image.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, image.getPixel(xy, z)+0.5);
+                    output.setPixel(xy, z, image.getPixel(xy, z)); // setPixel rounds and saturates
                 }
             }
         }
@@ -207,7 +237,7 @@ public class TypeConverter {
         else {
             for (int z = 0; z<image.sizeZ(); ++z) {
                 for (int xy = 0; xy<image.sizeXY(); ++xy) {
-                    output.setPixel(xy, z, image.getPixel(xy, z)+0.5);
+                    output.setPixel(xy, z, image.getPixel(xy, z)); // setPixel rounds and saturates
                 }
             }
         }
@@ -280,7 +310,7 @@ public class TypeConverter {
         byte  v = (byte)value;
         byte[][] newPixels = output.getPixelArray();
         if (image instanceof BlankMask) {
-            Arrays.fill(newPixels[0], (byte)value);
+            for (int z = 0; z<newPixels.length; ++z) Arrays.fill(newPixels[z], v);
         } else {
             for (int z = zMin; z<=zMaxIncl; ++z) {
                 if (BoundingBox.containsZ(image, z)) {
@@ -298,6 +328,37 @@ public class TypeConverter {
         else return cast(source, output);
     }
 
+    /**
+     * @param type type of the images to be assembled (pasted) into one image, e.g. the frames of a kymograph
+     * @return the type of the assembled image: types whose encoding has per-image parameters (ImageFloat16Scale,
+     * ImageFloat8Scale, ImageFloatU8Scale: each image has its own scale / offset) are replaced by ImageFloat, so that
+     * images with different encodings can be pasted without loss or clipping; other types are kept. Calibration is kept.
+     */
+    /**
+     * @param values image holding the values (e.g. a float image computed from an image of type {@param type})
+     * @param type target type: its class is used, its encoding parameters are not
+     * @return {@param values} converted to the class of {@param type}; for types with per-image encoding parameters
+     * (scale / offset) the parameters are computed from the values (no clipping), as the TypeConverter transformation does
+     */
+    public static Image convertToClassOf(Image values, Image type) {
+        Image t = type.getImageType();
+        if (t.getClass() == values.getClass()) return values;
+        if (t instanceof ImageFloat16Scale) return toFloat16(values, null);
+        if (t instanceof ImageFloat16) return toHalfFloat(values, null);
+        if (t instanceof ImageFloat8Scale) return toFloat8(values, null);
+        if (t instanceof ImageFloatU8Scale) return toFloatU8(values, null);
+        if (t instanceof ImageFloat) return toFloat(values, null);
+        if (t instanceof ImageDouble) return toDouble(values, null);
+        if (t instanceof ImageShort) return toShort(values, null);
+        if (t instanceof ImageByte) return toByte(values, null);
+        if (t instanceof ImageInt) return toInt(values, null);
+        throw new IllegalArgumentException("Unsupported Image Type: " + t.getClass().getSimpleName());
+    }
+    public static Image assemblyType(Image type) {
+        Image t = type.getImageType();
+        if (t instanceof ImageFloat16Scale || t instanceof ImageFloat8Scale || t instanceof ImageFloatU8Scale) return new ImageFloat("", t);
+        return t;
+    }
     public static <T extends Image<T>> T cast(Image source, T output) {
         if (output instanceof ImageByte) {
             if (source instanceof ImageByte) return (T)source;
@@ -312,13 +373,13 @@ public class TypeConverter {
             if (source instanceof ImageFloat16) return (T)source;
             return (T)toHalfFloat(source, (ImageFloat16)output);
         } else if (output instanceof ImageFloat16Scale) {
-            if (source instanceof ImageFloat16Scale) return (T)source;
+            if (source instanceof ImageFloat16Scale && Image.sameEncoding(source, output)) return (T)source; // same class but other scale/offset: must be re-encoded
             return (T)toFloat16(source, (ImageFloat16Scale)output);
         } else if (output instanceof ImageFloat8Scale) {
-            if (source instanceof ImageFloat8Scale) return (T)source;
+            if (source instanceof ImageFloat8Scale && Image.sameEncoding(source, output)) return (T)source; // same class but other scale/offset: must be re-encoded
             return (T)toFloat8(source, (ImageFloat8Scale)output);
         } else if (output instanceof ImageFloatU8Scale) {
-            if (source instanceof ImageFloatU8Scale) return (T)source;
+            if (source instanceof ImageFloatU8Scale && Image.sameEncoding(source, output)) return (T)source; // same class but other scale/offset: must be re-encoded
             return (T)toFloatU8(source, (ImageFloatU8Scale)output);
         } else throw new IllegalArgumentException("Unsupported Image Type: {}"+ output.getClass().getSimpleName());
     }

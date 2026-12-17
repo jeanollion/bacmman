@@ -108,8 +108,9 @@ public class ChoiceParameterUI implements ArmableUI {
                         logger.info("Could not instantiate plugin {}", ((PluginParameter) choice_).getPluginType());
                     }
                 }
-                
-                
+            } else {
+                String hint = choice_.getChoiceHint(choices[i]);
+                if (hint != null) actionChoice[i].setToolTipText(formatHint(hint));
             }
         }
         if (subMenuTitle!=null) {

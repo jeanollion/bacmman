@@ -269,9 +269,11 @@ public class ImageTransformation {
     }
 
     private static void setPixel(Image image, int x, int y, int z, double value) {
-        if (image instanceof PrimitiveType.ByteType) value = Math.round(Math.max(0, Math.min(255, value)));
-        else if (image instanceof PrimitiveType.ShortType) value = Math.round(Math.max(0, Math.min(65535, value)));
-        else if (image instanceof PrimitiveType.IntType) value = Math.round(Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, value)));
+        if (!image.floatingPoint()) { // floating types (incl. lower-precision ones) saturate/clamp in their own setPixel
+            if (image instanceof PrimitiveType.ByteType) value = Math.round(Math.max(0, Math.min(255, value)));
+            else if (image instanceof PrimitiveType.ShortType) value = Math.round(Math.max(0, Math.min(65535, value)));
+            else if (image instanceof PrimitiveType.IntType) value = Math.round(Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, value)));
+        }
         image.setPixel(x, y, z, value);
     }
 

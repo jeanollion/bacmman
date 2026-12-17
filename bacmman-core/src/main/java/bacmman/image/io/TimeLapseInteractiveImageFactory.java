@@ -172,6 +172,7 @@ public class TimeLapseInteractiveImageFactory {
         public Image generateKymograph(String name, int objectClassIdx, boolean raw) {
             if (direction.equals(DIRECTION.T)) throw new UnsupportedOperationException("Do not generate hyperstack this way");
             Image type = raw ? parentTrack.get(0).getRawImage(objectClassIdx):parentTrack.get(0).getPreFilteredImage(objectClassIdx);
+            type = TypeConverter.assemblyType(type); // frames may have different encodings (e.g. per-frame scale/offset): such types are assembled as float
             Image res =  generateEmptyImage(name, type);
             updateKymograph(res, objectClassIdx, raw, 0);
             return res;

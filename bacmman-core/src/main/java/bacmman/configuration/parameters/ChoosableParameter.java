@@ -33,4 +33,9 @@ public interface ChoosableParameter<P extends Parameter<P>> extends Parameter<P>
     int getSelectedIndex();
     boolean isAllowNoSelection();
     String getNoSelectionString();
+    /**
+     * @param item one of the items of {@link #getChoiceList()}
+     * @return a hint (tool tip) describing this item, or null if none
+     */
+    default String getChoiceHint(String item) {return null;}
 }

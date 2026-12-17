@@ -55,6 +55,11 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
             dest.setPixel(x + oX, y + oY, z + oZ, source.getPixel(x, y, z));
         });
     }
+    /**
+     * Copies {@param source} into {@param dest} at {@param offset}. Raw primitive arrays are copied only when both images
+     * have the same encoding (see {@link #sameEncoding(Image, Image)}), otherwise values are decoded and re-encoded
+     * (dest saturates values outside its range).
+     */
     public static void pasteImage(Image source, Image dest, Offset offset) {
         if (source.byteCount()!= dest.byteCount() || source.floatingPoint() != dest.floatingPoint()) {
             throw new IllegalArgumentException("Paste Image: source and destination should be of the same type (source: " + source.getClass().getSimpleName() + " destination: " + dest.getClass().getSimpleName() + ")");
@@ -64,6 +69,15 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         }
         if (source.sizeX() + offset.xMin() > dest.sizeX() || source.sizeY() + offset.yMin() > dest.sizeY() || source.sizeZ() + offset.zMin() > dest.sizeZ()) {
             throw new IllegalArgumentException("Paste Image: source (" + source.getBoundingBox().resetOffset() + ") does not fit in destination (" + dest.getBoundingBox().resetOffset() + ") offset: " + offset);
+        }
+        if (!sameEncoding(source, dest)) { // raw values cannot be copied: decode and re-encode each value
+            final int oX = offset.xMin(), oY = offset.yMin(), oZ = offset.zMin();
+            for (int z = 0; z < source.sizeZ(); ++z) {
+                for (int y = 0; y < source.sizeY(); ++y) {
+                    for (int x = 0; x < source.sizeX(); ++x) dest.setPixel(x + oX, y + oY, z + oZ, source.getPixel(x, y, z));
+                }
+            }
+            return;
         }
         Object[] sourceP = source.getPixelArray();
         Object[] destP = dest.getPixelArray();
@@ -100,18 +114,26 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         }
         if (source instanceof TiledDiskBackedImage) { // avoid getting pixel array, instead iterate over tiles
             ((TiledDiskBackedImage)source).pasteView(dest, destinationOffset, sourceView);
+        } else if (!sameEncoding(source, dest)) { // raw values cannot be copied: decode and re-encode each value
+            final int dX = destinationOffset.xMin() - sourceView.xMin(), dY = destinationOffset.yMin() - sourceView.yMin(), dZ = destinationOffset.zMin() - sourceView.zMin();
+            for (int z = sourceView.zMin(); z <= sourceView.zMax(); ++z) {
+                for (int y = sourceView.yMin(); y <= sourceView.yMax(); ++y) {
+                    for (int x = sourceView.xMin(); x <= sourceView.xMax(); ++x) dest.setPixel(x + dX, y + dY, z + dZ, source.getPixel(x, y, z));
+                }
+            }
         } else {
             Object[] sourceP = source.getPixelArray();
             Object[] destP = dest.getPixelArray();
             final int offDestFinal = dest.sizeX() * destinationOffset.yMin() + destinationOffset.xMin();
-            destinationOffset.translate(new SimpleOffset(sourceView).reverseOffset()); //loop is made over source coords
+            final SimpleOffset offset = new SimpleOffset(destinationOffset); // work on a copy, do not mutate the caller's offset
+            offset.translate(new SimpleOffset(sourceView).reverseOffset()); //loop is made over source coords
             int offDest = offDestFinal;
             final int offSourceFinal = sourceView.xMin() + sourceView.yMin() * source.sizeX();
             int offSource = offSourceFinal;
             for (int z = sourceView.zMin(); z <= sourceView.zMax(); ++z) {
                 for (int y = sourceView.yMin(); y <= sourceView.yMax(); ++y) {
-                    //logger.debug("paste image: z source: {}, z dest: {}, y source: {} y dest: {} x source: {} x dest: {}", z, z+destinationOffset.zMin(), y, y+destinationOffset.yMin(), offSource-y*source.sizeX(), offDest-(y+destinationOffset.yMin())*dest.sizeX());
-                    System.arraycopy(sourceP[z], offSource, destP[z + destinationOffset.zMin()], offDest, sourceView.sizeX());
+                    //logger.debug("paste image: z source: {}, z dest: {}, y source: {} y dest: {} x source: {} x dest: {}", z, z+offset.zMin(), y, y+offset.yMin(), offSource-y*source.sizeX(), offDest-(y+offset.yMin())*dest.sizeX());
+                    System.arraycopy(sourceP[z], offSource, destP[z + offset.zMin()], offDest, sourceView.sizeX());
                     offDest += dest.sizeX();
                     offSource += source.sizeX();
                 }
@@ -152,6 +174,33 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
 
     public I getImageType() {
         return copyType(this);
+    }
+
+    /**
+     * @return true if both images store their values with the same encoding in primitive arrays of the same type, so that
+     * raw arrays can be copied from one to the other: same image class (wrappers such as disk-backed images are resolved
+     * through {@link #getImageType()}) and same encoding parameters (scale / offset of ImageFloat16Scale, ImageFloat8Scale,
+     * ImageFloatU8Scale). Byte count and floating point are not enough: e.g. ImageFloat16 and ImageFloat16Scale, or two
+     * ImageFloat16Scale with different scales, have the same primitive array type but different encodings.
+     */
+    /**
+     * @return true for floating point types whose primitive array holds encoded values rather than values (ImageFloat16, ImageFloat16Scale, ImageFloat8Scale, ImageFloatU8Scale)
+     */
+    static boolean isEncodedFloatingType(Image type) {
+        return type.floatingPoint() && !(type instanceof ImageFloat) && !(type instanceof ImageDouble);
+    }
+    public static boolean sameEncoding(Image a, Image b) {
+        if (a == null || b == null) return false;
+        Image ta = a.getImageType(), tb = b.getImageType();
+        return ta.getClass() == tb.getClass() && ta.encodingParametersEqual(tb);
+    }
+
+    /**
+     * @param other image of the same class as this image
+     * @return true if the parameters of the encoding of the values in the primitive array are equal (overridden by the types that have such parameters)
+     */
+    protected boolean encodingParametersEqual(Image other) {
+        return true;
     }
     
     public abstract I getZPlane(int z);
@@ -207,34 +256,55 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         int maxZ  = planes.stream().mapToInt(SimpleImageProperties::sizeZ).max().getAsInt();
         if (maxZ>1) planes = planes.stream().map(Image::splitZPlanes).flatMap(List::stream).collect(Collectors.toList());
         String title = "merged planes";
-        Image<T> plane0 = planes.get(0);
-        if (plane0.getImageType() instanceof ImageByte) {
+        T plane0 = planes.get(0);
+        if (planes.stream().anyMatch(p -> !sameEncoding(p, plane0))) { // raw arrays of planes with different encodings cannot be merged: merge the values
+            List<ImageFloat> values = planes.stream().map(p -> TypeConverter.toFloat(p, null, false)).collect(Collectors.toList());
+            Image merged = mergeZPlanes(values);
+            Class planeClass = plane0.getImageType().getClass();
+            boolean sameClass = planes.stream().allMatch(p -> p.getImageType().getClass() == planeClass);
+            return (T)(sameClass ? TypeConverter.convertToClassOf(merged, plane0): merged); // calibration and offset of the planes are carried by merged
+        }
+        T res;
+        Object firstPlaneArray = plane0.getPixelArray();
+        if (firstPlaneArray instanceof byte[][]) {
             byte[][] pixels = new byte[planes.size()][];
             for (int i = 0; i<pixels.length; ++i) pixels[i]=((byte[][])planes.get(i).getPixelArray())[0];
-            return (T)new ImageByte(title, plane0.sizeX(), pixels).setCalibration(plane0).translate(plane0);
-        } else if (plane0 instanceof ImageShort) {
+            res = newImage(pixels, plane0.sizeX(), plane0);
+        } else if (firstPlaneArray instanceof short[][]) {
             short[][] pixels = new short[planes.size()][];
             for (int i = 0; i<pixels.length; ++i) pixels[i]=((short[][])planes.get(i).getPixelArray())[0];
-            return (T)new ImageShort(title, plane0.sizeX(), pixels).setCalibration(plane0).translate(plane0);
-        } else if (plane0 instanceof ImageFloat) {
-            float[][] pixels = new float[planes.size()][];
-            for (int i = 0; i<pixels.length; ++i) pixels[i]=((float[][])planes.get(i).getPixelArray())[0];
-            return (T)new ImageFloat(title, plane0.sizeX(), pixels).setCalibration(plane0).translate(plane0);
-        } else if (plane0 instanceof ImageInt) {
+            res = newImage(pixels, plane0.sizeX(), plane0);
+        } else if (firstPlaneArray instanceof int[][]) {
             int[][] pixels = new int[planes.size()][];
             for (int i = 0; i<pixels.length; ++i) pixels[i]=((int[][])planes.get(i).getPixelArray())[0];
-            return (T)new ImageInt(title, plane0.sizeX(), pixels).setCalibration(plane0).translate(plane0);
-        } else if (plane0 instanceof ImageDouble) {
+            res = newImage(pixels, plane0.sizeX(), plane0);
+        } else if (firstPlaneArray instanceof float[][]) {
+            float[][] pixels = new float[planes.size()][];
+            for (int i = 0; i<pixels.length; ++i) pixels[i]=((float[][])planes.get(i).getPixelArray())[0];
+            res = newImage(pixels, plane0.sizeX(), plane0);
+        } else if (firstPlaneArray instanceof double[][]) {
             double[][] pixels = new double[planes.size()][];
             for (int i = 0; i<pixels.length; ++i) pixels[i]=((double[][])planes.get(i).getPixelArray())[0];
-            return (T)new ImageDouble(title, plane0.sizeX(), pixels).setCalibration(plane0).translate(plane0);
+            res = newImage(pixels, plane0.sizeX(), plane0);
         } else {
             logger.error("merge plane Z: unrecognized image type");
             return null;
         }
+        return res.setCalibration(plane0).translate(plane0).setName(title);
     }
 
+    /**
+     * Wraps {@param primitiveArray} (no copy) as an image of the type of {@param type} (null: type given by the array).
+     * The array of a lower-precision floating point type (ImageFloat16, ImageFloat16Scale, ImageFloat8Scale, ImageFloatU8Scale)
+     * holds encoded values; if a float or double array is given with such a type (e.g. the result of an ImgLib2 operation,
+     * which works on a float copy), it holds values: they are converted to the class of {@param type} with encoding
+     * parameters computed from the values.
+     */
     public static <T extends Image<T>> T newImage(Object[] primitiveArray, int sizeX, T type) {
+        if (type != null && !(type instanceof PrimitiveType)) type = type.getImageType(); // resolve wrappers (disk-backed, lazy images)
+        if (type != null && isEncodedFloatingType(type) && (primitiveArray instanceof float[][] || primitiveArray instanceof double[][])) {
+            return (T)TypeConverter.convertToClassOf(newImage(primitiveArray, sizeX, null), type);
+        }
         Image res;
         if (type == null || !type.floatingPoint() || type instanceof ImageFloat || type instanceof ImageDouble ) {
             if (primitiveArray instanceof byte[][]) {
@@ -252,7 +322,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
             if (type instanceof ImageFloat16) {
                 res = new ImageFloat16("", sizeX, (short[][]) primitiveArray);
             } else if (type instanceof ImageFloat16Scale) {
-                res = new ImageFloat16Scale("", sizeX, (short[][]) primitiveArray, ((ImageFloat16Scale) type).getScale());
+                res = new ImageFloat16Scale("", sizeX, (short[][]) primitiveArray, ((ImageFloat16Scale) type).getScale(), ((ImageFloat16Scale) type).getValueOffset());
             } else if (type instanceof ImageFloat8Scale) {
                 res = new ImageFloat8Scale("", sizeX, (byte[][]) primitiveArray, ((ImageFloat8Scale) type).getScale());
             } else if (type instanceof ImageFloatU8Scale) {
@@ -262,7 +332,14 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         return (T)res;
     }
 
+    /**
+     * Single plane version of {@link #newImage(Object[], int, Image)}
+     */
     public static <T extends Image<T>> T newImage(Object primitiveArray, int sizeX, T type) {
+        if (type != null && !(type instanceof PrimitiveType)) type = type.getImageType(); // resolve wrappers (disk-backed, lazy images)
+        if (type != null && isEncodedFloatingType(type) && (primitiveArray instanceof float[] || primitiveArray instanceof double[])) {
+            return (T)TypeConverter.convertToClassOf(newImage(primitiveArray, sizeX, null), type);
+        }
         Image res;
         if (type == null || !type.floatingPoint() || type instanceof ImageFloat || type instanceof ImageDouble ) { // primitive type corresponds to image type
             if (primitiveArray instanceof byte[]) {
@@ -280,7 +357,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
             if (type instanceof ImageFloat16) {
                 res = new ImageFloat16("", sizeX, (short[]) primitiveArray);
             } else if (type instanceof ImageFloat16Scale) {
-                res = new ImageFloat16Scale("", sizeX, (short[]) primitiveArray, ((ImageFloat16Scale) type).getScale());
+                res = new ImageFloat16Scale("", sizeX, (short[]) primitiveArray, ((ImageFloat16Scale) type).getScale(), ((ImageFloat16Scale) type).getValueOffset());
             } else if (type instanceof ImageFloat8Scale) {
                 res = new ImageFloat8Scale("", sizeX, (byte[]) primitiveArray, ((ImageFloat8Scale) type).getScale());
             } else if (type instanceof ImageFloatU8Scale) {
@@ -356,11 +433,42 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
     }
     public double getPixel(double x, double y, double z) {
         //return getPixel((int)x, (int)y, (int)z);
-        return getPixelLinInter((int)x, (int)y, (int)z, (float)(x-(int)x), (float)(y-(int)y), (float)(z-(int)z));
+        int xi = (int)Math.floor(x);
+        int yi = (int)Math.floor(y);
+        int zi = (int)Math.floor(z);
+        float dx, dy, dz;
+        // clamp to the image borders so that slightly out-of-bounds coordinates (e.g. -1e-9 from rounding) do not throw
+        if (xi < 0) { xi = 0; dx = 0; }
+        else if (xi >= sizeX-1) { xi = sizeX-1; dx = 0; }
+        else dx = (float)(x-xi);
+        if (yi < 0) { yi = 0; dy = 0; }
+        else if (yi >= sizeY-1) { yi = sizeY-1; dy = 0; }
+        else dy = (float)(y-yi);
+        if (zi < 0) { zi = 0; dz = 0; }
+        else if (zi >= sizeZ-1) { zi = sizeZ-1; dz = 0; }
+        else dz = (float)(z-zi);
+        return getPixelLinInter(xi, yi, zi, dx, dy, dz);
     }
     public double getPixelWithOffset(double x, double y, double z) {
         //return getPixel((int)x, (int)y, (int)z);
-        return getPixelLinInter((int)x-xMin, (int)y-yMin, (int)z-zMin, (float)(x-(int)x), (float)(y-(int)y), (float)(z-(int)z));
+        int fx = (int)Math.floor(x);
+        int fy = (int)Math.floor(y);
+        int fz = (int)Math.floor(z);
+        int xi = fx-xMin;
+        int yi = fy-yMin;
+        int zi = fz-zMin;
+        float dx, dy, dz;
+        // clamp to the image borders so that slightly out-of-bounds coordinates (e.g. -1e-9 from rounding) do not throw
+        if (xi < 0) { xi = 0; dx = 0; }
+        else if (xi >= sizeX-1) { xi = sizeX-1; dx = 0; }
+        else dx = (float)(x-fx);
+        if (yi < 0) { yi = 0; dy = 0; }
+        else if (yi >= sizeY-1) { yi = sizeY-1; dy = 0; }
+        else dy = (float)(y-fy);
+        if (zi < 0) { zi = 0; dz = 0; }
+        else if (zi >= sizeZ-1) { zi = sizeZ-1; dz = 0; }
+        else dz = (float)(z-fz);
+        return getPixelLinInter(xi, yi, zi, dx, dy, dz);
     }
 
     public abstract double getPixel(int xy, int z);
@@ -384,7 +492,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         int maxZ = maskHasAbsoluteOffset ? Math.min(zMin+sizeZ, mask.zMin()+mask.sizeZ()) : Math.min(sizeZ, mask.sizeZ()+mask.zMin());
         if (mask instanceof ImageMask2D) {
             minZ = maskHasAbsoluteOffset ? zMin : 0;
-            maxZ = maskHasAbsoluteOffset ? zMax() : zMax() - zMin;
+            maxZ = maskHasAbsoluteOffset ? zMin+sizeZ : sizeZ; // exclusive bound
         }
         if (minZ>=maxZ) return DoubleStream.empty();
         if (minZ==maxZ-1) return streamPlane(minZ-(maskHasAbsoluteOffset?zMin:0), mask, maskHasAbsoluteOffset);
@@ -446,11 +554,12 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         double[] minAndMax = new double[]{Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY};
         LoopFunction function = (x, y, z) -> {
             if (m.insideMask(x, y, z)) {
-                if (getPixel(x, y, z) > minAndMax[1]) {
-                    minAndMax[1] = getPixel(x, y, z);
+                double value = getPixel(x, y, z);
+                if (value > minAndMax[1]) {
+                    minAndMax[1] = value;
                 }
-                if (getPixel(x, y, z) < minAndMax[0]) {
-                    minAndMax[0] = getPixel(x, y, z);
+                if (value < minAndMax[0]) {
+                    minAndMax[0] = value;
                 }
             }
         };
@@ -499,11 +608,13 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
             zMax = sizeZ - 1;
         }
         int sizeXCopyDest = xMax - offXSource + 1;
+        Object[] sourcePixels = getPixelArray();
+        Object[] destPixels = res.getPixelArray();
         for (int z = zMin; z <= zMax; ++z) {
             int offYSource = yMin * sizeX;
             int offYDest = oY_I;
             for (int y = yMin; y <= yMax; ++y) {
-                System.arraycopy(getPixelArray()[z], offYSource + offXSource, res.getPixelArray()[z + oZ], offYDest + offXDest, sizeXCopyDest);
+                System.arraycopy(sourcePixels[z], offYSource + offXSource, destPixels[z + oZ], offYDest + offXDest, sizeXCopyDest);
                 offYDest += sizeXDest;
                 offYSource += sizeX;
             }

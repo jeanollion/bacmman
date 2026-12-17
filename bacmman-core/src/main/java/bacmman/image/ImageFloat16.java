@@ -86,7 +86,7 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
             }
         }
         else { // masks is relative to image
-            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {
@@ -106,7 +106,20 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
         }
     }
 
-    public static float toHalfFloat(final short halfPrecision) {
+    /**
+     * Lookup table decoding IEEE-754 half precision bits to float, built once from {@link #decodeHalfFloat(int)}
+     */
+    private static final float[] HALF_FLOAT_TABLE = buildHalfFloatTable();
+
+    private static float[] buildHalfFloatTable() {
+        float[] table = new float[65536];
+        for (int bits = 0; bits < 65536; ++bits) {
+            table[bits] = decodeHalfFloat(bits);
+        }
+        return table;
+    }
+
+    private static float decodeHalfFloat(final int halfPrecision) {
         int mantisa = halfPrecision & 0x03ff;
         int exponent = halfPrecision & 0x7c00;
 
@@ -114,10 +127,6 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
             exponent = 0x3fc00;
         } else if (exponent != 0) {
             exponent += 0x1c000;
-            if (mantisa == 0 && exponent > 0x1c400) {
-                return Float.intBitsToFloat(
-                        (halfPrecision & 0x8000) << 16 | exponent << 13 | 0x3ff);
-            }
         } else if (mantisa != 0) {
             exponent = 0x1c400;
             do {
@@ -129,19 +138,31 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
         return Float.intBitsToFloat((halfPrecision & 0x8000) << 16 | (exponent | mantisa) << 13);
     }
 
+    /**
+     * @param halfPrecision IEEE-754 half precision bits (may be negative, i.e. unsigned interpretation)
+     * @return the decoded float value
+     */
+    public static float toHalfFloat(final short halfPrecision) {
+        return HALF_FLOAT_TABLE[halfPrecision & 0xffff];
+    }
+
+    /**
+     * Encodes a float value as IEEE-754 half precision bits.
+     * Finite values whose magnitude would overflow are saturated to +/-65504 (never Infinity);
+     * NaN stays NaN, and +/-Infinity stay +/-Infinity.
+     */
     public static short toShort(final float number) {
         int fbits = Float.floatToIntBits(number);
         int sign = fbits >>> 16 & 0x8000;
 
+        if ((fbits & 0x7fffffff) >= 0x7f800000) { // Infinity or NaN: preserved
+            int mantissa = (fbits & 0x007fffff) >>> 13;
+            if (mantissa == 0 && (fbits & 0x007fffff) != 0) mantissa = 0x200; // NaN whose payload is only in the low 13 bits: set the quiet bit so that it decodes as NaN, not Infinity
+            return (short)(sign | 0x7c00 | mantissa);
+        }
         int val = (fbits & 0x7fffffff) + 0x1000;
 
-        if (val >= 0x47800000) {
-            if ((fbits & 0x7fffffff) >= 0x47800000) {
-                if (val < 0x7f800000) {
-                    return (short)(sign | 0x7c00);
-                }
-                return (short)(sign | 0x7c00 | (fbits & 0x007fffff) >>> 13);
-            }
+        if (val >= 0x47800000) { // finite overflow: saturate to +/-65504
             return (short)(sign | 0x7bff);
         }
         if (val >= 0x38800000) {
@@ -246,17 +267,17 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
     
     @Override
     public boolean insideMask(int x, int y, int z) {
-        return pixels[z][x+y*sizeX]!=0;
+        return (pixels[z][x+y*sizeX] & 0x7fff)!=0; // -0.0 (0x8000) is outside the mask
     }
 
     @Override
     public boolean insideMask(int xy, int z) {
-        return pixels[z][xy]!=0;
+        return (pixels[z][xy] & 0x7fff)!=0;
     }
     
     @Override
     public boolean insideMaskWithOffset(int x, int y, int z) {
-        return pixels[z-zMin][x-offsetXY + y * sizeX]!=0;
+        return (pixels[z-zMin][x-offsetXY + y * sizeX] & 0x7fff)!=0;
     }
 
     @Override
@@ -264,7 +285,7 @@ public class ImageFloat16 extends ImageFloatingPoint<ImageFloat16> implements Pr
         int count = 0;
         for (int z = 0; z< sizeZ; ++z) {
             for (int xy=0; xy<sizeXY; ++xy) {
-                if (pixels[z][xy]!=0) ++count;
+                if ((pixels[z][xy] & 0x7fff)!=0) ++count;
             }
         }
         return count;

@@ -42,9 +42,13 @@ import ome.units.UNITS;
 import ome.xml.model.primitives.Timestamp;
 import bacmman.image.ImageByte;
 import bacmman.image.ImageFloat;
+import bacmman.image.ImageFloat16;
+import bacmman.image.ImageFloat16Scale;
 import bacmman.image.ImageInt;
 import bacmman.image.ImageShort;
 import bacmman.utils.Pair;
+import ij.io.FileOpener;
+import ij.measure.Calibration;
 
 import java.nio.file.Paths;
 import java.util.*;
@@ -52,8 +56,13 @@ import java.util.stream.Collectors;
 import java.util.stream.DoubleStream;
 import java.util.stream.IntStream;
 import loci.common.DataTools;
+import loci.common.RandomAccessInputStream;
 import loci.formats.FormatTools;
 import loci.formats.IFormatReader;
+import loci.formats.tiff.IFD;
+import loci.formats.tiff.IFDList;
+import loci.formats.tiff.TiffParser;
+import loci.formats.tiff.TiffRational;
 import org.joda.time.DateTimeZone;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -640,7 +649,9 @@ public class ImageReaderFile implements ImageReader {
                 int[] slices = ioCoords.getBounds()==null ? null : ArrayUtil.generateIntegerArray(ioCoords.getBounds().zMin(), ioCoords.getBounds().zMax()+1);
                 //long t0 = System.currentTimeMillis();
                 //logger.debug("opening IJ TIF: slices {}", slices);
-                Image res = openIJTif(filePath, ioCoords.rgb, slices);
+                Image res = null;
+                if (isHalfFloatTiff(filePath)) res = openHalfFloatTif(filePath, slices); // ImageJ refuses 16-bit float TIFFs: read the raw half bits with Bio-Formats' TiffParser
+                if (res==null) res = openIJTif(filePath, ioCoords.rgb, slices);
                 //long t1 = System.currentTimeMillis();
                 //logger.debug("opening IJ TIF: slices {} in {}ms", slices, t1-t0);
                 if (res!=null) {
@@ -733,15 +744,40 @@ public class ImageReaderFile implements ImageReader {
             if (imp != null) {
                 imp.setTitle(file.getName());
                 if (imp.isRGB()) imp.updatePosition(rgb.idx + 1, imp.getZ(), imp.getT());
+                if (imp.getBitDepth()==16 && hasFloat16ScaleMarker(imp.getOriginalFileInfo())) {
+                    Calibration cal = imp.getCalibration();
+                    double[] coeff = cal.getCoefficients();
+                    if (cal.getFunction()==Calibration.STRAIGHT_LINE && coeff!=null && coeff.length>=2 && coeff[1]!=0) {
+                        return wrapAsFloat16Scale(imp, file.getName(), coeff[0], coeff[1], cal.pixelWidth, cal.pixelDepth);
+                    }
+                    logger.warn("File {} has the {} marker but no valid STRAIGHT_LINE calibration: reading it as a plain image", filePath, ImageWriter.FLOAT16_SCALE_ENCODING_MARKER);
+                }
                 Image im = IJImageWrapper.wrap(imp);
                 return im;
             } else return null;
         } else {
+            // the marker and the value calibration are in the description of the first IFD only: read them once from the file
+            double[] valueCal = null; // {c0, c1}
+            double[] spaceCal = null; // {pixelWidth, pixelDepth}
+            try {
+                TiffDecoder td = new TiffDecoder(file.getParent(), file.getName());
+                FileInfo[] infos = td.getTiffInfo();
+                if (infos!=null && infos.length>0 && infos[0].description!=null && infos[0].description.contains(ImageWriter.FLOAT16_SCALE_ENCODING_MARKER)) {
+                    new FileOpener(infos[0]).decodeDescriptionString(infos[0]); // fills calibrationFunction/coefficients/valueUnit and pixelDepth (spacing)
+                    if (infos[0].calibrationFunction==Calibration.STRAIGHT_LINE && infos[0].coefficients!=null && infos[0].coefficients.length>=2 && infos[0].coefficients[1]!=0) {
+                        valueCal = new double[]{infos[0].coefficients[0], infos[0].coefficients[1]};
+                        spaceCal = new double[]{infos[0].pixelWidth, infos[0].pixelDepth};
+                    }
+                }
+            } catch (IOException ex) {
+                logger.debug("error reading TIF info of {}: {}", filePath, ex.getMessage());
+            }
+            final double[] fValueCal = valueCal, fSpaceCal = spaceCal;
             List<Image> planes = Arrays.stream(slices)
                     .mapToObj(s -> o.openTiff(file.toString(), s+1))
                     .filter(Objects::nonNull)
                     .peek(i -> { if (i.isRGB()) {i.updatePosition(rgb.idx + 1, i.getZ(), i.getT() );} })
-                    .map(IJImageWrapper::wrap)
+                    .map(i -> fValueCal!=null ? wrapAsFloat16Scale(i, file.getName(), fValueCal[0], fValueCal[1], fSpaceCal[0], fSpaceCal[1]) : IJImageWrapper.wrap(i))
                     .collect(Collectors.toList());
             if (planes.isEmpty()) return null;
             Image res = Image.mergeZPlanes(planes);
@@ -749,5 +785,158 @@ public class ImageReaderFile implements ImageReader {
             return res;
             //logger.debug("opening with opener: slice: {} cal: {}", slice, imp.getCalibration());
         }
+    }
+
+    /**
+     * Detects a half-float TIFF (BitsPerSample 16 and SampleFormat 3, IEEE floating point) by parsing the first
+     * IFD only (a few hundred bytes read with Bio-Formats' TiffParser, no pixel data, stream closed afterwards):
+     * cheap enough to run before the ImageJ Opener on every TIF. Any parse failure returns false, so the caller
+     * falls back to the existing path.
+     * @return true if the file is a 16-bit float TIFF (written by BACMMAN or by any other software)
+     */
+    public static boolean isHalfFloatTiff(String filePath) {
+        RandomAccessInputStream in = null;
+        try {
+            in = new RandomAccessInputStream(filePath);
+            TiffParser parser = new TiffParser(in);
+            IFD ifd = parser.getFirstIFD();
+            if (ifd==null) return false;
+            int[] bps = ifd.getBitsPerSample();
+            if (bps.length==0 || bps[0]!=16) return false;
+            return ifd.getIFDIntValue(IFD.SAMPLE_FORMAT, 1)==3;
+        } catch (Exception ex) {
+            logger.debug("half-float TIFF detection failed for {}: {}", filePath, ex.toString());
+            return false;
+        } finally {
+            if (in!=null) try {
+                in.close();
+            } catch (IOException ex) {
+                logger.debug("error closing stream of {}: {}", filePath, ex.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Opens a half-float TIFF (BitsPerSample 16, SampleFormat 3) without the ImageJ Opener (which refuses 16-bit
+     * float TIFFs): the raw half bits of the requested planes are read with Bio-Formats' TiffParser (decompressed
+     * bytes, no conversion) and wrapped as an {@link ImageFloat16}. Pixel size is recovered from XResolution
+     * (pixelWidth = 1/xres, as ImageJ does, with inch/cm conversion for the corresponding ResolutionUnit) and the
+     * z spacing (and its unit) from the ImageJ description "spacing="/"unit=" lines if present.
+     * @param slices z planes to read (0-based); null or empty = all planes
+     * @return the image, or null if the file cannot be parsed (the caller falls back to the ImageJ/Bio-Formats path)
+     */
+    public static Image openHalfFloatTif(String filePath, int... slices) {
+        File file = new File(filePath);
+        RandomAccessInputStream in = null;
+        try {
+            in = new RandomAccessInputStream(filePath);
+            TiffParser parser = new TiffParser(in);
+            IFDList ifds = parser.getMainIFDs();
+            List<IFD> planes = new ArrayList<>(ifds.size());
+            for (IFD ifd : ifds) { // thumbnail sub-IFDs are not planes (same filter as Bio-Formats' MinimalTiffReader)
+                Number subfile = (Number) ifd.getIFDValue(IFD.NEW_SUBFILE_TYPE, Number.class);
+                int subfileType = subfile==null ? 0 : subfile.intValue();
+                if (subfileType!=1 || ifds.size()<=1) planes.add(ifd);
+            }
+            if (planes.isEmpty()) return null;
+            int sizeX = (int) planes.get(0).getImageWidth();
+            List<Integer> toRead = new ArrayList<>();
+            if (slices==null || slices.length==0) {
+                for (int i = 0; i < planes.size(); ++i) toRead.add(i);
+            } else {
+                for (int s : slices) if (s>=0 && s<planes.size()) toRead.add(s);
+            }
+            if (toRead.isEmpty()) return null;
+            boolean littleEndian = planes.get(0).isLittleEndian();
+            short[][] pix = new short[toRead.size()][];
+            for (int i = 0; i < toRead.size(); ++i) {
+                byte[] buf = new byte[sizeX * (int) planes.get(toRead.get(i)).getImageLength() * 2];
+                parser.getSamples(planes.get(toRead.get(i)), buf);
+                pix[i] = bytesToShorts(buf, littleEndian);
+            }
+            ImageFloat16 res = new ImageFloat16(file.getName(), sizeX, pix);
+            // calibration: pixel size from XResolution, z spacing (and its unit) from the ImageJ description
+            IFD first = planes.get(0);
+            double pixelWidth = 0;
+            if (first.getIFDValue(IFD.X_RESOLUTION) instanceof TiffRational) {
+                TiffRational xres = (TiffRational) first.getIFDValue(IFD.X_RESOLUTION);
+                if (xres.getDenominator()!=0 && xres.getNumerator()!=0) {
+                    double xScale = (double) xres.getNumerator() / (double) xres.getDenominator(); // resolution, pixels per unit
+                    double toUm = 1.0; // ResolutionUnit 1 (none) or missing: treated as um, as ImageJ does
+                    if (first.getIFDValue(IFD.RESOLUTION_UNIT) instanceof Number) {
+                        int unit = ((Number) first.getIFDValue(IFD.RESOLUTION_UNIT)).intValue();
+                        if (unit==2) toUm = 25400.0; // inch
+                        else if (unit==3) toUm = 10000.0; // cm
+                    }
+                    pixelWidth = toUm / xScale;
+                }
+            }
+            double zSpacing = 0;
+            String desc = first.getComment();
+            if (desc!=null) {
+                double spacingUnitToUm = 1.0;
+                for (String line : desc.split("\n")) {
+                    if (line.startsWith("spacing=")) {
+                        try {
+                            zSpacing = Double.parseDouble(line.substring("spacing=".length()).trim());
+                        } catch (NumberFormatException ex) {
+                            logger.debug("invalid spacing in the description of {}: {}", filePath, line);
+                        }
+                    } else if (line.startsWith("unit=")) {
+                        String unit = line.substring("unit=".length()).trim();
+                        if (unit.equals("inch")) spacingUnitToUm = 25400.0;
+                        else if (unit.equals("cm")) spacingUnitToUm = 10000.0; // otherwise: um ("um", "micron", "\u00B5m" or the ImageJ-escaped "\\u00B5m")
+                    }
+                }
+                zSpacing *= spacingUnitToUm;
+            }
+            if ((pixelWidth>0 && pixelWidth!=1.0) || zSpacing>0) res.setCalibration(pixelWidth>0 ? pixelWidth : 1.0, zSpacing>0 ? zSpacing : 1.0);
+            return res;
+        } catch (Exception ex) {
+            logger.debug("error reading half-float TIFF {}: {}", filePath, ex.toString());
+            return null;
+        } finally {
+            if (in!=null) try {
+                in.close();
+            } catch (IOException ex) {
+                logger.debug("error closing stream of {}: {}", filePath, ex.getMessage());
+            }
+        }
+    }
+
+    /** Converts a buffer of 16-bit samples (raw bytes, file byte order) to shorts. */
+    private static short[] bytesToShorts(byte[] buf, boolean littleEndian) {
+        short[] res = new short[buf.length/2];
+        for (int i = 0; i < res.length; ++i) {
+            int b0 = buf[2*i] & 0xff;
+            int b1 = buf[2*i+1] & 0xff;
+            res[i] = (short) (littleEndian ? (b1 << 8 | b0) : (b0 << 8 | b1));
+        }
+        return res;
+    }
+
+    private static boolean hasFloat16ScaleMarker(FileInfo fi) {
+        return fi!=null && fi.description!=null && fi.description.contains(ImageWriter.FLOAT16_SCALE_ENCODING_MARKER);
+    }
+
+    /**
+     * Wraps the 16-bit planes of an ImagePlus opened from a BACMMAN calibrated TIFF (see {@link ImageWriter#writeCalibratedTiff})
+     * as an {@link ImageFloat16Scale}: the raw short arrays are used as-is (no copy), value = c0 + c1*raw, so
+     * scale = 1/c1 and offset = c0, exactly the values written in the ImageJ description.
+     * @param pixelWidth pixel size in um from the file (XResolution tag), {@code pixelDepth} z spacing from the description (spacing)
+     */
+    private static ImageFloat16Scale wrapAsFloat16Scale(ImagePlus imp, String name, double offset, double invScale, double pixelWidth, double pixelDepth) {
+        int slices = imp.getNSlices() * imp.getNFrames() * imp.getNChannels();
+        short[][] pix16 = new short[slices][];
+        if (imp.getImageStack() != null) {
+            for (int i = 0; i < pix16.length; ++i) {
+                pix16[i] = (short[]) imp.getImageStack().getPixels(i + 1);
+            }
+        } else {
+            pix16[0] = (short[]) imp.getProcessor().getPixels();
+        }
+        ImageFloat16Scale res = new ImageFloat16Scale(name, imp.getWidth(), pix16, 1.0/invScale, offset);
+        if (pixelWidth > 0 && pixelWidth != 1.0) res.setCalibration(pixelWidth, pixelDepth > 0 ? pixelDepth : 1.0);
+        return res;
     }
 }

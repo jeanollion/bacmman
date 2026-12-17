@@ -230,13 +230,35 @@ public class HDF5IO {
         writeArray(writer, data, dsName, type, blockIdx);
     }
 
+    /**
+     * True when the image is written as a FLOAT32 dataset but its primitive array does not hold the values:
+     * lower-precision floating point images (ImageFloat16: raw IEEE half bits in short[][]; ImageFloat16Scale /
+     * ImageFloat8Scale / ImageFloatU8Scale: raw values with a scale/offset) must be written with their decoded
+     * values, not by copying their primitive array as if it were float data.
+     */
+    private static boolean needsFloatConversion(Image image, DTYPE type) {
+        return type == DTYPE.FLOAT32 && !(image instanceof ImageFloat);
+    }
+
     private static void writeSlice(IHDF5Writer writer, Image image, MDAbstractArray data, Object dataFlat, String dsName, DTYPE type, long[] blockIdx, int z) {
-        System.arraycopy(image.getPixelArray()[z], 0, dataFlat, 0, image.getSizeXY());
+        if (needsFloatConversion(image, type)) {
+            float[] flat = (float[]) dataFlat;
+            // decode per pixel: works for any Image type and respects LazyImage5D position (setPosition is called per (t,c) by the caller)
+            for (int i = 0; i < flat.length; ++i) flat[i] = (float) image.getPixel(i, z);
+        } else {
+            System.arraycopy(image.getPixelArray()[z], 0, dataFlat, 0, image.getSizeXY());
+        }
         writeArray(writer, data, dsName, type, blockIdx);
     }
 
     private static void writeLine(IHDF5Writer writer, Image image, MDAbstractArray data, Object dataFlat, String dsName, DTYPE type, long[] blockIdx, int z, int y) {
-        System.arraycopy(image.getPixelArray()[z], image.sizeX() * y, dataFlat, 0, image.sizeX());
+        if (needsFloatConversion(image, type)) {
+            float[] flat = (float[]) dataFlat;
+            int sizeX = image.sizeX();
+            for (int i = 0; i < sizeX; ++i) flat[i] = (float) image.getPixel(i + y * sizeX, z);
+        } else {
+            System.arraycopy(image.getPixelArray()[z], image.sizeX() * y, dataFlat, 0, image.sizeX());
+        }
         writeArray(writer, data, dsName, type, blockIdx);
     }
 

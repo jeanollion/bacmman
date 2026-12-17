@@ -28,7 +28,8 @@ import java.util.function.Function;
  */
 
 public class ChoiceParameter extends AbstractChoiceParameterFixedChoiceList<String, ChoiceParameter>  {
-    
+    Function<String, String> choiceHints;
+
     public ChoiceParameter(String name, String[] listChoice, String selectedItem, boolean allowNoSelection) {
         super(name, listChoice, selectedItem, Function.identity(), Objects::toString, allowNoSelection);
     }
@@ -39,7 +40,22 @@ public class ChoiceParameter extends AbstractChoiceParameterFixedChoiceList<Stri
         res.setHint(toolTipText);
         res.setSimpleHint(toolTipTextSimple);
         res.setEmphasized(isEmphasized);
+        res.setChoiceHints(choiceHints);
         return res;
+    }
+
+    /**
+     * @param choiceHints function returning the hint (tool tip) of each item of the choice list (null for no hint)
+     * @return this parameter
+     */
+    public ChoiceParameter setChoiceHints(Function<String, String> choiceHints) {
+        this.choiceHints = choiceHints;
+        return this;
+    }
+
+    @Override
+    public String getChoiceHint(String item) {
+        return choiceHints == null ? null : choiceHints.apply(item);
     }
 
     @Override

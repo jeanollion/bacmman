@@ -2,6 +2,20 @@ package bacmman.image;
 
 import java.util.Comparator;
 
+/**
+ * Interface for images whose pixels are stored in a primitive array, as declared by the
+ * {@code getPixelArray()} method.
+ * <br><b>Design principle:</b> the {@code ByteType}/{@code ShortType}/... sub-interfaces reflect the
+ * PRIMITIVE ARRAY type only, not the meaning of the values it holds. Using {@code getPixelArray()}
+ * is fine where the value encoding does not matter (paste, crop, copy, raw disk I/O of the same type).
+ * Wherever the VALUE encoding matters (interpreting pixels as numbers, clamping, wrapping as ImgLib2
+ * numeric types, writing to file formats), code must not assume that a {@code ByteType}/{@code ShortType}
+ * image stores unsigned integers: lower-precision floating point images
+ * (ImageFloat16 = IEEE half-float bits, ImageFloat16Scale = offset + unsigned raw * 1/scale,
+ * ImageFloat8Scale/ImageFloatU8Scale = raw value * 1/scale) implement these interfaces
+ * while returning {@code floatingPoint() == true}:
+ * such images must be read/written through getPixel/setPixel (or converted to float/double first).
+ */
 public interface PrimitiveType {
     Object[] getPixelArray();
     int byteCount();

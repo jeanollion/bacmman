@@ -183,17 +183,16 @@ public class Filters {
         if (output==null) res = (T)Image.createEmptyImage(name, image, image);
         else if (!output.sameDimensions(image) || output==image) res = Image.createEmptyImage(name, output, image);
         else res = (T)output.setName(name);
-        double round=res instanceof ImageFloat ? 0: 0.5d;
         if (parallel && Runtime.getRuntime().availableProcessors()>1) {
             Supplier<BoundingBox.LoopFunction> loopFunc = () -> {
                 Filter f = filter.duplicate();
                 f.setUp(image, neighborhood.duplicate());
-                return (x, y, z)->res.setPixel(x, y, z, f.applyFilter(x, y, z)+round);
+                return (x, y, z)->res.setPixel(x, y, z, f.applyFilter(x, y, z)); // setPixel rounds and saturates for integer images
             };
             BoundingBox.loop(res.getBoundingBox().resetOffset(), loopFunc, true);
         } else  {
             filter.setUp(image, neighborhood);
-            BoundingBox.LoopFunction loopFunc = (x, y, z)->res.setPixel(x, y, z, filter.applyFilter(x, y, z)+round);
+            BoundingBox.LoopFunction loopFunc = (x, y, z)->res.setPixel(x, y, z, filter.applyFilter(x, y, z)); // setPixel rounds and saturates for integer images
             BoundingBox.loop(res.getBoundingBox().resetOffset(), loopFunc);
         }
         res.resetOffset().translate(image);

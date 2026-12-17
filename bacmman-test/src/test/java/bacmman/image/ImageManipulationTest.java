@@ -41,7 +41,7 @@ public class ImageManipulationTest {
         assertEquals("Read voxel value: byte", imByte.getPixelInt(1, 1, 1), 10);
         
         imByte.setPixel(1, 0, 1, 10.5f);
-        assertEquals("Read voxel value: float cast to byte", imByte.getPixelInt(1, 0, 1), 10);
+        assertEquals("float rounded to byte", imByte.getPixelInt(1, 0, 1), 11);
     }
     
     /**

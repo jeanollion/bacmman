@@ -235,16 +235,17 @@ public abstract class Kymograph extends TimeLapseInteractiveImage {
 
     @Override public LazyImage5D generateImage() {
         LazyImage5D im = trackObjects.get(0)[0].generateImage(); // to homogenize type
+        Image type = TypeConverter.assemblyType(im.getImageType()); // frames may have different encodings (e.g. per-frame scale/offset): such types are assembled as float
         ImageProperties props = getImageProperties();
         Function<int[], Image> generator = fc -> {
             int sizeZ = im.getImage(fc[0], fc[1]).sizeZ();
             ImageProperties curProps = new SimpleImageProperties(props.sizeX(), props.sizeY(), sizeZ, props.getScaleXY(), props.getScaleZ());
             //logger.debug("generate image for frame: {} channel : {} z = {}", fc[0], fc[1], sizeZ);
-            Image displayImage = Image.createEmptyImage(name, im.getImageType(), curProps);
+            Image displayImage = Image.createEmptyImage(name, type, curProps);
             updateImage(displayImage, fc[1], fc[0]);
             return displayImage;
         };
-        LazyImage5D image = new LazyImage5DStack(getImageTitle(), props, im.getImageType(), generator, new int[]{data.nSlices, channelNumber});
+        LazyImage5D image = new LazyImage5DStack(getImageTitle(), props, type, generator, new int[]{data.nSlices, channelNumber});
         if (defaultImageSupplier) {
             image.setChannelNames(parent.getExperimentStructure().getChannelNames());
             image.setChannelColors(parent.getExperimentStructure().getChannelColorNames());

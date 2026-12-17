@@ -86,7 +86,7 @@ public class ImageInt extends ImageInteger<ImageInt> implements PrimitiveType.In
             }
         }
         else { // masks is relative to image
-            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {
@@ -110,7 +110,7 @@ public class ImageInt extends ImageInteger<ImageInt> implements PrimitiveType.In
     }
     @Override public IntStream streamIntPlane(int z, ImageMask mask, boolean maskHasAbsoluteOffset) {
         if (maskHasAbsoluteOffset) {
-            if (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ()) return IntStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z+zMin-mask.zMin()<0 || z+zMin-mask.zMin()>=mask.sizeZ())) return IntStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(this, mask);
             if (inter.isEmpty()) return IntStream.empty();
             if (inter.sameBounds(this) && inter.sameBounds(mask)) {
@@ -129,7 +129,7 @@ public class ImageInt extends ImageInteger<ImageInt> implements PrimitiveType.In
             }
         }
         else { // masks is relative to image
-            if (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>mask.sizeZ()) return IntStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return IntStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return IntStream.empty();
             if (inter.sameDimensions(mask) && inter.sameDimensions(this)) {
@@ -190,29 +190,56 @@ public class ImageInt extends ImageInteger<ImageInt> implements PrimitiveType.In
         pixels[z][xy] = value;
     }
 
+    /**
+     * Rounds a double value with Math.round semantics (floor(value+0.5), NaN -&gt; 0) and saturates it to [Integer.MIN_VALUE, Integer.MAX_VALUE]
+     */
+    private static int roundAndSaturate(double value) {
+        long v = Math.round(value);
+        if (v < Integer.MIN_VALUE) return Integer.MIN_VALUE;
+        if (v > Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        return (int) v;
+    }
+
+    /**
+     * Clamps a rounded delta to a safe range so that adding it to a pixel value cannot overflow a long
+     */
+    private static long clampDelta(long roundedDelta) {
+        if (roundedDelta > 1000000000000L) return 1000000000000L;
+        if (roundedDelta < -1000000000000L) return -1000000000000L;
+        return roundedDelta;
+    }
+
     @Override
     public void setPixel(int x, int y, int z, double value) {
-        pixels[z][x + y * sizeX] = (int)value;
+        pixels[z][x + y * sizeX] = roundAndSaturate(value);
     }
     
     @Override
     public void setPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] = (int)value;
+        pixels[z-zMin][x-offsetXY + y * sizeX] = roundAndSaturate(value);
     }
 
     @Override
     public void addPixel(int x, int y, int z, double value) {
-        pixels[z][x + y * sizeX] += (int)value;
+        long delta = clampDelta(Math.round(value));
+        long sum = (long) pixels[z][x + y * sizeX] + delta;
+        if (sum < Integer.MIN_VALUE) sum = Integer.MIN_VALUE;
+        else if (sum > Integer.MAX_VALUE) sum = Integer.MAX_VALUE;
+        pixels[z][x + y * sizeX] = (int) sum;
     }
 
     @Override
     public void addPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] += (int)value;
+        long delta = clampDelta(Math.round(value));
+        long sum = (long) pixels[z-zMin][x-offsetXY + y * sizeX] + delta;
+        if (sum < Integer.MIN_VALUE) sum = Integer.MIN_VALUE;
+        else if (sum > Integer.MAX_VALUE) sum = Integer.MAX_VALUE;
+        pixels[z-zMin][x-offsetXY + y * sizeX] = (int) sum;
     }
 
     @Override
     public void setPixel(int xy, int z, double value) {
-        pixels[z][xy] = (int)value;
+        pixels[z][xy] = roundAndSaturate(value);
     }
 
     @Override

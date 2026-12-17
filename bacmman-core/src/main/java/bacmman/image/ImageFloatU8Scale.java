@@ -28,6 +28,7 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
 
     final private byte[][] pixels;
     final private double scale;
+    final private double invScale;
 
     /**
      * Builds a new blank image with same properties as {@param properties}
@@ -38,24 +39,28 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
         super(name, properties);
         this.pixels=new byte[sizeZ][sizeXY];
         this.scale = scale;
+        this.invScale = 1 / scale;
     }
-    public ImageFloatU8Scale(String name, int sizeX, int sizeY, int sizeZ, float scale) {
+    public ImageFloatU8Scale(String name, int sizeX, int sizeY, int sizeZ, double scale) {
         super(name, sizeX, sizeY, sizeZ);
         if (sizeZ>0 && sizeX>0 && sizeY>0) this.pixels=new byte[sizeZ][sizeX*sizeY];
         else pixels = null;
         this.scale = scale;
+        this.invScale = 1 / scale;
     }
 
     public ImageFloatU8Scale(String name, int sizeX, byte[][] pixels, double scale) {
         super(name, sizeX, sizeX>0?pixels[0].length/sizeX:0, pixels.length);
         this.pixels=pixels;
         this.scale = scale;
+        this.invScale = 1 / scale;
     }
 
     public ImageFloatU8Scale(String name, int sizeX, byte[] pixels, double scale) {
         super(name, sizeX, sizeX>0?pixels.length/sizeX:0, 1);
         this.pixels=new byte[][]{pixels};
         this.scale = scale;
+        this.invScale = 1 / scale;
     }
     public double getScale() {return scale;}
     public static double getOptimalScale(double... minAndMax) {
@@ -64,6 +69,21 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
         if (min < 0) throw new IllegalArgumentException("Minimum should be positive: min value="+ Utils.format(min, 5));
         if (max <= 0) throw new IllegalArgumentException("Maximum should be strictly positive");
         return 255. / max;
+    }
+    private static byte clampRaw(long raw) {
+        if (raw > 255) return (byte)255;
+        if (raw < 0) return 0;
+        return (byte)raw;
+    }
+    /**
+     * Clamps the raw delta of an add operation to [-2^20, 2^20] so that huge values
+     * (Math.round(1e30*scale) = Long.MAX_VALUE) cannot overflow the long arithmetic
+     */
+    private static long clampDelta(double value, double scale) {
+        long delta = Math.round(value * scale);
+        if (delta > (1 << 20)) return (1 << 20);
+        if (delta < -(1 << 20)) return -(1 << 20);
+        return delta;
     }
     @Override
     public ImageFloatU8Scale getZPlane(int z) {
@@ -76,7 +96,7 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
         }
     }
     @Override public DoubleStream streamPlane(int z) {
-        return IntStream.range(0, sizeXY).mapToDouble(i->(pixels[z][i]&0xff)/scale);
+        return IntStream.range(0, sizeXY).mapToDouble(i->(pixels[z][i]&0xff) * invScale);
     }
     @Override public DoubleStream streamPlane(int z, ImageMask mask, boolean maskHasAbsoluteOffset) {
         if (maskHasAbsoluteOffset) {
@@ -85,7 +105,7 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {
                 if (mask instanceof BlankMask) return this.streamPlane(z);
-                else return IntStream.range(0,sizeXY).mapToDouble(i->mask.insideMask(i, z)?(pixels[z][i]& 0xff)/scale:Double.NaN).filter(v->!Double.isNaN(v));
+                else return IntStream.range(0,sizeXY).mapToDouble(i->mask.insideMask(i, z)?(pixels[z][i]& 0xff) * invScale:Double.NaN).filter(v->!Double.isNaN(v));
             }
             else { // loop within intersection
                 int sX = inter.sizeX();
@@ -94,17 +114,17 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
                 return IntStream.range(0,inter.getSizeXY()).mapToDouble(i->{
                         int x = i%sX+offX;
                         int y = i/sX+offY;
-                        return mask.insideMaskWithOffset(x, y, z+zMin)?(pixels[z][x+y*sizeX-offsetXY]& 0xff)/scale:Double.NaN;}
+                        return mask.insideMaskWithOffset(x, y, z+zMin)?(pixels[z][x+y*sizeX-offsetXY]& 0xff) * invScale:Double.NaN;}
                 ).filter(v->!Double.isNaN(v));
             }
         }
         else { // masks is relative to image
-            if (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>mask.sizeZ()) return DoubleStream.empty();
+            if (!(mask instanceof ImageMask2D) && (z<0 || z>=sizeZ || z-mask.zMin()<0 || z-mask.zMin()>=mask.sizeZ())) return DoubleStream.empty();
             SimpleBoundingBox inter = BoundingBox.getIntersection2D(new SimpleBoundingBox(this).resetOffset(), mask);
             if (inter.isEmpty()) return DoubleStream.empty();
             if (inter.sameBounds(this) && (inter.sameBounds(mask) || (mask instanceof ImageMask2D && inter.sameBounds2D(mask)))) {
                 if (mask instanceof BlankMask) return this.streamPlane(z);
-                else return IntStream.range(0, sizeXY).mapToDouble(i->mask.insideMask(i, z)?(pixels[z][i]& 0xff)/scale:Double.NaN).filter(v->!Double.isNaN(v));
+                else return IntStream.range(0, sizeXY).mapToDouble(i->mask.insideMask(i, z)?(pixels[z][i]& 0xff) * invScale:Double.NaN).filter(v->!Double.isNaN(v));
             }
             else {
                 int sX = inter.sizeX();
@@ -113,66 +133,66 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
                 return IntStream.range(0,inter.getSizeXY()).mapToDouble(i->{
                         int x = i%sX+offX;
                         int y = i/sX+offY;
-                        return mask.insideMaskWithOffset(x, y, z)?(pixels[z][x+y*sizeX]& 0xff)/scale:Double.NaN;}
+                        return mask.insideMaskWithOffset(x, y, z)?(pixels[z][x+y*sizeX]& 0xff) * invScale:Double.NaN;}
                 ).filter(v->!Double.isNaN(v));
             }
         }
     }
     @Override
     public double getPixel(int x, int y, int z) {
-        return (pixels[z][x+y*sizeX]& 0xff)/scale;
+        return (pixels[z][x+y*sizeX]& 0xff) * invScale;
     }
 
     @Override
     public double getPixelLinInterX(int x, int y, int z, float dx) {
-        if (dx==0) return (pixels[z][x + y * sizeX]& 0xff)/scale;
-        return  (pixels[z][x + y * sizeX]& 0xff) * (1-dx) + dx * (pixels[z][x + 1 + y * sizeX]& 0xff)/scale;
+        if (dx==0) return (pixels[z][x + y * sizeX]& 0xff) * invScale;
+        return  ((pixels[z][x + y * sizeX]& 0xff) * (1-dx) + dx * (pixels[z][x + 1 + y * sizeX]& 0xff)) * invScale;
     }
 
     @Override
     public double getPixel(int xy, int z) {
-        return (float)((pixels[z][xy]& 0xff) / scale);
+        return (pixels[z][xy]& 0xff) * invScale;
     }
     
     @Override
     public void setPixel(int x, int y, int z, double value) {
-        pixels[z][x+y*sizeX]=(byte)(value<=0?0:value*scale+0.5);
+        pixels[z][x+y*sizeX]=clampRaw(Math.round(value*scale));
     }
 
     @Override
     public void addPixel(int x, int y, int z, double value) {
-        pixels[z][x+y*sizeX]+=(byte)(value<=0?0:value * scale+0.5);
+        pixels[z][x+y*sizeX]=clampRaw((pixels[z][x+y*sizeX]& 0xff) + clampDelta(value, scale));
     }
 
     @Override
     public void setPixel(int xy, int z, double value) {
-        pixels[z][xy]=(byte)(value<=0?0:value*scale+0.5);
+        pixels[z][xy]=clampRaw(Math.round(value*scale));
     }
     
     public void setPixel(int x, int y, int z, float value) {
-        pixels[z][x+y*sizeX]=(byte)(value<=0?0:value*scale+0.5);
+        pixels[z][x+y*sizeX]=clampRaw(Math.round(value*scale));
     }
 
     public void setPixelWithOffset(int x, int y, int z, float value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] = (byte)(value<=0?0:value*scale+0.5);
+        pixels[z-zMin][x-offsetXY + y * sizeX] = clampRaw(Math.round(value*scale));
     }
     
     @Override
     public void setPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] = (byte)(value<=0?0:value*scale+0.5);
+        pixels[z-zMin][x-offsetXY + y * sizeX] = clampRaw(Math.round(value*scale));
     }
     @Override
     public void addPixelWithOffset(int x, int y, int z, double value) {
-        pixels[z-zMin][x-offsetXY + y * sizeX] += (value<=0?0:value*scale+0.5);
+        pixels[z-zMin][x-offsetXY + y * sizeX] = clampRaw((pixels[z-zMin][x-offsetXY + y * sizeX]& 0xff) + clampDelta(value, scale));
     }
 
     public void setPixel(int xy, int z, float value) {
-        pixels[z][xy]=(byte)(value<=0?0:value*scale+0.5);
+        pixels[z][xy]=clampRaw(Math.round(value*scale));
     }
     
     @Override
     public double getPixelWithOffset(int x, int y, int z) {
-        return (pixels[z-zMin][x-offsetXY + y * sizeX]& 0xff) / scale;
+        return (pixels[z-zMin][x-offsetXY + y * sizeX]& 0xff) * invScale;
     }
 
     @Override
@@ -188,6 +208,10 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
     }
 
     @Override
+    protected boolean encodingParametersEqual(Image other) {
+        return scale == ((ImageFloatU8Scale) other).scale;
+    }
+    @Override
     public boolean floatingPoint() {return true;}
 
     @Override
@@ -198,10 +222,10 @@ public class ImageFloatU8Scale extends ImageFloatingPoint<ImageFloatU8Scale> imp
     @Override
     public void invert() {
         double[] minAndMax = this.getMinAndMax(null);
-        short off = (short) (minAndMax[1] / scale);
+        long offRaw = Math.round(minAndMax[1] * scale);
         for (int z = 0; z < sizeZ; z++) {
             for (int xy = 0; xy<sizeXY; ++xy) {
-                pixels[z][xy] = (byte) (off - pixels[z][xy]);
+                pixels[z][xy] = clampRaw(offRaw - (pixels[z][xy]& 0xff));
             }
         }
     }
