@@ -251,19 +251,16 @@ public class InputImagesImpl implements InputImages {
             IntConsumer ex = f -> {
                 if (!tempCheckPoint || ((imageF[f].imageOpened() || imageF[f].hasHighMemoryTransformations() || imageF[f].hasApplyDirectlyTransformations()) && (imageF[f].modified() || imageF[f].hasTransformations()))) {
                     try {
-                        imageF[f].getImage();
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
-                    }
-                    try {
-                        imageF[f].saveImage(tempCheckPoint);
+                        imageF[f].openAndSave(tempCheckPoint); // atomic: eviction / flush could otherwise free the image in between
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }
                 }
                 if (close) {
                     imageF[f].freeMemory();
-                    lastUsedImages.remove(new UnaryPair<>(c, f));
+                    synchronized (lastUsedImages) {
+                        lastUsedImages.remove(new UnaryPair<>(c, f));
+                    }
                 }
                 if (f%100==0) System.gc();
             };
@@ -290,24 +287,21 @@ public class InputImagesImpl implements InputImages {
             int nImagesToFree = Math.min(lastUsedImages.size()-1, (int) (maxImages * toFree * 1.1) ); // convert in number of images
             //if (nImagesToFree>0) logger.debug("free memory: proportion to free: {} used: {}/{} nImages to free {}/{}, usage per image: {}/{} max images: {}", toFree, Utils.getMemoryUsageProportion(), memoryProportionLimit, nImagesToFree, lastUsedImages.size(), imageSize/(1000d*1000d), Utils.getTotalMemory()/(1000*1000), maxImages);
             int freed = 0;
-            while(freed<nImagesToFree && lastUsedImages.size()>1) {
+            int n = lastUsedImages.size() - 1; // the last one (just used) is kept
+            List<UnaryPair<Integer>> inUse = new ArrayList<>();
+            for (int i = 0; i<n && freed<nImagesToFree; ++i) {
                 UnaryPair<Integer> p = lastUsedImages.pollFirst();
                 if (p == null) break;
-                InputImage image = imageCT[p.key][p.value];
-                synchronized (image) {
-                    if (image.imageOpened()) {
-                        if (image.modified()) {
-                            try {
-                                image.saveImage(true);
-                            } catch (IOException e) {
-                                throw new RuntimeException(e);
-                            }
-                        }
-                        image.freeMemory();
-                        ++freed;
-                    }
+                int res;
+                try {
+                    res = imageCT[p.key][p.value].tryFreeMemory(); // non-blocking: images in use are skipped (blocking could deadlock, see InputImage.lock)
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
                 }
+                if (res == InputImage.FREED) ++freed;
+                else if (res == InputImage.IN_USE) inUse.add(p);
             }
+            lastUsedImages.addAll(inUse); // in use: considered as most recently used
             System.gc();
             //logger.debug("after free memory: memory used: {}/{} remaining images: {}", Utils.getMemoryUsageProportion(), memoryProportionLimit, lastUsedImages.size());
         }
@@ -354,7 +348,9 @@ public class InputImagesImpl implements InputImages {
                 }
             }
         }
-        lastUsedImages.clear();
+        synchronized (lastUsedImages) {
+            lastUsedImages.clear();
+        }
     }
 
 }
