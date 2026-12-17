@@ -59,6 +59,25 @@ public class TestEncodingSafety {
     }
 
     @Test
+    public void testPasteIntoAssemblyTypeOfOtherByteCount() { // kymograph: 16-bit scaled frames pasted into a float image
+        ImageFloat16Scale f0 = frame(0, 100), f1 = frame(500, 1000);
+        Image kymo = Image.createEmptyImage("kymo", TypeConverter.assemblyType(f0), new SimpleImageProperties(new SimpleBoundingBox(0, 3, 0, 0, 0, 0), 1, 1));
+        Image.pasteImage(f0, kymo, new SimpleOffset(0, 0, 0));
+        Image.pasteImage(f1, kymo, new SimpleOffset(2, 0, 0));
+        assertEquals(f0.getPixel(1, 0, 0), kymo.getPixel(1, 0, 0), 1e-4);
+        assertEquals(f1.getPixel(0, 0, 0), kymo.getPixel(2, 0, 0), 1e-4);
+        assertEquals(f1.getPixel(1, 0, 0), kymo.getPixel(3, 0, 0), 1e-4);
+        // view of a region only
+        Image kymo2 = Image.createEmptyImage("kymo2", TypeConverter.assemblyType(f1), new SimpleImageProperties(new SimpleBoundingBox(0, 0, 0, 0, 0, 0), 1, 1));
+        Image.pasteImageView(f1, kymo2, null, new SimpleBoundingBox(1, 1, 0, 0, 0, 0));
+        assertEquals(f1.getPixel(1, 0, 0), kymo2.getPixel(0, 0, 0), 1e-4);
+        // masked paste
+        ImageFloat kymo3 = new ImageFloat("kymo3", 2, 1, 1);
+        Image.pasteImage(f1, new BlankMask(2, 1, 1), kymo3, null);
+        assertEquals(f1.getPixel(0, 0, 0), kymo3.getPixel(0, 0, 0), 1e-4);
+    }
+
+    @Test
     public void testPasteImageSameEncodingIsExact() {
         ImageFloat16Scale f0 = frame(0, 100);
         ImageFloat16Scale dest = f0.newImage("dest", new SimpleImageProperties(new SimpleBoundingBox(0, 3, 0, 0, 0, 0), 1, 1));

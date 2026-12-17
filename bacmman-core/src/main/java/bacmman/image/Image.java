@@ -39,9 +39,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
     public final static Logger logger = LoggerFactory.getLogger(Image.class);
 
     public static void pasteImage(Image source, ImageMask sourceMask, Image dest, Offset offset) {
-        if (source.byteCount()!= dest.byteCount() || source.floatingPoint() != dest.floatingPoint()) {
-            throw new IllegalArgumentException("Paste Image: source and destination should be of the same type (source: " + source.getClass().getSimpleName() + " destination: " + dest.getClass().getSimpleName() + ")");
-        }
+        // any types: raw arrays are copied only between images with the same encoding (sameEncoding), otherwise values are decoded and re-encoded
         if (offset == null) {
             offset = new MutableBoundingBox(0, 0, 0);
         }
@@ -61,9 +59,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
      * (dest saturates values outside its range).
      */
     public static void pasteImage(Image source, Image dest, Offset offset) {
-        if (source.byteCount()!= dest.byteCount() || source.floatingPoint() != dest.floatingPoint()) {
-            throw new IllegalArgumentException("Paste Image: source and destination should be of the same type (source: " + source.getClass().getSimpleName() + " destination: " + dest.getClass().getSimpleName() + ")");
-        }
+        // any types: raw arrays are copied only between images with the same encoding (sameEncoding), otherwise values are decoded and re-encoded
         if (offset == null) {
             offset = new MutableBoundingBox(0, 0, 0);
         }
@@ -97,9 +93,7 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
     }
 
     public static void pasteImageView(Image source, Image dest, Offset destinationOffset, BoundingBox sourceView) {
-        if (source.byteCount()!= dest.byteCount() || source.floatingPoint() != dest.floatingPoint() ) {
-            throw new IllegalArgumentException("Paste Image: source and destination should be of the same type (source: " + source.getClass().getSimpleName() + " destination: " + dest.getClass().getSimpleName() + ")");
-        }
+        // any types: raw arrays are copied only between images with the same encoding (sameEncoding), otherwise values are decoded and re-encoded
         if (destinationOffset == null) {
             destinationOffset = new MutableBoundingBox(0, 0, 0);
         }
