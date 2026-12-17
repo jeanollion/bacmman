@@ -130,7 +130,8 @@ public class ImageView<I extends Image<I>> extends Image<ImageView<I>> {
 
     @Override
     public void invert() {
-        // invert only the voxels of this view, using min/max computed over the view
+        // invert only the voxels of this view, using min/max computed over the view. Values are re-encoded in the source's encoding:
+        // for an ImageFloat16Scale source with offset > 0, inverted values below the offset saturate
         double[] minAndMax = getMinAndMax(null);
         double off = minAndMax[1];
         for (int z = 0; z < sizeZ; ++z) {

@@ -7,7 +7,12 @@ import java.io.IOException;
 
 public abstract class DiskBackedImage<I extends Image<I>> extends Image<I> {
     public final static Logger logger = LoggerFactory.getLogger(DiskBackedImage.class);
-    final protected I imageType;
+    /**
+     * type used to decode the raw values written to disk: it must follow the encoding parameters of the image (e.g. the
+     * scale / offset of an ImageFloat16Scale, which invert() and multiply() change without touching the raw values):
+     * updated each time the image is written to disk
+     */
+    volatile protected I imageType;
     protected DiskBackedImageManager manager;
     final protected boolean writable;
     volatile protected boolean modified;
@@ -41,6 +46,13 @@ public abstract class DiskBackedImage<I extends Image<I>> extends Image<I> {
 
     public I getImageType() {
         return imageType;
+    }
+
+    /**
+     * Sets the stored type from {@param image}, whose raw values are (or are being) written to disk
+     */
+    protected void updateImageType(I image) {
+        this.imageType = Image.copyType(image);
     }
 
     public long heapMemory() {

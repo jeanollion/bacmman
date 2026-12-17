@@ -14,6 +14,15 @@ public class SimpleDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I
         this.image = image;
     }
 
+    /**
+     * @return the type of the loaded image (current encoding parameters) or, if not loaded, the type of the raw values stored on disk
+     */
+    @Override
+    public I getImageType() {
+        I im = image;
+        return im != null ? Image.copyType(im) : imageType;
+    }
+
     public long usedHeapMemory() {
         if (image!=null) return heapMemory();
         else return 0L;
@@ -26,6 +35,7 @@ public class SimpleDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I
                 if (image !=null) {
                     if (modified && storeIfModified) {
                         manager.storeDiskBackedImage(this);
+                        updateImageType(image); // the raw values on disk are decoded with the current encoding parameters
                         modified = false;
                     }
                     image = null;
@@ -204,7 +214,7 @@ public class SimpleDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I
 
     @Override
     public I newImage(String name, ImageProperties properties) {
-        return imageType.newImage(name, properties);
+        return getImageType().newImage(name, properties);
     }
 
     @Override

@@ -23,6 +23,15 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
         this.image = image;
     }
 
+    /**
+     * @return the type of the loaded image (current encoding parameters) or, if not loaded, the type used to stitch the tiles
+     */
+    @Override
+    public I getImageType() {
+        I im = image;
+        return im != null ? Image.copyType(im) : imageType;
+    }
+
     public Stream<DiskBackedImage<I>> streamTiles() {
         if (tilingImage) synchronized (tileLock) { } // wait for tiling to finish
         DiskBackedImage<I>[][][] t = tilesZYX;
@@ -147,6 +156,7 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
                         }
                         if (tilesZYX != null) modified = false;
                     }
+                    if (tilesZYX != null) updateImageType(image); // the tiles hold the raw values of the image: stitched with its current encoding parameters
                     if (tilesZYX != null || !storeIfModified) image = null;
                     if (tilesZYX != null) { // free tiles memory
                         IOException[] e = new IOException[1];
@@ -294,7 +304,7 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
 
     @Override
     public I newImage(String name, ImageProperties properties) {
-        return imageType.newImage(name, properties);
+        return getImageType().newImage(name, properties);
     }
 
     @Override
@@ -361,15 +371,27 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
                 modified = true;
             }
         } else throw new RuntimeException("Image not writable");
-        if (image != null) image.invert();
+        if (tilingImage) synchronized (tileLock) { } // wait for tiling to finish
+        // the maximum of the whole image: inverting each tile with its own maximum would give a different result in each tile
+        I im = image;
+        double max = im != null ? im.getMinAndMax(null)[1] : streamTiles().mapToDouble(t -> t.getMinAndMax(null)[1]).max().orElse(0);
+        if (im != null) invert(im, max);
         if (tilesZYX != null) {
-            if (tilingImage) synchronized (tileLock) { } // wait for tiling to finish
-            for (int z = 0; z< tilesZYX.length; ++z) {
-                for (int y = 0; y< tilesZYX[0].length; ++y) {
-                    for (int x = 0; x< tilesZYX[0][0].length; ++x) {
-                        tilesZYX[z][y][x].invert();
-                    }
-                }
+            streamTiles().forEach(t -> {
+                invert(t.getImage(), max);
+                t.setModified(true);
+            });
+        }
+        // encoding parameters may have changed (ImageFloat16Scale): the type used to stitch the tiles follows them
+        if (im != null) updateImageType(im);
+        else if (tilesZYX != null) updateImageType(tilesZYX[0][0][0].getImage());
+    }
+
+    private static void invert(Image image, double max) {
+        if (image instanceof ImageFloat16Scale) ((ImageFloat16Scale)image).invert(max); // parameters only, no loss
+        else {
+            for (int z = 0; z < image.sizeZ(); ++z) {
+                for (int xy = 0; xy < image.sizeXY(); ++xy) image.setPixel(xy, z, max - image.getPixel(xy, z));
             }
         }
     }

@@ -215,4 +215,64 @@ public class TestEncodingSafety {
         assertFalse(Image.sameEncoding(new ImageFloatU8Scale("a", 1, 1, 1, 2), new ImageFloatU8Scale("b", 1, 1, 1, 3)));
         assertFalse(Image.sameEncoding(new ImageFloat8Scale("a", 1, 1, 1, 2), new ImageFloat8Scale("b", 1, 1, 1, 3)));
     }
+
+    // ---- encoding parameters changed after a disk-backed image copied its type ----
+
+    @Test
+    public void testDiskBackedInvertSurvivesSwapToDisk() throws Exception {
+        DiskBackedImageManager manager = new DiskBackedImageManagerImpl(DiskBackedImageManagerImpl.getDefaultTempDir().toString());
+        try {
+            ImageFloat16Scale f = frame(10, 100);
+            DiskBackedImage<ImageFloat16Scale> d = manager.createDiskBackedImage(f, true, false);
+            assertTrue(d instanceof SimpleDiskBackedImage);
+            d.invert(); // as the Invert pre-filter does in place
+            assertTrue("type reports the current encoding", Image.sameEncoding(d, d.getImage()));
+            assertEquals(90, d.getPixel(0, 0, 0), 1e-9);
+            assertEquals(0, d.getPixel(1, 0, 0), 1e-9);
+            d.freeMemory(true); // swapped to disk, then reloaded
+            assertFalse(d.isOpen());
+            assertEquals(90, d.getPixel(0, 0, 0), 1e-9);
+            assertEquals(0, d.getPixel(1, 0, 0), 1e-9);
+        } finally {
+            manager.clear(true);
+        }
+    }
+
+    private static Image gradient(Image type, int sizeX, int sizeY, double offset) {
+        ImageFloat values = new ImageFloat("g", sizeX, sizeY, 1);
+        for (int y = 0; y < sizeY; ++y) for (int x = 0; x < sizeX; ++x) values.setPixel(x, y, 0, offset + x + 3 * y);
+        return TypeConverter.convertToClassOf(values, type);
+    }
+
+    @Test
+    public void testTiledInvertUsesGlobalMaximum() throws Exception {
+        int targetTileSize = TiledDiskBackedImage.targetTileSize;
+        TiledDiskBackedImage.targetTileSize = 64; // several tiles with different maxima
+        DiskBackedImageManager manager = new DiskBackedImageManagerImpl(DiskBackedImageManagerImpl.getDefaultTempDir().toString());
+        try {
+            for (Image type : new Image[]{new ImageFloat16Scale("", 0, 0, 0, 1), new ImageShort("", 0, 0, 0), new ImageFloat("", 0, 0, 0)}) {
+                for (boolean tiledBeforeInvert : new boolean[]{true, false}) {
+                    Image source = gradient(type, 20, 20, 50);
+                    double max = source.getMinAndMax(null)[1];
+                    double tol = source instanceof ImageFloat16Scale ? 2 * (max - 50) / 65535 : 1e-6;
+                    TiledDiskBackedImage tiled = new TiledDiskBackedImage(source.duplicate("t"), manager, true);
+                    tiled.setModified(true);
+                    if (tiledBeforeInvert) {
+                        tiled.freeMemory(true); // tiles written to disk, image released
+                        assertFalse(tiled.isOpen());
+                        assertTrue(tiled.streamTiles().count() > 1);
+                    }
+                    tiled.invert();
+                    tiled.freeMemory(true); // to disk
+                    String msg = type.getClass().getSimpleName() + (tiledBeforeInvert ? " tiled before invert" : " tiled after invert");
+                    for (int y = 0; y < 20; ++y) for (int x = 0; x < 20; ++x) {
+                        assertEquals(msg + " x=" + x + " y=" + y, max - source.getPixel(x, y, 0), tiled.getPixel(x, y, 0), tol);
+                    }
+                }
+            }
+        } finally {
+            TiledDiskBackedImage.targetTileSize = targetTileSize;
+            manager.clear(true);
+        }
+    }
 }

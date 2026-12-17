@@ -265,8 +265,14 @@ public class ImageFloat16Scale extends ImageFloatingPoint<ImageFloat16Scale> imp
      */
     @Override
     public void invert() {
-        double[] minAndMax = this.getMinAndMax(null);
-        double max = minAndMax[1];
+        invert(this.getMinAndMax(null)[1]);
+    }
+
+    /**
+     * Inverts every pixel value relatively to {@param max} (new value = max - value) by changing the affine parameters only
+     * (see {@link #invert()}); used when the maximum is computed over a larger image (e.g. all the tiles of a tiled image)
+     */
+    public void invert(double max) {
         offset = max - offset;
         invScale = -invScale;
         scale = -scale;
