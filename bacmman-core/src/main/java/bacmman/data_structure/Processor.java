@@ -137,7 +137,13 @@ public class Processor {
         if (dao.isReadOnly()) throw new IOException("Position: "+position.getName()+" is read-only (locked by another process?): cannot delete existing objects before pre-processing");
         if (deleteObjects) dao.erase();
         images.deleteFromDAO(); // eraseAll images if existing in imageDAO
+        // delete the stored pre-processed images of both formats and re-create the image DAOs and input images: the new
+        // images are written in the storage selected in the pre-processing chain, in an empty store (Zarr)
+        position.erasePreProcessedImages();
+        images = position.getInputImages();
+        images.setMemoryProportionLimit(memoryLimit);
         setTransformations(position, memoryLimit, pcb); // perform pre-processing
+        position.flushPreProcessedImages(); // write the frames buffered by the storage (ZarrImageDAO buffers the frames of a compressed multi-frame chunk)
         position.recomputeSizeZ(); // set sizeZC
         checkPreProcessedImageSizeXY(position);
         if (pcb!=null) pcb.incrementSubTask();

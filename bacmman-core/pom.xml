@@ -118,6 +118,11 @@
             <version>5.5.13.4</version>
             <scope>compile</scope>
         </dependency>
+        <dependency>
+            <!-- version managed by the pom-scijava import of the root pom (1.5.7-4) -->
+            <groupId>com.github.luben</groupId>
+            <artifactId>zstd-jni</artifactId>
+        </dependency>
     </dependencies>
     <repositories>
         <repository>

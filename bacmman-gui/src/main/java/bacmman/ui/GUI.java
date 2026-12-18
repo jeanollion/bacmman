@@ -5530,6 +5530,30 @@ public class GUI extends javax.swing.JFrame implements ProgressDisplay {
                 openPP.setEnabled(singlePosition && !db.getExperiment().getPosition(position).getImageDAO().isEmpty());
             }, null);
             menu.add(openPP);
+            Action convertPP = new AbstractAction("Convert Pre-processed Images to Selected Storage") {
+                @Override
+                public void actionPerformed(ActionEvent e) {
+                    List<String> toConvert = getSelectedPositions(true); // all positions if none selected
+                    // the target storage is selected per position (pre-processing chain): name it if all the selected positions share the same target
+                    java.util.Set<String> targets = new java.util.TreeSet<>();
+                    for (String pos : toConvert) targets.add(db.getExperiment().getPosition(pos).getPreProcessingChain().getPreProcessedImageStorage().useZarrStorage() ? "Zarr" : "TIFF");
+                    String targetText = targets.size() == 1 ? "to " + targets.iterator().next() + " storage" : "to the storage selected in the pre-processing of each position";
+                    if (!Utils.promptBoolean("Convert the pre-processed images of " + (toConvert.size() > 1 ? toConvert.size() + " positions" : "position " + toConvert.get(0)) + " " + targetText + " ?", INSTANCE)) return;
+                    DefaultWorker.executeSingleTask(() -> {
+                        for (String pos : toConvert) {
+                            try {
+                                PreProcessedImageConverter.convert(db.getExperiment().getPosition(pos), ProgressCallback.get(GUI.this));
+                            } catch (Throwable t) {
+                                String msg = "Could not convert the pre-processed images of position " + pos + ": " + t.getMessage();
+                                logger.error(msg, t);
+                                setMessage(msg);
+                            }
+                        }
+                    }, GUI.this);
+                }
+            };
+            convertPP.setEnabled(!running);
+            menu.add(convertPP);
             menu.add(new JSeparator());
 
             Action delete = new AbstractAction("Delete") {

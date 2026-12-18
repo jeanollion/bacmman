@@ -108,6 +108,8 @@ public abstract class Image<I extends Image<I>> extends SimpleImageProperties<I>
         }
         if (source instanceof TiledDiskBackedImage) { // avoid getting pixel array, instead iterate over tiles
             ((TiledDiskBackedImage)source).pasteView(dest, destinationOffset, sourceView);
+        } else if (source instanceof LazyTiledImage) { // only the tiles intersecting the view are read
+            ((LazyTiledImage)source).pasteView(dest, destinationOffset, sourceView);
         } else if (!sameEncoding(source, dest)) { // raw values cannot be copied: decode and re-encode each value
             final int dX = destinationOffset.xMin() - sourceView.xMin(), dY = destinationOffset.yMin() - sourceView.yMin(), dZ = destinationOffset.zMin() - sourceView.zMin();
             for (int z = sourceView.zMin(); z <= sourceView.zMax(); ++z) {

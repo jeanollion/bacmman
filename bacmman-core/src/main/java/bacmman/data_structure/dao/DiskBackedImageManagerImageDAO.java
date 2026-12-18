@@ -133,6 +133,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
 
     @Override
     public <I extends Image<I>> I openImageContent(DiskBackedImage<I> fmi) throws IOException {
+        if (fmi instanceof LazyTiledImage) throw new IOException("LazyTiledImage content is loaded tile by tile from the source DAO, not through the manager");
         I res;
         UnaryPair<Integer> key = openImagesRev.get(fmi);
         if (useTmpStorage(fmi) || key == null) {
@@ -152,6 +153,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
 
     @Override
     public <I extends Image<I>> void storeDiskBackedImage(DiskBackedImage<I> fmi) throws IOException {
+        if (fmi instanceof LazyTiledImage) throw new IOException("LazyTiledImage is never stored: its content comes from the source DAO");
         UnaryPair<Integer> key = openImagesRev.get(fmi);
         if (key == null) writeToTmpStorage(fmi);
         else if (fmi.isOpen()) writePreProcessedImage(fmi, key.key, key.value);
@@ -263,8 +265,21 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
         DiskBackedImageMemoryGuard.unregister(this);
         stopDaemon();
         clear(true);
+        if (imageDAO!=null) {
+            try {
+                imageDAO.flush(); // best-effort: write the frames held in a write buffer of the source DAO (e.g. ZarrImageDAO)
+            } catch (IOException e) {
+                logger.warn("could not flush the source DAO of position {} on close: {}", position, e.getMessage());
+            }
+        }
         try { Runtime.getRuntime().removeShutdownHook(shutdownHook); } catch (IllegalStateException ignored) { } // already shutting down
 
+    }
+
+    /** write the frames held in a write buffer of the source DAO (e.g. the compressed multi-frame chunks of ZarrImageDAO) */
+    @Override
+    public void flush() throws IOException {
+        if (imageDAO!=null) imageDAO.flush(); // the manager may be used without a source DAO (temp-storage path)
     }
 
     @Override
@@ -346,6 +361,19 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
             synchronized (openImages) {
                 im = openImages.get(key);
                 if (im == null) {
+                    int[] tileSize = imageDAO.getPartialReadTileSize(channelImageIdx);
+                    if (tileSize != null) {
+                        Image type = imageDAO.getPreProcessedImageType(channelImageIdx, timePoint); // null: frame not written -> fall through to the regular path (FileNotFoundException)
+                        if (type != null) {
+                            im = createLazyTiledImage(channelImageIdx, timePoint, tileSize, type);
+                            openImages.put(key, im);
+                            openImagesRev.put(im, key);
+                            synchronized (queue) { // same registration as the SimpleDiskBackedImage created below
+                                queue.add(im);
+                            }
+                            return im;
+                        }
+                    }
                     Image source = imageDAO.openPreProcessedImage(channelImageIdx, timePoint);
                     im = createDiskBackedImage(source, false, false);
                     im.setModified( useTmpStorage(im) ); // if !useTmpStorage -> already stored in source imageDAO
@@ -355,6 +383,30 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
             }
         }
         return im;
+    }
+
+    /**
+     * Lazy image of a pre-processed frame that the source DAO can read region by region (tile size != null):
+     * the content is loaded tile by tile from bounded reads of the source DAO, never written.
+     */
+    protected DiskBackedImage createLazyTiledImage(int channelImageIdx, int timePoint, int[] tileSize, Image type) throws IOException {
+        BlankMask props = imageDAO.getPreProcessedImageProperties(channelImageIdx);
+        final int c = channelImageIdx;
+        final int t = timePoint;
+        String name = "preProcessed_" + position + "_c" + channelImageIdx + "_t" + timePoint;
+        DiskBackedImage[] self = new DiskBackedImage[1];
+        LazyTiledImage.BoundedLoader boundedLoader = bounds -> { touch(self[0]); return imageDAO.openPreProcessedImage(c, t, bounds); };
+        LazyTiledImage.FullLoader fullLoader = () -> { touch(self[0]); return imageDAO.openPreProcessedImage(c, t); };
+        self[0] = new LazyTiledImage(name, props, type, tileSize, boundedLoader, fullLoader, this);
+        return self[0];
+    }
+
+    /** puts {@param image} at the end of the eviction queue (most recently used), if it is queued */
+    protected void touch(DiskBackedImage image) {
+        if (image == null) return;
+        synchronized (queue) {
+            if (queue.remove(image)) queue.add(image);
+        }
     }
 
     @Override
@@ -387,6 +439,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
         else imageDAO.writePreProcessedImage(image, channelImageIdx, timePoint);
         DiskBackedImage im = openImages.get(getKey(channelImageIdx, timePoint));
         if (im != null) {
+            if (im instanceof LazyTiledImage) ((LazyTiledImage) im).invalidate(); // the next access re-reads the new data from the store
             im.setModified(false);
             synchronized (queue) { // put at end of queue
                 queue.remove(im);

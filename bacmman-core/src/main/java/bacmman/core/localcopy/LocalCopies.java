@@ -27,6 +27,7 @@ import bacmman.core.localcopy.DatasetSync.Plan;
 import bacmman.core.localcopy.DatasetSync.Root;
 import bacmman.ui.PropertyUtils;
 import bacmman.ui.logger.ProgressDisplay;
+import bacmman.data_structure.dao.ZarrImageDAO;
 import bacmman.utils.JSONUtils;
 import bacmman.utils.LockFile;
 import bacmman.data_structure.dao.PersistentMasterDAOImpl;
@@ -975,6 +976,11 @@ public class LocalCopies {
         String preProcessed(String position) {
             return (prefix.isEmpty() ? "" : prefix + "/") + position + "/pre_processed";
         }
+        /** paths of the pre-processed images of a position: the TIFF folder and the Zarr store ({@link ZarrImageDAO#STORE_DIR_NAME}) */
+        List<String> preProcessedAll(String position) {
+            String base = prefix.isEmpty() ? "" : prefix + "/";
+            return Arrays.asList(base + position + "/pre_processed", base + position + "/" + ZarrImageDAO.STORE_DIR_NAME);
+        }
     }
 
     /**
@@ -984,15 +990,16 @@ public class LocalCopies {
         if (copy.options.copyPreProcessedImages || loc == null) return;
         Map<String, FileState[]> m = manifest.get(loc.root.id);
         for (String p : copy.localPreProcessed) {
-            String prefix = loc.preProcessed(p);
-            if (m.keySet().stream().anyMatch(k -> k.startsWith(prefix + "/"))) continue; // already synchronized
-            Path dir = loc.root.original.resolve(prefix);
-            if (!Files.isDirectory(dir)) continue;
-            try (Stream<Path> files = Files.walk(dir)) {
-                for (Path f : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
-                    String rel = rel(loc.root.original, f);
-                    if (loc.root.isExcluded(rel, false)) continue;
-                    m.put(rel, new FileState[]{DatasetSync.FileState.of(f), FileState.ABSENT});
+            for (String prefix : loc.preProcessedAll(p)) { // TIFF folder and Zarr store, recorded independently
+                if (m.keySet().stream().anyMatch(k -> k.startsWith(prefix + "/"))) continue; // already synchronized
+                Path dir = loc.root.original.resolve(prefix);
+                if (!Files.isDirectory(dir)) continue;
+                try (Stream<Path> files = Files.walk(dir)) {
+                    for (Path f : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
+                        String rel = rel(loc.root.original, f);
+                        if (loc.root.isExcluded(rel, false)) continue;
+                        m.put(rel, new FileState[]{DatasetSync.FileState.of(f), FileState.ABSENT});
+                    }
                 }
             }
         }
@@ -1134,12 +1141,13 @@ public class LocalCopies {
     }
 
     /**
-     * @return folder of pre-processed images containing the file {@param path} ({@code ...<position>/pre_processed}), null if it is not a pre-processed image
+     * @return folder of pre-processed images containing the file {@param path} ({@code ...<position>/pre_processed} or
+     * {@code ...<position>/pre_processed.zarr}), null if it is not a pre-processed image
      */
     static String getPreProcessedFolder(String path) {
         String[] seg = path.split("/");
         for (int i = seg.length - 2; i >= 1; --i) {
-            if (seg[i].equals("pre_processed")) return String.join("/", Arrays.copyOfRange(seg, 0, i + 1));
+            if (seg[i].equals("pre_processed") || seg[i].equals(ZarrImageDAO.STORE_DIR_NAME)) return String.join("/", Arrays.copyOfRange(seg, 0, i + 1));
         }
         return null;
     }
@@ -1323,7 +1331,7 @@ public class LocalCopies {
         }
         if (!copy.options.copyPreProcessedImages) { // pre-processed images are read from the original, except for positions pre-processed in the local copy
             for (String p : xp.getPositionsAsString()) {
-                if (!copy.localPreProcessed.contains(p)) loc.root.exclude(loc.preProcessed(p));
+                if (!copy.localPreProcessed.contains(p)) for (String pp : loc.preProcessedAll(p)) loc.root.exclude(pp);
             }
         }
         if (isInside(images, orig) && !images.equals(out) && isInside(out, images)) logger.warn("Output folder inside the image output folder: not supported by local copies");
@@ -1375,7 +1383,8 @@ public class LocalCopies {
             this.toLocal = toLocal;
         }
         /**
-         * Pre-processed images of a position ({@code <position>/pre_processed/...}) are grouped in a single change
+         * Pre-processed images of a position ({@code <position>/pre_processed/...} or {@code <position>/pre_processed.zarr/...})
+         * are grouped in a single change (one group per folder)
          */
         static List<Change> groupPreProcessedImages(List<Change> changes) {
             List<Change> res = new ArrayList<>();

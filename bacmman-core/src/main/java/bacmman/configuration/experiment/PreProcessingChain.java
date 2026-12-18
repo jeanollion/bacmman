@@ -43,6 +43,7 @@ public class PreProcessingChain extends ContainerParameterImpl<PreProcessingChai
     ConditionalParameter<Boolean> imageScaleCond = new ConditionalParameter<>(useImageScale).setActionParameters(false, scaleXY, scaleZ);
     BoundedNumberParameter frameDuration= new BoundedNumberParameter("Time Step", 5, 1, 0, null).setHint("Time between two frames. This parameter is used only when the time step cannot be found in the image metadata");
     IntervalParameter trimFrames = new IntervalParameter("Trim Frames", 0, 0, 0, 0, 0).setHint("Frame interval (inclusive) to be pre-processed. [0;0] = no trimming");
+    PreProcessedImageStorage imageStorage = new PreProcessedImageStorage();
     SimpleListParameter<TransformationPluginParameter<Transformation>> transformations = new SimpleListParameter<>("Pre-Processing pipeline", new TransformationPluginParameter<>("Transformation", Transformation.class, false));
     final boolean template;
     String configID;
@@ -56,6 +57,7 @@ public class PreProcessingChain extends ContainerParameterImpl<PreProcessingChai
         res.put("useImageScale", useImageScale.toJSONEntry());
         res.put("frameDuration", frameDuration.toJSONEntry());
         res.put("trimFrames", trimFrames.toJSONEntry());
+        res.put("imageStorage", imageStorage.toJSONEntry());
         res.put("transformations", transformations.toJSONEntry());
         if (configID!=null) {
             res.put(ConfigIDAware.key, ConfigIDAware.storedLink(this, getConfigID()));
@@ -77,6 +79,7 @@ public class PreProcessingChain extends ContainerParameterImpl<PreProcessingChai
         useImageScale.initFromJSONEntry(jsonO.get("useImageScale"));
         frameDuration.initFromJSONEntry(jsonO.get("frameDuration"));
         if (jsonO.containsKey("trimFrames")) trimFrames.initFromJSONEntry(jsonO.get("trimFrames"));
+        if (jsonO.containsKey("imageStorage")) imageStorage.initFromJSONEntry(jsonO.get("imageStorage")); // configurations saved before this parameter: TIFF default. Like the other non-transformation parameters, it is loaded even on partial init (partial init only skips the transformations)
         if (!partialInit) transformations.initFromJSONEntry(jsonO.get("transformations"));
         if (jsonO.containsKey(ConfigIDAware.key)) configID = (String)jsonO.get(ConfigIDAware.key);
         if (jsonO.containsKey(ConfigIDAware.autoUpdateKey)) autoUpdate.initFromJSONEntry(jsonO.get(ConfigIDAware.autoUpdateKey));
@@ -145,13 +148,17 @@ public class PreProcessingChain extends ContainerParameterImpl<PreProcessingChai
     public double getScaleXY() {return scaleXY.getValue().doubleValue();}
     public double getScaleZ() {return scaleZ.getValue().doubleValue();}
     public double getFrameDuration() {return frameDuration.getValue().doubleValue();}
+    /** @return the storage of the pre-processed images of this chain (TIFF or Zarr, chunk layout, compression) */
+    public PreProcessedImageStorage getPreProcessedImageStorage() {
+        return imageStorage;
+    }
     public void setFrameDuration(double frameDuration) {
         this.frameDuration.setValue(frameDuration);
     }
     @Override
     protected void initChildList() {
         //logger.debug("PreProc chain: {}, init list..", name);
-        super.initChildren(imageScaleCond, transformations, trimFrames, frameDuration);
+        super.initChildren(imageScaleCond, imageStorage, transformations, trimFrames, frameDuration);
     }
     
     public List<TransformationPluginParameter<Transformation>> getTransformations(boolean onlyActivated) {

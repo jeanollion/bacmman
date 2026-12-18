@@ -32,6 +32,7 @@ import bacmman.data_structure.SegmentedObject;
 import static bacmman.data_structure.SegmentedObjectUtils.setTrackLinks;
 import bacmman.image.BlankMask;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ import java.util.List;
 
 import bacmman.data_structure.dao.DiskBackedImageManagerImageDAO;
 import bacmman.utils.JSONUtils;
+import bacmman.utils.Utils;
 import org.json.simple.JSONObject;
 
 import java.util.Map;
@@ -160,6 +162,36 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
         createImageDAO();
         return imageDAO;
     }
+
+    /** Write to disk the pre-processed images held in a write buffer by the DAOs of this position (ZarrImageDAO
+     * buffers the frames of a compressed multi-frame chunk block until they are all written or flushed): called when
+     * the pre-processing of the position ends, so that any later DAO instance reads all the frames from disk. */
+    public void flushPreProcessedImages() throws IOException {
+        if (imageDAO != null) imageDAO.flush();
+        // the pre-processing writes through the original DAO (which may not be the source of the image manager DAO)
+        if (originalImageDAO != null && (imageDAO == null || imageDAO.getSourceImageDAO() != originalImageDAO)) originalImageDAO.flush();
+    }
+    /**
+     * Deletes the stored pre-processed images of this position in both storage formats (TIFF folder and Zarr store)
+     * and releases its pre-processed image DAOs and input images, so that they are re-created with the storage selected
+     * in the pre-processing chain. Called before the position is pre-processed: the new images are written in the
+     * selected format (otherwise the DAO falls back to the format that holds the existing images), and a Zarr store
+     * starts empty (its shards are append-only for compressed chunks: re-written frames would leave unused bytes).
+     * Does nothing if the pre-processed images are read from the original of a local copy.
+     */
+    public void erasePreProcessedImages() {
+        String redirected = bacmman.core.localcopy.LocalCopies.getPreProcessedImageDirectory(getExperiment().getPath(), getName());
+        if (redirected != null) {
+            logger.warn("pre-processed images of position {} are read from the original of a local copy ({}): not erased", getName(), redirected);
+            return;
+        }
+        freeMemoryImages(false, true); // close the open images and shard files before deleting them
+        String dir = getExperiment().getOutputImageDirectory();
+        if (dir == null) return;
+        File posDir = new File(dir, getName());
+        Utils.deleteDirectory(new File(posDir, "pre_processed").getPath());
+        Utils.deleteDirectory(new File(posDir, ZarrImageDAO.STORE_DIR_NAME).getPath());
+    }
     public DiskBackedTempImageDAO getTempImageDAO() {
         if (tempImageDAO ==null || !tempImageDAO.isValid()) { // not valid: disk-backed managers have been cleared
             synchronized(this) {
@@ -177,7 +209,7 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
             synchronized(this) {
                 if (originalImageDAO ==null) {
                     String dir = bacmman.core.localcopy.LocalCopies.getPreProcessedImageDirectory(getExperiment().getPath(), getName()); // local copy: images may be read from the original
-                    originalImageDAO = new LocalTIFImageDAO(getName(), dir != null ? dir : getExperiment().getOutputImageDirectory(), this::singleFrameChannel);
+                    originalImageDAO = createOriginalImageDAO(dir != null ? dir : getExperiment().getOutputImageDirectory());
                 }
             }
         }
@@ -211,6 +243,47 @@ public class Position extends ContainerParameterImpl<Position> implements ListEl
             }
         }
     }
+    /**
+     * DAO of the pre-processed images of this position, from the "Pre-processed image storage" parameter of the
+     * pre-processing chain of this position (TIFF: one file per frame, default; Zarr: one sharded array per channel).
+     * If the chosen format has no data but the other format has data in the directory, the one that has data is opened
+     * (so that changing the parameter never hides existing images).
+     */
+    private ImageDAO createOriginalImageDAO(String dir) {
+        PreProcessedImageStorage storage = getPreProcessingChain().getPreProcessedImageStorage();
+        boolean zarr = storage.useZarrStorage();
+        if (zarr) {
+            ZarrImageDAO zarrDAO = new ZarrImageDAO(getName(), dir, this::singleFrameChannel, () -> getFrameNumber(false), storage.getZarrImageLayout());
+            if (zarrDAO.isEmpty() && hasTiffImages(dir)) {
+                logger.info("no Zarr pre-processed images for position {} but TIFF images are stored in {}: using them", getName(), dir);
+                return new LocalTIFImageDAO(getName(), dir, this::singleFrameChannel);
+            }
+            return zarrDAO;
+        } else {
+            LocalTIFImageDAO tifDAO = new LocalTIFImageDAO(getName(), dir, this::singleFrameChannel);
+            if (!hasTiffImages(dir)) {
+                try {
+                    ZarrImageDAO zarrDAO = new ZarrImageDAO(getName(), dir, this::singleFrameChannel, () -> getFrameNumber(false), storage.getZarrImageLayout());
+                    if (!zarrDAO.isEmpty()) {
+                        logger.info("no TIFF pre-processed images for position {} but Zarr arrays are stored in {}: using them", getName(), dir);
+                        return zarrDAO;
+                    }
+                } catch (IllegalArgumentException e) {
+                    logger.warn("invalid Zarr image layout for position {}: {}", getName(), e.getMessage());
+                }
+            }
+            return tifDAO;
+        }
+    }
+
+    /** @return true if the directory contains TIFF pre-processed images ({@code <dir>/<position>/pre_processed/*.tif}) */
+    private static boolean hasTiffImages(String dir) {
+        File[] files = new File(dir, "pre_processed").listFiles();
+        if (files==null) return false;
+        for (File f : files) if (f.getName().endsWith(".tif")) return true;
+        return false;
+    }
+
     public boolean inputImagesInstantiated() {
         return inputImages != null;
     }

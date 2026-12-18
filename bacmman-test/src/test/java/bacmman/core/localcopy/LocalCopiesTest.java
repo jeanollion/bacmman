@@ -742,6 +742,91 @@ public class LocalCopiesTest {
         }
     }
 
+    // ------------------------------------------------------------------ Zarr pre-processed images
+
+    static void writeZarrStore(Path positionDir) throws IOException {
+        write(positionDir.resolve("pre_processed.zarr/zarr.json"), "group");
+        write(positionDir.resolve("pre_processed.zarr/c00/zarr.json"), "array");
+        write(positionDir.resolve("pre_processed.zarr/c00/c/0/0/0/0"), "shard");
+    }
+
+    @Test
+    public void zarrPreProcessedImagesNotCopiedAreReadFromOriginal() throws Exception {
+        writeZarrStore(original.resolve("Output/xy01"));
+        LocalCopy copy = LocalCopies.create(original, new Options(false, false), null, null);
+        assertFalse("the TIFF folder is not copied", Files.exists(copy.local.resolve("Output/xy01/pre_processed")));
+        assertFalse("the Zarr store is not copied", Files.exists(copy.local.resolve("Output/xy01/pre_processed.zarr")));
+        assertTrue(Files.exists(copy.local.resolve("Output/xy01/objectbox/data.mdb")));
+        // images of the position (either format) are read from the original
+        assertEquals(original.resolve("Output").toString(), LocalCopies.getPreProcessedImageDirectory(copy.local, "xy01"));
+        Experiment lxp = loadConfig(copy.local);
+        lxp.getPosition("xy01").getImageDAO();
+        Object dao = field(lxp.getPosition("xy01"), "originalImageDAO").get(lxp.getPosition("xy01"));
+        assertEquals(original.resolve("Output").toString(), field(dao, "directory").get(dao));
+        lxp.getPosition("xy01").freeMemoryImages(true, true);
+        LocalCopies.discard(copy);
+    }
+
+    @Test
+    public void zarrPreProcessedImagesCopiedAndGroupedAsOneChange() throws Exception {
+        writeZarrStore(original.resolve("Output/xy01"));
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null); // pre-processed images are copied
+        assertTrue("the TIFF folder is copied", Files.exists(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
+        assertTrue("the Zarr store is copied", Files.exists(copy.local.resolve("Output/xy01/pre_processed.zarr/c00/zarr.json")));
+        // all the files of a Zarr store of a position are one change
+        write(copy.local.resolve("Output/xy01/pre_processed.zarr/c00/c/0/0/0/1"), "new shard");
+        write(copy.local.resolve("Output/xy01/pre_processed.zarr/zarr.json"), "modified group");
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, false);
+        LocalCopies.Change zarr = changes.stream().filter(LocalCopies.Change::isGroup).filter(c -> "xy01".equals(c.getPosition()) && c.path.endsWith("pre_processed.zarr")).findFirst().orElse(null);
+        assertNotNull("the files of the Zarr store are one change: " + changes, zarr);
+        assertEquals("Output/xy01/pre_processed.zarr", zarr.path);
+        assertEquals(2, zarr.files.size());
+        LocalCopies.discard(copy);
+    }
+
+    @Test
+    public void conversionInLocalCopySentToOriginalReplacesTiffWithZarr() throws Exception {
+        LocalCopy copy = LocalCopies.create(original, new Options(), null, null); // pre-processed images are copied
+        assertTrue(Files.exists(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif")));
+        // conversion in the local copy: TIFF files deleted, Zarr store added
+        Files.delete(copy.local.resolve("Output/xy01/pre_processed/t00000_c00.tif"));
+        writeZarrStore(copy.local.resolve("Output/xy01"));
+        java.util.List<LocalCopies.Change> changes = LocalCopies.getChanges(copy, false);
+        LocalCopies.Change tif = changes.stream().filter(LocalCopies.Change::isGroup).filter(c -> "xy01".equals(c.getPosition()) && c.path.endsWith("pre_processed")).findFirst().orElse(null);
+        LocalCopies.Change zarr = changes.stream().filter(LocalCopies.Change::isGroup).filter(c -> "xy01".equals(c.getPosition()) && c.path.endsWith("pre_processed.zarr")).findFirst().orElse(null);
+        assertNotNull("the deleted TIFF files are one change: " + changes, tif);
+        assertEquals(LocalCopies.Change.Kind.DELETED, tif.kind);
+        assertNotNull("the added Zarr files are one change: " + changes, zarr);
+        assertEquals(LocalCopies.Change.Kind.NEW, zarr.kind);
+        assertEquals(3, zarr.files.size());
+        LocalCopies.send(copy, false, null, null);
+        assertFalse("the TIFF files are deleted at the original", Files.exists(original.resolve("Output/xy01/pre_processed")));
+        assertEquals("shard", read(original.resolve("Output/xy01/pre_processed.zarr/c00/c/0/0/0/0")));
+        assertEquals("array", read(original.resolve("Output/xy01/pre_processed.zarr/c00/zarr.json")));
+        assertTrue(LocalCopies.getChanges(copy, false).isEmpty());
+        assertTrue(LocalCopies.getChanges(copy, true).isEmpty());
+        LocalCopies.discard(copy);
+    }
+
+    @Test
+    public void originalZarrImagesOfLocallyPreProcessedPositionReplacedWhenSending() throws Exception {
+        writeZarrStore(original.resolve("Output/xy01")); // the original has Zarr images (and the TIFF file of setUp)
+        LocalCopy copy = LocalCopies.create(original, new Options(false, false), null, null);
+        LocalCopies.setPreProcessedLocally(copy.local, "xy01");
+        // re-pre-processed in the local copy, stored as Zarr
+        write(copy.local.resolve("Output/xy01/pre_processed.zarr/zarr.json"), "local group");
+        write(copy.local.resolve("Output/xy01/pre_processed.zarr/c00/zarr.json"), "local array");
+        write(copy.local.resolve("Output/xy01/pre_processed.zarr/c00/c/0/0/0/0"), "local shard");
+        // the Zarr images of the original are replaced by the images of the local copy, without conflict
+        // (the original images are recorded as replaced at the synchronization, as the TIFF images are)
+        LocalCopies.send(copy, false, null, null);
+        assertEquals("local array", read(original.resolve("Output/xy01/pre_processed.zarr/c00/zarr.json")));
+        assertEquals("local shard", read(original.resolve("Output/xy01/pre_processed.zarr/c00/c/0/0/0/0")));
+        assertFalse("the TIFF images of the original are replaced", Files.exists(original.resolve("Output/xy01/pre_processed")));
+        assertTrue(LocalCopies.getChanges(copy, false).isEmpty());
+        LocalCopies.discard(copy);
+    }
+
     @Test
     public void computerIdInLocalWorkingDirectory() throws Exception {
         System.clearProperty("bacmman." + LocalCopies.COMPUTER_ID); // identifier stored in the local working directory

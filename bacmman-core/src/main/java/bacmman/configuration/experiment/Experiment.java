@@ -143,7 +143,29 @@ public class Experiment extends ContainerParameterImpl<Experiment> implements Pa
         else importMethod.initFromJSONEntry(jsonO.get("importMethod")); // RETRO COMPATIBILITY
         bestFocusPlane.initFromJSONEntry(jsonO.get("bestFocusPlane"));
         if (jsonO.containsKey("note")) note.initFromJSONEntry(jsonO.get("note"));
+        // MIGRATION: configurations saved by the version that stored the pre-processed image storage at the dataset
+        // level (Experiment JSON key "imageStorage"): the storage now belongs to the pre-processing chain. Apply the
+        // legacy setting to the template and to every position whose chain has no own "imageStorage" setting (a chain
+        // saved with its own setting keeps it), then drop the key (it is no longer written by toJSONEntry)
+        if (jsonO.containsKey("imageStorage")) migrateLegacyDatasetImageStorage(jsonO.get("imageStorage"), jsonO);
         if (jsonO.containsKey(ConfigIDAware.key)) configID = (String)jsonO.get(ConfigIDAware.key);
+    }
+
+    private void migrateLegacyDatasetImageStorage(Object legacyStorage, JSONObject jsonO) {
+        Object templateJson = jsonO.get("template");
+        if (!(templateJson instanceof JSONObject) || !((JSONObject) templateJson).containsKey("imageStorage"))
+            template.getPreProcessedImageStorage().initFromJSONEntry(legacyStorage);
+        if (jsonO.get("positions") instanceof JSONArray) { // positions are initialized before this method: the loaded positions are in the same order
+            JSONArray positionsJson = (JSONArray) jsonO.get("positions");
+            List<Position> loadedPositions = getPositions();
+            for (int i = 0; i < positionsJson.size() && i < loadedPositions.size(); ++i) {
+                Object o = positionsJson.get(i);
+                if (!(o instanceof JSONObject)) continue;
+                Object chainJson = ((JSONObject) o).get("preProcessingChain");
+                if (chainJson instanceof JSONObject && ((JSONObject) chainJson).containsKey("imageStorage")) continue; // the position has its own setting
+                loadedPositions.get(i).getPreProcessingChain().getPreProcessedImageStorage().initFromJSONEntry(legacyStorage);
+            }
+        }
     }
 
     public Experiment(){
