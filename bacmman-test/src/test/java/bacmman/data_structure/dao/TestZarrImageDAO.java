@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -1008,6 +1009,223 @@ public class TestZarrImageDAO {
         // 2 chunk blocks x Z planes x 1 chunk column = 4 chunks read from disk in the first pass, none in the second
         assertEquals("chunks read from disk in the first pass", 4, counts[0]);
         assertEquals("no chunk read from disk in the second pass (cache)", counts[0], counts[1]);
+        d.freeMemory();
+    }
+
+    // ------------------------------------------------------------------ shard compaction
+
+    /** live bytes of a shard (computed in the test from the index): index + the sum of the lengths of the index
+     * entries that are not empty (offset and nbytes both -1L = empty) */
+    private long liveBytes(ZarrImageDAO d, int c, int s) throws Exception {
+        ZarrImageDAO.ArrayInfo info = d.loadInfo(d.channel(c), c);
+        File sf = d.shardFile(c, s);
+        long sum = 0;
+        try (FileChannel fch = FileChannel.open(sf.toPath(), StandardOpenOption.READ)) {
+            byte[] idx = new byte[(int) info.indexBytes];
+            ZarrImageDAO.readFully(fch, idx, 0, idx.length, 0);
+            ByteBuffer ib = ByteBuffer.wrap(idx);
+            ib.order(ByteOrder.LITTLE_ENDIAN);
+            for (int k = 0; k < info.chunksPerShard; ++k) {
+                long off = ib.getLong(k*16), len = ib.getLong(k*16+8);
+                if (off==-1L && len==-1L) continue;
+                sum += len;
+            }
+        }
+        return info.indexBytes + sum;
+    }
+
+    /** compaction of a multi-frame chunk shard: frames written in an order that forces flushed incomplete blocks and
+     * read-modify-write (tiny write buffer), one frame left unwritten; before the flush the shard holds dead space
+     * (the overwritten block appends), the flush compacts it (file size == live bytes), every written frame reads
+     * back (same DAO and a new one) and the unwritten frame still reads as missing */
+    @Test
+    public void testCompactionMultiFrameChunk() throws Exception {
+        ZarrImageDAO.Layout lay = layout(8, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        ZarrImageDAO d = dao(8, lay);
+        d.setWriteBufferLimit(1); // flush after every buffered frame: the incomplete block is stored, the later frames are read-modify-write
+        Image[] images = new Image[8];
+        for (int t = 0; t < 8; ++t) images[t] = makeHalfScale(20, 12, 1, "cmp"+t, t);
+        // all frames but 7: frame 0 is stored as an incomplete block, each later frame is a read-modify-write (dead space)
+        for (int t : new int[]{0, 2, 1, 3, 4, 5, 6}) d.writePreProcessedImage(images[t], 0, t);
+        long live = liveBytes(d, 0, 0);
+        assertTrue("the shard holds dead space before the flush (file size " + d.shardFile(0, 0).length() + " > live " + live + ")",
+            d.shardFile(0, 0).length() > live);
+        d.flush();
+        assertEquals("the flush compacted the shard: file size == live bytes", live, d.shardFile(0, 0).length());
+        for (int t : new int[]{0, 1, 2, 3, 4, 5, 6}) assertSameImage("t="+t, images[t], d.openPreProcessedImage(0, t));
+        try {
+            d.openPreProcessedImage(0, 7);
+            fail("expected FileNotFoundException for the unwritten frame 7");
+        } catch (FileNotFoundException e) { /* expected */ }
+        ZarrImageDAO d2 = dao(8, lay); // a new DAO instance reads the same
+        for (int t : new int[]{0, 1, 2, 3, 4, 5, 6}) assertSameImage("t="+t, images[t], d2.openPreProcessedImage(0, t));
+        try {
+            d2.openPreProcessedImage(0, 7);
+            fail("expected FileNotFoundException for the unwritten frame 7 (new DAO)");
+        } catch (FileNotFoundException e) { /* expected */ }
+        d.freeMemory(); d2.freeMemory();
+    }
+
+    /** compaction of a single-frame chunk shard: a frame written twice (the first chunk bytes become dead space),
+     * the flush compacts the shard and the frame reads back with its second content */
+    @Test
+    public void testCompactionSingleFrameChunkRewrite() throws Exception {
+        ZarrImageDAO.Layout lay = layout(1, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        ZarrImageDAO d = dao(2, lay);
+        Image im1 = makeHalfScale(20, 12, 1, "sc1", 1);
+        Image im2 = makeHalfScale(20, 12, 1, "sc2", 2);
+        d.writePreProcessedImage(im1, 0, 0);
+        d.writePreProcessedImage(im2, 0, 0); // re-write: the first chunk bytes become dead space
+        long live = liveBytes(d, 0, 0);
+        assertTrue("the re-write left dead space (file size " + d.shardFile(0, 0).length() + " > live " + live + ")",
+            d.shardFile(0, 0).length() > live);
+        d.flush();
+        assertEquals("the flush compacted the shard: file size == live bytes", live, d.shardFile(0, 0).length());
+        assertSameImage(im2, d.openPreProcessedImage(0, 0)); // the frame has its second content
+        ZarrImageDAO d2 = dao(2, lay);
+        assertSameImage(im2, d2.openPreProcessedImage(0, 0));
+        d.freeMemory(); d2.freeMemory();
+    }
+
+    /** dead space below the threshold: no compaction on flush, the file size is unchanged and the re-written frame
+     * still reads back */
+    @Test
+    public void testCompactionBelowThreshold() throws Exception {
+        ZarrImageDAO.Layout lay = layout(1, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        ZarrImageDAO d = dao(4, lay);
+        Image[] images = new Image[4];
+        for (int t = 0; t < 4; ++t) images[t] = makeHalfScale(20, 12, 1, "bt"+t, t);
+        for (int t = 0; t < 4; ++t) d.writePreProcessedImage(images[t], 0, t);
+        Image rewritten = makeHalfScale(20, 12, 1, "bt0new", 777);
+        d.writePreProcessedImage(rewritten, 0, 0); // one chunk of dead space (~19% of the shard, below 0.99)
+        long sizeBefore = d.shardFile(0, 0).length();
+        d.compactionMinDeadFraction = 0.99;
+        d.flush();
+        assertEquals("no compaction below the threshold: the file size is unchanged", sizeBefore, d.shardFile(0, 0).length());
+        assertSameImage(rewritten, d.openPreProcessedImage(0, 0)); // the re-write is still readable
+        for (int t : new int[]{1, 2, 3}) assertSameImage("t="+t, images[t], d.openPreProcessedImage(0, t));
+        d.freeMemory();
+    }
+
+    /** reads continue across a compaction: a full frame and a crop read before the flush, the flush compacts the
+     * shard, the same reads through the same DAO return identical images */
+    @Test
+    public void testReadsAcrossCompaction() throws Exception {
+        ZarrImageDAO.Layout lay = layout(8, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        ZarrImageDAO d = dao(8, lay);
+        Image[] images = new Image[8];
+        for (int t = 0; t < 8; ++t) images[t] = makeHalfScale(20, 12, 1, "rc"+t, t);
+        for (int t = 0; t < 8; ++t) d.writePreProcessedImage(images[t], 0, t);
+        // a full frame and a crop read before the compaction (the decoded chunk cache is populated)
+        assertSameImage(images[3], d.openPreProcessedImage(0, 3));
+        SimpleBoundingBox box = new SimpleBoundingBox(2, 17, 0, 11, 0, 0);
+        Image cropBefore = d.openPreProcessedImage(0, 3, box);
+        // re-write a frame of the block (read-modify-write: dead space), then the flush compacts the shard
+        Image rewritten = makeHalfScale(20, 12, 1, "rc5new", 555);
+        d.writePreProcessedImage(rewritten, 0, 5);
+        long live = liveBytes(d, 0, 0);
+        assertTrue("the re-write left dead space", d.shardFile(0, 0).length() > live);
+        d.flush();
+        assertEquals("the flush compacted the shard: file size == live bytes", live, d.shardFile(0, 0).length());
+        // the same reads through the same DAO after the compaction: identical
+        assertSameImage(images[3], d.openPreProcessedImage(0, 3));
+        assertSameImage(rewritten, d.openPreProcessedImage(0, 5));
+        Image cropAfter = d.openPreProcessedImage(0, 3, box);
+        assertEquals(cropBefore.sizeX(), cropAfter.sizeX());
+        assertEquals(cropBefore.sizeY(), cropAfter.sizeY());
+        assertEquals(cropBefore.sizeZ(), cropAfter.sizeZ());
+        short[][] cb = (short[][]) cropBefore.getPixelArray(), ca = (short[][]) cropAfter.getPixelArray();
+        assertArrayEquals("the crop read after the compaction is identical", cb[0], ca[0]);
+        d.freeMemory();
+    }
+
+    /** concurrent writes and a flushing/compacting thread: 4 threads write all frames of a single-frame chunk zstd
+     * array twice in random order (the second pass re-writes: dead space) while another thread calls flush() in a
+     * loop; after the last flush every frame reads back with its (identical) written content and the shard holds
+     * index + live chunks only. Run several times to have a chance to hit races */
+    @Test
+    public void testConcurrentWritesWithCompactingFlush() throws Exception {
+        final int T = 16;
+        ZarrImageDAO.Layout lay = layout(1, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        for (int iter = 0; iter < 5; ++iter) {
+            folder.delete(); folder.create();
+            ZarrImageDAO d = new ZarrImageDAO("pos0", dir(), i -> false, () -> T, lay);
+            d.compactionMinDeadFraction = 0; // compact any dead space: the last flush must reclaim it all (the assertion is file size == live bytes)
+            Image[] images = new Image[T];
+            for (int t = 0; t < T; ++t) images[t] = makeHalfScale(24, 16, 1, "cc"+t, t);
+            final AtomicBoolean running = new AtomicBoolean(true);
+            final List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+            Thread flusher = new Thread(() -> {
+                while (running.get()) {
+                    try { d.flush(); }
+                    catch (Throwable e) { synchronized (errors) { errors.add(e); } }
+                }
+            });
+            flusher.start();
+            // a reader during the writes and compactions: a frame reads as missing until its first write, then always
+            // with its content (through a retired channel or the new file)
+            final boolean[] firstWritten = new boolean[T];
+            Thread reader = new Thread(() -> {
+                java.util.Random r = new java.util.Random(iterSeed(T));
+                while (running.get()) {
+                    int t = r.nextInt(T);
+                    boolean was;
+                    synchronized (firstWritten) { was = firstWritten[t]; }
+                    try { assertSameImage("concurrent read t="+t, images[t], d.openPreProcessedImage(0, t)); }
+                    catch (FileNotFoundException e) { if (was) synchronized (errors) { errors.add(e); } }
+                    catch (Throwable e) { synchronized (errors) { errors.add(e); } }
+                }
+            });
+            reader.start();
+            Thread[] writers = new Thread[4];
+            for (int th = 0; th < 4; ++th) {
+                writers[th] = new Thread(() -> {
+                    try {
+                        for (int pass = 0; pass < 2; ++pass) { // each frame written twice (the second pass re-writes)
+                            List<Integer> order = new ArrayList<>();
+                            for (int t = 0; t < T; ++t) order.add(t);
+                            Collections.shuffle(order);
+                            for (int t : order) {
+                                d.writePreProcessedImage(images[t], 0, t);
+                                synchronized (firstWritten) { firstWritten[t] = true; }
+                            }
+                        }
+                    } catch (Throwable e) { synchronized (errors) { errors.add(e); } }
+                });
+                writers[th].start();
+            }
+            for (Thread w : writers) w.join();
+            running.set(false);
+            flusher.join();
+            reader.join();
+            d.flush(); // the last flush compacts the shard
+            synchronized (errors) { for (Throwable e : errors) fail("concurrent compaction test error (iteration " + iter + "): " + e); }
+            for (int t = 0; t < T; ++t) assertSameImage("iteration " + iter + ", t=" + t, images[t], d.openPreProcessedImage(0, t));
+            ZarrImageDAO.ArrayInfo info = d.loadInfo(d.channel(0), 0);
+            for (int s = 0; s < info.nShards; ++s)
+                assertEquals("iteration " + iter + ", shard " + s + ": file size == live bytes", liveBytes(d, 0, s), d.shardFile(0, s).length());
+            d.freeMemory();
+        }
+    }
+
+    private static long iterSeed(int T) { return 31L * T + System.nanoTime(); }
+
+    /** a deleted single-frame chunk: its bytes become dead space, the flush compacts them away and the frame still
+     * reads as missing (the deletion is not resurrected by the rewrite), the other frames read back */
+    @Test
+    public void testCompactionAfterDelete() throws Exception {
+        ZarrImageDAO.Layout lay = layout(1, 0, 16, 0, ZarrImageDAO.Compression.ZSTD, 3);
+        ZarrImageDAO d = dao(3, lay);
+        Image[] images = new Image[3];
+        for (int t = 0; t < 3; ++t) { images[t] = makeHalfScale(20, 12, 1, "del"+t, t); d.writePreProcessedImage(images[t], 0, t); }
+        d.deletePreProcessedImage(0, 1);
+        long live = liveBytes(d, 0, 0);
+        assertTrue("the deleted frame left dead space", d.shardFile(0, 0).length() > live);
+        d.flush();
+        assertEquals("the flush compacted the shard: file size == live bytes", live, d.shardFile(0, 0).length());
+        try { d.openPreProcessedImage(0, 1); fail("expected FileNotFoundException for the deleted frame"); } catch (FileNotFoundException e) { /* expected */ }
+        assertSameImage(images[0], d.openPreProcessedImage(0, 0));
+        assertSameImage(images[2], d.openPreProcessedImage(0, 2));
         d.freeMemory();
     }
 }

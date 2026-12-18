@@ -84,8 +84,11 @@ import java.util.zip.GZIPInputStream;
  * buffered in memory ({@link #writeBuffers}) and the block is compressed and appended once when all
  * its frames are written, or on {@link #flush()} (incomplete blocks: the frames not buffered yet are
  * zero-filled and not reported as written). In both compressed cases re-writing a frame appends new
- * chunks and the old bytes become an unused gap (allowed by the spec) &mdash; no compaction is done
- * (eraseAll / channel recreation delete the files). The frames of a chunk block share its index
+ * chunks and the old bytes become dead space (allowed by the spec); {@link #flush()} reclaims it by
+ * compacting the shards ({@link #compactShard}): the live chunks of a shard whose dead space is more than a
+ * threshold fraction of its file size are rewritten contiguously (raw compressed bytes) in a temporary file
+ * that atomically replaces the shard (the cached channels of the shard are retired, not closed: reads may be
+ * in flight). eraseAll / channel recreation delete the files. The frames of a chunk block share its index
  * entries: for multi-frame chunks the written state of each frame is tracked in the
  * {@code written_frames} attribute of the array attributes (a frame never written reads as missing).
  *
@@ -137,8 +140,10 @@ public class ZarrImageDAO implements ImageDAO {
     /** memory bounds (settable for tests) and test hooks */
     final private static long DEFAULT_WRITE_BUFFER_LIMIT = 256L * 1024 * 1024;
     final private static long DEFAULT_READ_CACHE_LIMIT = 32L * 1024 * 1024; // per DAO (one per position): a block of 8 full frames of 2500 x 400 uint16 is ~16 MB
+    final private static double DEFAULT_COMPACTION_MIN_DEAD_FRACTION = 0.1;
     long writeBufferLimit = DEFAULT_WRITE_BUFFER_LIMIT; // max buffered bytes per DAO: the oldest incomplete blocks are flushed above it
     long readCacheLimit = DEFAULT_READ_CACHE_LIMIT;     // max decoded (decompressed) chunk bytes per DAO (LRU)
+    double compactionMinDeadFraction = DEFAULT_COMPACTION_MIN_DEAD_FRACTION; // min dead-space fraction of a compressed shard that triggers its compaction on flush (settable for tests)
     long bufferSeq; // insertion order of the write buffers (each channel's lock), for the memory bound eviction
     final AtomicLong chunkDiskReads = new AtomicLong(); // chunks decompressed from disk (test hook: read cache)
     /** LRU cache of the decoded chunks of compressed reads (key: channel / shard / chunk index in the shard):
@@ -783,11 +788,104 @@ public class ZarrImageDAO implements ImageDAO {
      * chunk): incomplete blocks are written with the fill value for the frames not yet written (they are not reported
      * as written and are completed later by read-modify-write). Called when the pre-processing of a position ends
      * and before the stored images are read back by another DAO instance.
+     * Then each shard of the compressed channels whose dead space (bytes of overwritten chunks) is more than
+     * {@link #compactionMinDeadFraction} of its file size is compacted ({@link #compactShard}): the live chunks are
+     * rewritten contiguously and the shard file is atomically replaced, so it holds the index and the live chunks only.
      */
     @Override
     public void flush() throws IOException {
         for (Map.Entry<Integer, Channel> e : channels.entrySet()) {
-            flushBuffersForChannel(e.getKey(), e.getValue());
+            Channel ch = e.getValue();
+            flushBuffersForChannel(e.getKey(), ch);
+            ArrayInfo info = ch.info;
+            if (info!=null) {
+                for (int s = 0; s < info.nShards; ++s) compactShard(ch, info, e.getKey(), s, compactionMinDeadFraction);
+            }
+        }
+    }
+
+    /**
+     * Compact one shard file of a compressed array: the live chunks (the index entries that are not empty) are copied
+     * raw (no recompression) in increasing chunk-index order into a temporary file ({@code <shard file>.compact.tmp},
+     * same directory: the index first as a placeholder, then the chunks, then the final index), and the temporary
+     * file atomically replaces the shard (Files.move REPLACE_EXISTING + ATOMIC_MOVE). On a failed move the temporary
+     * file is deleted, a warning is logged and the original shard is left untouched; any exception during the
+     * temporary write deletes the temporary file and is rethrown. Runs under the channel lock and the shard lock:
+     * every mutation of a compressed shard (append + index entries) runs under the channel lock, so nothing can
+     * interleave with the rewrite. The cached channel of the shard is retired (not closed: reads may be in flight,
+     * it is closed in {@link #freeMemory()}) and taken out of the writable shards, so the next access reopens the
+     * new file. The read cache is cleared (the chunk bytes are identical, but be safe).
+     * @return true if the shard was compacted; false if the array is uncompressed, the shard file does not exist or
+     * the dead space is not at least {@code minDeadFraction} of the file size
+     */
+    boolean compactShard(Channel ch, ArrayInfo info, int c, int s, double minDeadFraction) throws IOException {
+        if (info.storedCompression==Compression.NONE) return false;
+        synchronized (ch.lock) {
+            Object shardLock = shardLock(ch, s);
+            synchronized (shardLock) {
+                File f = shardFile(c, s);
+                if (!f.isFile()) return false;
+                FileChannel fch = shardChannel(ch, c, s, false, info); // the cached channel (or a new read-only one): the index is read through it
+                byte[] idx = new byte[(int) info.indexBytes];
+                readFully(fch, idx, 0, idx.length, 0);
+                ByteBuffer ib = ByteBuffer.wrap(idx);
+                ib.order(ByteOrder.LITTLE_ENDIAN);
+                long live = info.indexBytes;
+                for (int k = 0; k < info.chunksPerShard; ++k) {
+                    long off = ib.getLong(k*16), len = ib.getLong(k*16+8);
+                    if (off==-1L && len==-1L) continue; // empty entry: no chunk bytes
+                    live += len;
+                }
+                long fileSize = fch.size();
+                long dead = fileSize - live;
+                if (dead <= 0 || dead < minDeadFraction * fileSize) return false;
+                File tmp = new File(f.getParentFile(), f.getName()+".compact.tmp");
+                long[] newOffsets = new long[info.chunksPerShard];
+                int[] newLengths = new int[info.chunksPerShard];
+                try (FileChannel out = FileChannel.open(tmp.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    byte[] emptyIndex = new byte[(int) info.indexBytes];
+                    Arrays.fill(emptyIndex, (byte) 0xFF); // placeholder: every index entry empty (offset = nbytes = 2^64-1)
+                    writeFully(out, emptyIndex, 0);
+                    long pos = info.indexBytes;
+                    for (int k = 0; k < info.chunksPerShard; ++k) {
+                        long off = ib.getLong(k*16), len = ib.getLong(k*16+8);
+                        if (off==-1L && len==-1L) { newOffsets[k]=-1L; newLengths[k]=-1; continue; }
+                        byte[] comp = new byte[(int) len];
+                        readFully(fch, comp, 0, comp.length, off); // raw compressed bytes, no recompression
+                        writeFully(out, comp, pos);
+                        newOffsets[k] = pos; newLengths[k] = (int) len;
+                        pos += len;
+                    }
+                    ByteBuffer eb = ByteBuffer.wrap(new byte[16]);
+                    eb.order(ByteOrder.LITTLE_ENDIAN);
+                    for (int k = 0; k < info.chunksPerShard; ++k) {
+                        eb.clear();
+                        eb.putLong(newOffsets[k]);
+                        eb.putLong(newLengths[k]);
+                        writeFully(out, eb.array(), (long) k * 16);
+                    }
+                    out.force(true);
+                } catch (IOException | RuntimeException e) {
+                    try { Files.deleteIfExists(tmp.toPath()); } catch (IOException ignored) {} // the original shard is untouched
+                    throw e;
+                }
+                try {
+                    Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException e) {
+                    try { Files.deleteIfExists(tmp.toPath()); } catch (IOException ignored) {}
+                    logger.warn("could not compact shard {} of channel {} of position {}: {}", f, c, position, e.getMessage());
+                    return false; // the original shard is untouched
+                }
+                synchronized (ch.shardFilesLock) {
+                    FileChannel old = ch.shardFiles.remove(s);
+                    if (old!=null) {
+                        ch.writableShards.remove(s);
+                        ch.retiredShardFiles.add(old); // not closed: reads may be in flight, closed in freeMemory
+                    }
+                }
+                cacheClear(); // the chunk bytes are identical, but be safe
+                return true;
+            }
         }
     }
 
@@ -848,27 +946,32 @@ public class ZarrImageDAO implements ImageDAO {
             lengths[i] = chunks[i].length;
             pos += chunks[i].length;
         }
-        Object shardLock = shardLock(ch, s);
-        synchronized (shardLock) { // append allocator: a frame's chunks are appended contiguously in one write
-            FileChannel fch = shardChannel(ch, c, s, true, info);
-            long filePos = fch.size();
-            for (int i = 0; i < nChunks; ++i) offsets[i] += filePos;
-            writeFully(fch, blob, filePos);
-        }
-        // index entries after the data
-        ByteBuffer eb = ByteBuffer.wrap(new byte[16]);
-        eb.order(ByteOrder.LITTLE_ENDIAN);
-        ci = 0;
-        for (int iz = 0; iz < info.Z; ++iz) {
-            for (int iy = 0; iy < info.nYc; ++iy) {
-                for (int ix = 0; ix < info.nXc; ++ix) {
-                    int ck = info.chunkIndex(itLocal, iz, iy, ix);
-                    eb.clear();
-                    eb.putLong(offsets[ci]);
-                    eb.putLong(lengths[ci]);
-                    writeFully(fch(ch, c, s), eb.array(), (long) ck * 16);
-                    cacheInvalidate(c, s, ck); // the chunk bytes changed (re-write of the frame): the decoded cache entry is stale
-                    ci++;
+        // the append and the index entries run under the channel lock (the compression above stays outside the
+        // lock): every mutation of a compressed shard (append + index entries) is serialized with the other writes
+        // and with the compaction (compactShard, which runs under the same two locks)
+        synchronized (ch.lock) {
+            Object shardLock = shardLock(ch, s);
+            synchronized (shardLock) { // append allocator: a frame's chunks are appended contiguously in one write
+                FileChannel fch = shardChannel(ch, c, s, true, info);
+                long filePos = fch.size();
+                for (int i = 0; i < nChunks; ++i) offsets[i] += filePos;
+                writeFully(fch, blob, filePos);
+            }
+            // index entries after the data
+            ByteBuffer eb = ByteBuffer.wrap(new byte[16]);
+            eb.order(ByteOrder.LITTLE_ENDIAN);
+            ci = 0;
+            for (int iz = 0; iz < info.Z; ++iz) {
+                for (int iy = 0; iy < info.nYc; ++iy) {
+                    for (int ix = 0; ix < info.nXc; ++ix) {
+                        int ck = info.chunkIndex(itLocal, iz, iy, ix);
+                        eb.clear();
+                        eb.putLong(offsets[ci]);
+                        eb.putLong(lengths[ci]);
+                        writeFully(fch(ch, c, s), eb.array(), (long) ck * 16);
+                        cacheInvalidate(c, s, ck); // the chunk bytes changed (re-write of the frame): the decoded cache entry is stale
+                        ci++;
+                    }
                 }
             }
         }
@@ -1614,17 +1717,19 @@ public class ZarrImageDAO implements ImageDAO {
             }
             return;
         }
-        File f = shardFile(channelImageIdx, s);
-        if (!f.exists()) return;
         int frameChunks = info.Z * info.nYc * info.nXc;
         long k0 = (long) ((t % info.st)/info.ct) * frameChunks;
         byte[] empty = new byte[frameChunks*16];
         Arrays.fill(empty, (byte) 0xFF); // index entries empty: the frame reads as missing (chunk bytes become unused gaps)
-        FileChannel fch = FileChannel.open(f.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE);
-        try {
-            writeFully(fch, empty, k0*16);
-        } finally {
-            fch.close();
+        synchronized (ch.lock) { // like every mutation of a shard: serialized with the writes and the compaction (compactShard replaces the file)
+            File f = shardFile(channelImageIdx, s);
+            if (!f.exists()) return;
+            FileChannel fch = FileChannel.open(f.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE);
+            try {
+                writeFully(fch, empty, k0*16);
+            } finally {
+                fch.close();
+            }
         }
         for (int k = 0; k < frameChunks; ++k) cacheInvalidate(channelImageIdx, s, k0+k); // the frame reads as missing: drop any decoded chunk of it
     }
