@@ -320,9 +320,18 @@ public class ConfigurationTreeGenerator {
                 if (t.length()>0) t.append("<br /><br />");
                 t.append(t2);
             }
-        }
+            if (action instanceof ChoosableParameter) appendChoiceHints(t, (ChoosableParameter<?>)action);
+        } else if (parameter instanceof ChoosableParameter) appendChoiceHints(t, (ChoosableParameter<?>)parameter);
         if (t!=null && t.length()>0) return formatHint(t.toString(), limitWidth);
         else return null;
+    }
+
+    /** appends the overview of the choices (hints of the items, see {@link ChoosableParameter#getChoiceHintList}) */
+    private static void appendChoiceHints(StringBuilder t, ChoosableParameter<?> p) {
+        String choices = ChoosableParameter.getChoiceHintList(p);
+        if (choices == null) return;
+        if (t.length()>0) t.append("<br />");
+        t.append("<b>Choices:</b>").append(choices);
     }
 
     // alignment of the lists of this configuration with the lists of the compared configuration: invalidated when one of the configurations is modified
