@@ -37,6 +37,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.util.Random;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -44,7 +45,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * ImageFloat16Scale images are stored as Deflate-compressed uint16 TIFF with an ImageJ calibration
+ * ImageFloat16Scale images are stored as uncompressed uint16 TIFF with an ImageJ calibration
  * description (cf=STRAIGHT_LINE, c0=offset, c1=1/scale) and a "bacmman_encoding=ImageFloat16Scale"
  * marker, and read back as ImageFloat16Scale.
  */
@@ -99,7 +100,7 @@ public class TestCalibratedTiff {
         assertEquals(PIXEL_SIZE, res.getScaleXY(), 1e-6);
         assertEquals(Z_SIZE, res.getScaleZ(), 1e-9); // z spacing goes through the description string: exact
 
-        // ImageJ side: the file must be a calibrated 16-bit Deflate TIFF
+        // ImageJ side: the file must be a calibrated 16-bit TIFF
         Opener opener = new Opener();
         opener.setSilentMode(true);
         ImagePlus imp = opener.openImage(path);
@@ -119,10 +120,10 @@ public class TestCalibratedTiff {
                 assertEquals("calibrated value of raw " + raw + " in plane " + z, bacmmanValue, cal.getCValue(raw), 1e-9 * Math.max(1, Math.abs(bacmmanValue)));
             }
         }
-        // Deflate compression
+        // uncompressed (fast reads; pixels directly addressable)
         TiffDecoder td = new TiffDecoder(new File(path).getParent(), new File(path).getName());
         FileInfo[] infos = td.getTiffInfo();
-        assertEquals(FileInfo.ZIP, infos[0].compression);
+        assertEquals(FileInfo.COMPRESSION_NONE, infos[0].compression);
     }
 
     @Test
@@ -206,5 +207,25 @@ public class TestCalibratedTiff {
         assertSameImage(im, (ImageFloat16Scale) res, 0, 3);
         assertEquals(PIXEL_SIZE, res.getScaleXY(), 1e-6);
         assertEquals(Z_SIZE, res.getScaleZ(), 1e-9);
+    }
+
+    /** files written before uncompressed storage (Deflate, one IFD per plane, written by Bio-Formats) must still be read */
+    @Test
+    public void testReadLegacyDeflate() throws Exception {
+        ImageFloat16Scale im = makeImage(15, 12, 3, "legacy");
+        Calibration cal = new Calibration();
+        cal.pixelWidth = im.getScaleXY(); cal.pixelHeight = im.getScaleXY(); cal.setUnit("um");
+        cal.pixelDepth = im.getScaleZ();
+        cal.setFunction(Calibration.STRAIGHT_LINE, new double[]{im.getValueOffset(), 1.0/im.getScale()}, "Gray Value");
+        Method desc = ImageWriter.class.getDeclaredMethod("imageJDescription", Image.class, Calibration.class);
+        desc.setAccessible(true);
+        Method write = ImageWriter.class.getDeclaredMethod("writePlanesTiff", String.class, int.class, int.class, short[][].class, String.class, double.class, int.class);
+        write.setAccessible(true);
+        String path = new File(folder.getRoot(), "legacy.tif").getAbsolutePath();
+        write.invoke(null, path, im.sizeX(), im.sizeY(), im.getPixelArray(), desc.invoke(null, im, cal) + ImageWriter.FLOAT16_SCALE_ENCODING_MARKER + "\n", im.getScaleXY(), 1);
+        assertTrue(new TiffDecoder(folder.getRoot().getAbsolutePath() + File.separator, "legacy.tif").getTiffInfo()[0].compression != FileInfo.COMPRESSION_NONE); // Deflate
+        Image res = ImageReaderFile.openImage(path);
+        assertTrue("expected ImageFloat16Scale but got " + res.getClass(), res instanceof ImageFloat16Scale);
+        assertSameImage(im, (ImageFloat16Scale) res, 0, 3);
     }
 }
