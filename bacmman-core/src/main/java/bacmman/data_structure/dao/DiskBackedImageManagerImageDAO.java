@@ -27,7 +27,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
     final Queue<DiskBackedImage> queue = new LinkedList<>();
     Map<UnaryPair<Integer>, DiskBackedImage> openImages = new HashMap<>();
     Map<DiskBackedImage, UnaryPair<Integer>> openImagesRev = new HashMap<>();
-    Map<DiskBackedImage, File> files = new ConcurrentHashMap<>();
+    final DiskBackedImageFileStore fileStore;
     final String directory;
     final Thread shutdownHook;
 
@@ -35,6 +35,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
         this.position = position;
         this.imageDAO=imageDAO;
         this.directory=directory;
+        fileStore = new DiskBackedImageFileStore(directory);
         shutdownHook = new Thread(this::close, "DiskBackedImageManagerImageDAOCleanup@" + directory);
         Runtime.getRuntime().addShutdownHook(shutdownHook); // best-effort: only reached on normal JVM exit, not on kill -9 / power loss
         DiskBackedImageMemoryGuard.register(this);
@@ -135,13 +136,12 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
         I res;
         UnaryPair<Integer> key = openImagesRev.get(fmi);
         if (useTmpStorage(fmi) || key == null) {
-            File file = files.get(fmi);
-            if (file == null) {
+            if (!fileStore.exists(fmi)) {
                 logger.error("Image {} was erased", fmi.getName());
                 throw new IOException("Image was erased");
             }
             res = fmi.getImageType().newImage(fmi.getName(), fmi);
-            DiskBackedImageManagerImpl.read(file, res);
+            fileStore.read(fmi, res);
         } else res = (I)imageDAO.openPreProcessedImage(key.key, key.value);
         synchronized (queue) { // put at end of queue
             queue.remove(fmi);
@@ -159,6 +159,16 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
 
     @Override
     public <I extends Image<I>> DiskBackedImage<I> createDiskBackedImage(I image, boolean writable, boolean freeMemory) throws IOException {
+        return createDiskBackedImage(image, writable, freeMemory, null);
+    }
+
+    @Override
+    public DiskBackedImageManager.SharedStorage createSharedStorage() {
+        return fileStore.createStorage();
+    }
+
+    @Override
+    public <I extends Image<I>> DiskBackedImage<I> createDiskBackedImage(I image, boolean writable, boolean freeMemory, DiskBackedImageManager.SharedStorage storage) throws IOException {
         if (image instanceof DiskBackedImage ) {
             if (((DiskBackedImage)image).getManager().equals(this)) {
                 if (freeMemory) ((DiskBackedImage)image).freeMemory(true);
@@ -166,6 +176,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
             } else throw new IllegalArgumentException("Image is already disk-backed");
         } else if (image==null) throw new IllegalArgumentException("Null image");
         DiskBackedImage<I> res = DiskBackedImage.createDiskBackedImage(image, writable, this);
+        if (storage != null) fileStore.bind(res, storage); // tiles share ONE file: each gets a slot at a fixed offset
         res.setModified(true); // so that when free memory is called, image is stored (event if no modification has been performed)
         synchronized (queue) {
             if (clearRequested) throw new IllegalStateException("Manager is being cleared");
@@ -183,29 +194,29 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
     }
 
     @Override
+    public void releaseSharedStorage(DiskBackedImageManager.SharedStorage storage) {
+        fileStore.releaseStorage(storage);
+    }
+
+    @Override
     public boolean detach(DiskBackedImage image, boolean freeMemory) {
         boolean rem;
-        List<File> toRemove = null;
         List<DiskBackedImage<?>> tiles = image instanceof TiledDiskBackedImage ? ((TiledDiskBackedImage<?>) image).streamTiles().collect(Collectors.toList()) : null; // outside queue sync, avoids deadlock
         synchronized (queue) {
             rem = queue.remove(image);
-            File f = files.remove(image);
-            if (f != null) { toRemove = new ArrayList<>(); toRemove.add(f); }
+            fileStore.releaseSlot(image); // non-tiled image: its file is deleted when its last slot is released
             UnaryPair<Integer> key = openImagesRev.remove(image);
             if (key != null) openImages.remove(key);
             if (tiles != null) {
-                List<File> tileFiles = tiles.stream().map(t -> {
+                for (DiskBackedImage<?> t : tiles) {
                     t.detach();
                     queue.remove(t);
-                    return files.remove(t);
-                }).filter(Objects::nonNull).collect(Collectors.toList());
-                if (toRemove != null) tileFiles.addAll(toRemove);
-                toRemove = tileFiles;
+                    fileStore.releaseSlot(t); // shared file of the tiles: deleted when its last slot is released
+                }
             }
         }
-        image.detach();
+        image.detach(); // tiled image: releases the shared storage (deletes the shared file, exactly once)
         if (freeMemory) try {image.freeMemory(false);} catch (IOException ignored) { } // image not stored so no IOException should be thrown here
-        if (toRemove != null) toRemove.forEach(File::delete);
         return rem;
     }
 
@@ -234,10 +245,10 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
                 }
             }
             for (DiskBackedImage im : copy) {
-                File f = files.remove(im);
-                if (f != null) f.delete();
-                im.detach(); // remove reference to manager
+                fileStore.releaseSlot(im);
+                im.detach(); // remove reference to manager; tiled image: releases the shared storage of its tiles
             }
+            fileStore.releaseAll(); // safety net: close and delete any file left (e.g. storage of a tiled image not in the queue)
             openImages.clear();
             openImagesRev.clear();
 
@@ -366,14 +377,7 @@ public class DiskBackedImageManagerImageDAO implements ImageDAO, DiskBackedImage
         if (fmi instanceof TiledDiskBackedImage) {
             throw new IOException("Cannot write tiled disk backed image");
         }
-        File f = files.get(fmi);
-        if (f == null) {
-            f = new File(directory, UUID.randomUUID() + ".bmimage");
-            synchronized (files) {
-                files.put(fmi, f);
-            }
-        }
-        DiskBackedImageManagerImpl.write(f, fmi.getImage());
+        fileStore.store(fmi, fmi.getImage());
     }
 
     @Override

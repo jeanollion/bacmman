@@ -17,6 +17,8 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
     final Object tileLock = new Object();
     volatile boolean tilingImage = false;
     volatile I image;
+    /** shared storage (ONE file) in which the tiles are stored; released when this tiled image is detached */
+    volatile DiskBackedImageManager.SharedStorage sharedStorage;
 
     public TiledDiskBackedImage(I image, DiskBackedImageManager manager, boolean writable) {
         super(image.getName(), image, Image.copyType(image), manager, writable);
@@ -50,6 +52,8 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
         int[] nTilesAxis = getNTileAxis();
         DiskBackedImage<I>[][][] tiles = new DiskBackedImage[nTilesAxis[2]][nTilesAxis[1]][nTilesAxis[0]];
         BoundingBox imageBds = image.getBoundingBox().resetOffset();
+        // ONE file for all tiles (null if the manager does not support shared storage: one file per tile)
+        DiskBackedImageManager.SharedStorage storage = manager.createSharedStorage();
         boolean ok = false;
         try {
             int zCoord = 0;
@@ -61,7 +65,7 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
                         if (manager.isClearRequested()) throw new DiskBackedImageManager.ClearRequestedException();
                         MutableBoundingBox bds = new MutableBoundingBox(xCoord, xCoord + tileDimensions[0] - 1, yCoord, yCoord + tileDimensions[1] - 1, zCoord, nTilesAxis[2]>1 ? zCoord + tileDimensions[2] - 1 : 0)
                                 .contract(imageBds);
-                        tiles[z][y][x] = manager.createDiskBackedImage(image.crop(bds), writable, freeMemory);
+                        tiles[z][y][x] = manager.createDiskBackedImage(image.crop(bds), writable, freeMemory, storage);
                         xCoord += tileDimensions[0];
                     }
                     yCoord += tileDimensions[1];
@@ -69,14 +73,26 @@ public class TiledDiskBackedImage<I extends Image<I>> extends DiskBackedImage<I>
                 zCoord += tileDimensions[2];
             }
             ok = true;
+            DiskBackedImageManager.SharedStorage previous = sharedStorage;
+            sharedStorage = storage;
+            if (previous != null && previous != storage) manager.releaseSharedStorage(previous); // re-tiling: the previous tiles were detached
             return tiles;
         } finally {
             if (!ok) { // any Throwable: release what was already created
                 for (DiskBackedImage<I>[][] a : tiles) for (DiskBackedImage<I>[] b : a) for (DiskBackedImage<I> t : b) {
                     if (t != null) try { manager.detach(t, true); } catch (Throwable ignored) { }
                 }
+                if (storage != null) try { manager.releaseSharedStorage(storage); } catch (Throwable ignored) { }
             }
         }
+    }
+
+    @Override
+    public void detach() {
+        DiskBackedImageManager.SharedStorage storage = this.sharedStorage;
+        this.sharedStorage = null;
+        if (storage != null && manager != null) manager.releaseSharedStorage(storage); // deletes the shared file (exactly once)
+        super.detach();
     }
 
     protected void stitchImage() {

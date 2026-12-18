@@ -275,4 +275,34 @@ public class TestEncodingSafety {
             manager.clear(true);
         }
     }
+
+    /**
+     * Tiled disk-backed images of every lower-precision type (and byte / short): tiles written to disk and read back give the same values, and the assembled image has the class and encoding of the source
+     */
+    @Test
+    public void testTiledRoundTripAllTypes() throws Exception {
+        int targetTileSize = TiledDiskBackedImage.targetTileSize;
+        TiledDiskBackedImage.targetTileSize = 64; // several tiles
+        DiskBackedImageManager manager = new DiskBackedImageManagerImpl(DiskBackedImageManagerImpl.getDefaultTempDir().toString());
+        try {
+            Image[] types = new Image[]{new ImageFloat16("", 0, 0, 0), new ImageFloat16Scale("", 0, 0, 0, 1), new ImageFloat8Scale("", 0, 0, 0, 1), new ImageFloatU8Scale("", 0, 0, 0, 1), new ImageByte("", 0, 0, 0), new ImageShort("", 0, 0, 0)};
+            for (Image type : types) {
+                Image source = gradient(type, 20, 20, 50);
+                String msg = source.getClass().getSimpleName();
+                TiledDiskBackedImage tiled = new TiledDiskBackedImage(source.duplicate("t"), manager, true);
+                tiled.setModified(true);
+                tiled.freeMemory(true); // tiles written to disk, image released
+                assertFalse(msg + " released", tiled.isOpen());
+                assertTrue(msg + " several tiles", tiled.streamTiles().count() > 1);
+                for (int y = 0; y < 20; ++y) for (int x = 0; x < 20; ++x) assertEquals(msg + " x=" + x + " y=" + y, source.getPixel(x, y, 0), tiled.getPixel(x, y, 0), 0);
+                Image assembled = tiled.getImage();
+                assertEquals(msg + " class", source.getClass(), assembled.getClass());
+                assertTrue(msg + " encoding", Image.sameEncoding(source, assembled));
+                for (int y = 0; y < 20; ++y) for (int x = 0; x < 20; ++x) assertEquals(msg + " assembled x=" + x + " y=" + y, source.getPixel(x, y, 0), assembled.getPixel(x, y, 0), 0);
+            }
+        } finally {
+            TiledDiskBackedImage.targetTileSize = targetTileSize;
+            manager.clear(true);
+        }
+    }
 }
